@@ -29,6 +29,21 @@ secrets in this file or in fixture data.
   permissions, response-schema validation, and deterministic cache/template
   fallback. This repository has not performed that preflight.
 
+## Replay fixture and cache boundary
+
+- Manifest-listed `financial_rows/`, `documents/`, and pre-seeded `ai_cache/`
+  files are immutable fixture inputs. Consume them only through
+  `ReplayBundle.artifact_bytes()` (and the artifact role/namespace metadata);
+  never reopen `raw_rows_path`, `documents_dir`, or `ai_cache_dir` during
+  analysis.
+- Treat fixture `ai_cache/` records as read-only seeds. Revalidate the retained
+  seed bytes before use and never write, replace, quarantine, or repair a file
+  below the Replay case directory.
+- Replay orchestration must construct `ValidatedJsonCache` with a dedicated
+  writable root outside the fixture tree, such as `state/cache`. Runtime cache
+  reset/retention policy applies only to that writable root and must preserve
+  the fixture case and all manifest-verified seed bytes.
+
 ## Financial-calendar assumption
 
 Schema validation currently assumes a standard calendar fiscal year. Current

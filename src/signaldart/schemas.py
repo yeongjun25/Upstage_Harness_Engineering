@@ -9,10 +9,14 @@ never accepted by these records.
 
 from __future__ import annotations
 
+import hashlib
+import re
+import unicodedata
 from calendar import monthrange
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
+from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -190,7 +194,9 @@ class DisclosureSummary(StrictModel):
     @model_validator(mode="after")
     def validate_correction_kind(self) -> "DisclosureSummary":
         if self.is_correction != (self.correction_kind is not CorrectionKind.NONE):
-            raise ValueError("is_correction must be false exactly when correction_kind is none")
+            raise ValueError(
+                "is_correction must be false exactly when correction_kind is none"
+            )
         return self
 
 
@@ -326,15 +332,23 @@ class CBSubmissionSnapshot(StrictModel):
     @model_validator(mode="after")
     def validate_presence_and_sources(self) -> "CBSubmissionSnapshot":
         if set(self.field_presence) != F5_CANONICAL_PATHS:
-            raise ValueError("field_presence must contain exactly the canonical F5 paths")
+            raise ValueError(
+                "field_presence must contain exactly the canonical F5 paths"
+            )
         for path, present in self.field_presence.items():
             value = _path_value(self, path)
             if not present and value not in (None, {}):
-                raise ValueError(f"absent field {path} must retain its empty default value")
-        present_paths = {path for path, present in self.field_presence.items() if present}
+                raise ValueError(
+                    f"absent field {path} must retain its empty default value"
+                )
+        present_paths = {
+            path for path, present in self.field_presence.items() if present
+        }
         conflict_paths = [conflict.field_path for conflict in self.conflicts]
         if len(conflict_paths) != len(set(conflict_paths)):
-            raise ValueError("a snapshot can carry at most one conflict per canonical field")
+            raise ValueError(
+                "a snapshot can carry at most one conflict per canonical field"
+            )
         if any(path not in F5_CANONICAL_PATHS for path in conflict_paths):
             raise ValueError("conflicts must use canonical F5 field paths")
         for conflict in self.conflicts:
@@ -358,7 +372,9 @@ class CBSubmissionSnapshot(StrictModel):
             )
         for path, source in self.sources.items():
             if source.source_submission_id != self.submission_id:
-                raise ValueError("D2 source_submission_id must match snapshot submission_id")
+                raise ValueError(
+                    "D2 source_submission_id must match snapshot submission_id"
+                )
         if len(self.warning_codes) != len(set(self.warning_codes)):
             raise ValueError("warning_codes cannot contain duplicates")
         conflict_warning_count = self.warning_codes.count(
@@ -388,22 +404,38 @@ class CBEvent(StrictModel):
             raise ValueError("snapshot_history must contain the event versions")
         snapshots = [snapshot.submission_id for snapshot in self.snapshot_history]
         if len(snapshots) != len(set(snapshots)):
-            raise ValueError("snapshot_history cannot contain duplicate submission_id values")
-        if any(snapshot.corp_code != self.corp_code for snapshot in self.snapshot_history):
+            raise ValueError(
+                "snapshot_history cannot contain duplicate submission_id values"
+            )
+        if any(
+            snapshot.corp_code != self.corp_code for snapshot in self.snapshot_history
+        ):
             raise ValueError("snapshot_history corp_code must match event")
         if self.latest_snapshot.submission_id != self.latest_submission_id:
             raise ValueError("latest_snapshot must match latest_submission_id")
         if self.latest_snapshot != self.snapshot_history[-1]:
-            raise ValueError("latest_snapshot must be the final snapshot_history version")
-        if self.original_submission_id != snapshots[0] or self.latest_submission_id != snapshots[-1]:
+            raise ValueError(
+                "latest_snapshot must be the final snapshot_history version"
+            )
+        if (
+            self.original_submission_id != snapshots[0]
+            or self.latest_submission_id != snapshots[-1]
+        ):
             raise ValueError("event submission IDs must match snapshot history")
         if self.submission_ids != snapshots:
             raise ValueError("submission_ids must match snapshot history")
         if self.correction_count != len(snapshots) - 1:
-            raise ValueError("correction_count must equal snapshot_history versions minus one")
-        ordering = [(snapshot.receipt_date, snapshot.submission_id) for snapshot in self.snapshot_history]
+            raise ValueError(
+                "correction_count must equal snapshot_history versions minus one"
+            )
+        ordering = [
+            (snapshot.receipt_date, snapshot.submission_id)
+            for snapshot in self.snapshot_history
+        ]
         if ordering != sorted(ordering) or len(ordering) != len(set(ordering)):
-            raise ValueError("snapshot_history must be strictly chronological by receipt_date and submission_id")
+            raise ValueError(
+                "snapshot_history must be strictly chronological by receipt_date and submission_id"
+            )
         if (
             "status" in self.latest_snapshot.sources
             and self.latest_snapshot.status is not self.status
@@ -502,9 +534,8 @@ class FinancialLineage(StrictModel):
                 start.day,
                 monthrange(shifted_year, shifted_month)[1],
             )
-            expected_end = (
-                date(shifted_year, shifted_month, shifted_day)
-                - timedelta(days=1)
+            expected_end = date(shifted_year, shifted_month, shifted_day) - timedelta(
+                days=1
             )
             if self.period_end_date != expected_end:
                 raise ValueError(
@@ -523,27 +554,28 @@ class FinancialLineage(StrictModel):
                     "11011": (12, 31),
                 }[self.report_code]
             )
-            if (self.period_end_date.month, self.period_end_date.day) != expected_month_day:
+            if (
+                self.period_end_date.month,
+                self.period_end_date.day,
+            ) != expected_month_day:
                 raise ValueError(
                     "instant period end must match current report end or prior fiscal year-end"
                 )
 
         if cumulative:
             current_field = (
-                "thstrm_amount"
-                if self.report_code == "11011"
-                else "thstrm_add_amount"
+                "thstrm_amount" if self.report_code == "11011" else "thstrm_add_amount"
             )
             prior_field = (
-                "frmtrm_amount"
-                if self.report_code == "11011"
-                else "frmtrm_add_amount"
+                "frmtrm_amount" if self.report_code == "11011" else "frmtrm_add_amount"
             )
             expected_amount_field = prior_field if prior else current_field
         else:
             expected_amount_field = "frmtrm_amount" if prior else "thstrm_amount"
         if self.amount_field != expected_amount_field:
-            raise ValueError("amount_field does not match concept, role, and report_code")
+            raise ValueError(
+                "amount_field does not match concept, role, and report_code"
+            )
         return self
 
 
@@ -572,7 +604,9 @@ class FinancialSnapshot(StrictModel):
         if self.financial_receipt_date > self.as_of_filing_date:
             raise ValueError("financial_receipt_date cannot be after as_of_filing_date")
         if self.lineage and self.currency is None:
-            raise ValueError("financial snapshot currency is required when lineage exists")
+            raise ValueError(
+                "financial snapshot currency is required when lineage exists"
+            )
         lineage_concepts = [lineage.concept for lineage in self.lineage]
         if len(lineage_concepts) != len(set(lineage_concepts)):
             raise ValueError("financial lineage cannot duplicate canonical concepts")
@@ -583,9 +617,13 @@ class FinancialSnapshot(StrictModel):
                 lineage.source_location.source_submission_id
                 != self.financial_submission_id
             ):
-                raise ValueError("financial source location must match snapshot submission")
+                raise ValueError(
+                    "financial source location must match snapshot submission"
+                )
             if lineage.report_code != self.report_code or lineage.fs_div != self.fs_div:
-                raise ValueError("financial lineage report_code and fs_div must match snapshot")
+                raise ValueError(
+                    "financial lineage report_code and fs_div must match snapshot"
+                )
             if lineage.currency != self.currency:
                 raise ValueError("financial lineage currency must match snapshot")
             if lineage.period_end_date > self.financial_receipt_date:
@@ -598,7 +636,9 @@ class FinancialSnapshot(StrictModel):
                 else self.business_year
             )
             if lineage.period_end_date.year != expected_year:
-                raise ValueError("financial lineage period year must match business_year role")
+                raise ValueError(
+                    "financial lineage period year must match business_year role"
+                )
         financial_values = {
             "assets_current": self.assets_current,
             "liabilities_current": self.liabilities_current,
@@ -612,15 +652,21 @@ class FinancialSnapshot(StrictModel):
         for concept, value in financial_values.items():
             if value is None:
                 continue
-            matching = [lineage for lineage in self.lineage if lineage.concept == concept]
+            matching = [
+                lineage for lineage in self.lineage if lineage.concept == concept
+            ]
             if len(matching) != 1:
-                raise ValueError(f"financial value {concept} requires exactly one matching lineage")
+                raise ValueError(
+                    f"financial value {concept} requires exactly one matching lineage"
+                )
             lineage = matching[0]
             if (
                 lineage.source_submission_id != self.financial_submission_id
                 or lineage.normalized_value != value
             ):
-                raise ValueError(f"financial lineage for {concept} must match submission and value")
+                raise ValueError(
+                    f"financial lineage for {concept} must match submission and value"
+                )
         current_ocf = next(
             (
                 lineage
@@ -650,8 +696,7 @@ class FinancialSnapshot(StrictModel):
                 current_ocf.period_start_date.day,
                 current_ocf.period_end_date.month,
                 current_ocf.period_end_date.day,
-                current_ocf.period_end_date.year
-                - current_ocf.period_start_date.year,
+                current_ocf.period_end_date.year - current_ocf.period_start_date.year,
                 current_ocf.period_type,
             )
             prior_boundaries = (
@@ -659,12 +704,13 @@ class FinancialSnapshot(StrictModel):
                 prior_ocf.period_start_date.day,
                 prior_ocf.period_end_date.month,
                 prior_ocf.period_end_date.day,
-                prior_ocf.period_end_date.year
-                - prior_ocf.period_start_date.year,
+                prior_ocf.period_end_date.year - prior_ocf.period_start_date.year,
                 prior_ocf.period_type,
             )
             if current_boundaries != prior_boundaries:
-                raise ValueError("current and prior OCF must use matching cumulative periods")
+                raise ValueError(
+                    "current and prior OCF must use matching cumulative periods"
+                )
         return self
 
 
@@ -750,7 +796,9 @@ class FieldChange(StrictModel):
         if expected_dimension is None:
             raise ValueError("FieldChange.field must be a canonical change path")
         if self.dimension is not expected_dimension:
-            raise ValueError("FieldChange.dimension must match the canonical field path")
+            raise ValueError(
+                "FieldChange.dimension must match the canonical field path"
+            )
         if self.before == self.after:
             raise ValueError("FieldChange requires different before and after values")
 
@@ -771,7 +819,9 @@ class FieldChange(StrictModel):
                 delta_days = (after_date - before_date).days
                 expected_direction = "delayed" if delta_days > 0 else "advanced"
                 if self.direction is not None and self.direction != expected_direction:
-                    raise ValueError("date change direction contradicts before and after")
+                    raise ValueError(
+                        "date change direction contradicts before and after"
+                    )
                 if self.delta_days is not None and self.delta_days != delta_days:
                     raise ValueError("delta_days must equal after minus before")
             elif self.before is None and after_date is not None:
@@ -821,9 +871,7 @@ class FieldChange(StrictModel):
             return self
         if before_number == after_number:
             raise ValueError("FieldChange requires different numeric values")
-        expected_direction = (
-            "increase" if after_number > before_number else "decrease"
-        )
+        expected_direction = "increase" if after_number > before_number else "decrease"
         if self.direction is not None and self.direction != expected_direction:
             raise ValueError("numeric change direction contradicts before and after")
         return self
@@ -838,7 +886,9 @@ class DimensionFlags(StrictModel):
     collateral: bool = False
 
     def active_dimensions(self) -> set[ChangeDimension]:
-        return {dimension for dimension in ChangeDimension if getattr(self, dimension.value)}
+        return {
+            dimension for dimension in ChangeDimension if getattr(self, dimension.value)
+        }
 
 
 class CorrectionChangeVector(StrictModel):
@@ -869,7 +919,8 @@ class CorrectionChangeVector(StrictModel):
             else:
                 continue
             is_metadata = dimension == ChangeDimension.COUNTERPARTY.value and (
-                field == "counterparty_metadata" or field.startswith("counterparty_metadata.")
+                field == "counterparty_metadata"
+                or field.startswith("counterparty_metadata.")
             )
             metadata_changed = metadata_changed or is_metadata
             if not is_metadata:
@@ -877,7 +928,8 @@ class CorrectionChangeVector(StrictModel):
         result = dict(value)
         if "dimension_flags" not in result:
             result["dimension_flags"] = {
-                dimension.value: dimension.value in dimensions for dimension in ChangeDimension
+                dimension.value: dimension.value in dimensions
+                for dimension in ChangeDimension
             }
         if "changed_dimension_count" not in result:
             result["changed_dimension_count"] = len(dimensions)
@@ -890,9 +942,7 @@ class CorrectionChangeVector(StrictModel):
         if self.incomplete_comparison_fields != sorted(
             set(self.incomplete_comparison_fields)
         ):
-            raise ValueError(
-                "incomplete_comparison_fields must be sorted and unique"
-            )
+            raise ValueError("incomplete_comparison_fields must be sorted and unique")
         if any(
             field not in CANONICAL_CHANGE_DIMENSIONS
             for field in self.incomplete_comparison_fields
@@ -904,14 +954,20 @@ class CorrectionChangeVector(StrictModel):
             change
             for change in self.changes
             if change.dimension is ChangeDimension.COUNTERPARTY
-            and (change.field == "counterparty_metadata" or change.field.startswith("counterparty_metadata."))
+            and (
+                change.field == "counterparty_metadata"
+                or change.field.startswith("counterparty_metadata.")
+            )
         ]
         dimensions = {
             change.dimension
             for change in self.changes
             if not (
                 change.dimension is ChangeDimension.COUNTERPARTY
-                and (change.field == "counterparty_metadata" or change.field.startswith("counterparty_metadata."))
+                and (
+                    change.field == "counterparty_metadata"
+                    or change.field.startswith("counterparty_metadata.")
+                )
             )
         }
         if self.dimension_flags.active_dimensions() != dimensions:
@@ -919,7 +975,9 @@ class CorrectionChangeVector(StrictModel):
         if self.changed_dimension_count != len(dimensions):
             raise ValueError("changed_dimension_count must equal active dimensions")
         if self.counterparty_metadata_changed != bool(metadata_changes):
-            raise ValueError("counterparty_metadata_changed must match metadata-only changes")
+            raise ValueError(
+                "counterparty_metadata_changed must match metadata-only changes"
+            )
         return self
 
 
@@ -969,39 +1027,51 @@ class AnalysisContext(StrictModel):
             raise ValueError("recent_events corp_code must match event")
         if self.f1_history_complete:
             current_events = [
-                event for event in self.recent_events if event.event_id == self.event.event_id
+                event
+                for event in self.recent_events
+                if event.event_id == self.event.event_id
             ]
             if len(current_events) != 1 or current_events[0] != self.event:
-                raise ValueError("complete F1 history must include current event exactly once")
+                raise ValueError(
+                    "complete F1 history must include current event exactly once"
+                )
             _validate_disjoint_event_membership(
                 self.recent_events, "complete F1 history"
             )
             window_start = self.current_snapshot.receipt_date - timedelta(days=364)
             if any(
                 event.snapshot_history[0].receipt_date < window_start
-                or event.snapshot_history[0].receipt_date > self.current_snapshot.receipt_date
+                or event.snapshot_history[0].receipt_date
+                > self.current_snapshot.receipt_date
                 for event in self.recent_events
             ):
-                raise ValueError("complete F1 history must contain only in-window events")
+                raise ValueError(
+                    "complete F1 history must contain only in-window events"
+                )
             if self.recent_event_count != len(self.recent_events):
                 raise ValueError("complete F1 history count must match recent_events")
         if self.event.correction_count == 0:
             if self.previous_snapshot is not None or self.change_vector is not None:
-                raise ValueError("original filings cannot have previous snapshot or vector")
+                raise ValueError(
+                    "original filings cannot have previous snapshot or vector"
+                )
             return self
         expected_previous = self.event.snapshot_history[-2]
         if self.previous_snapshot != expected_previous:
-            raise ValueError("previous_snapshot must be the immediately preceding version")
+            raise ValueError(
+                "previous_snapshot must be the immediately preceding version"
+            )
         if self.change_vector is None:
             raise ValueError("corrected events require a change_vector")
         if (
             self.change_vector.event_id != self.event.event_id
-            or self.change_vector.from_submission_id
-            != expected_previous.submission_id
+            or self.change_vector.from_submission_id != expected_previous.submission_id
             or self.change_vector.to_submission_id
             != self.current_snapshot.submission_id
         ):
-            raise ValueError("change_vector IDs must match event, previous, and current")
+            raise ValueError(
+                "change_vector IDs must match event, previous, and current"
+            )
         return self
 
 
@@ -1146,15 +1216,21 @@ class AnalysisInputBundle(StrictModel):
         if self.event.corp_code != corp_code:
             raise ValueError("event corp_code must match disclosure")
         if self.disclosure.submission_id != self.event.latest_submission_id:
-            raise ValueError("disclosure submission_id must match latest event submission")
+            raise ValueError(
+                "disclosure submission_id must match latest event submission"
+            )
         if self.disclosure.receipt_date != self.event.latest_snapshot.receipt_date:
-            raise ValueError("disclosure receipt_date must match latest snapshot receipt_date")
+            raise ValueError(
+                "disclosure receipt_date must match latest snapshot receipt_date"
+            )
         event_is_correction = self.event.correction_count > 0
         if self.disclosure.is_correction != event_is_correction:
             raise ValueError("disclosure correction metadata must match event history")
         if self.disclosure.correction_kind is CorrectionKind.WITHDRAWAL:
             if self.event.status is not EventStatus.WITHDRAWN:
-                raise ValueError("withdrawal disclosure requires WITHDRAWN event status")
+                raise ValueError(
+                    "withdrawal disclosure requires WITHDRAWN event status"
+                )
             if (
                 "status" in self.event.latest_snapshot.sources
                 and self.event.latest_snapshot.status is not self.event.status
@@ -1162,16 +1238,31 @@ class AnalysisInputBundle(StrictModel):
                 raise ValueError(
                     "explicit withdrawal snapshot status must match event status"
                 )
-        if self.financial_snapshot is not None and self.financial_snapshot.corp_code != corp_code:
+        if (
+            self.financial_snapshot is not None
+            and self.financial_snapshot.corp_code != corp_code
+        ):
             raise ValueError("financial_snapshot corp_code must match disclosure")
-        if self.financial_snapshot is not None and self.financial_snapshot.as_of_filing_date != self.disclosure.receipt_date:
-            raise ValueError("financial_snapshot as_of_filing_date must match disclosure receipt_date")
+        if (
+            self.financial_snapshot is not None
+            and self.financial_snapshot.as_of_filing_date
+            != self.disclosure.receipt_date
+        ):
+            raise ValueError(
+                "financial_snapshot as_of_filing_date must match disclosure receipt_date"
+            )
         if any(event.corp_code != corp_code for event in self.recent_events):
             raise ValueError("recent_events corp_code must match disclosure")
         if self.f1_history_complete:
-            current_events = [event for event in self.recent_events if event.event_id == self.event.event_id]
+            current_events = [
+                event
+                for event in self.recent_events
+                if event.event_id == self.event.event_id
+            ]
             if len(current_events) != 1 or current_events[0] != self.event:
-                raise ValueError("complete F1 history must include current event exactly once")
+                raise ValueError(
+                    "complete F1 history must include current event exactly once"
+                )
             _validate_disjoint_event_membership(
                 self.recent_events, "complete F1 history"
             )
@@ -1181,7 +1272,9 @@ class AnalysisInputBundle(StrictModel):
                 or event.snapshot_history[0].receipt_date > self.disclosure.receipt_date
                 for event in self.recent_events
             ):
-                raise ValueError("complete F1 history must contain only in-window events")
+                raise ValueError(
+                    "complete F1 history must contain only in-window events"
+                )
         return self
 
 
@@ -1292,6 +1385,62 @@ class ManifestFile(StrictModel):
     sha256: str
 
 
+class ReplayRuntimeArtifact(StrictModel):
+    """Immutable secondary Replay input retained after checksum verification."""
+
+    relative_path: str
+    sha256: str
+    data: bytes
+    role: Literal["financial_row", "document", "preseeded_ai_cache"]
+    namespace: Literal["document_ai", "solar"] | None = None
+
+    @model_validator(mode="after")
+    def validate_path_digest_and_role(self) -> "ReplayRuntimeArtifact":
+        raw = self.relative_path
+        raw_parts = raw.split("/")
+        if (
+            not raw
+            or "\x00" in raw
+            or "\\" in raw
+            or raw.startswith("/")
+            or re.match(r"^[A-Za-z]:", raw)
+            or any(part in {"", ".", ".."} for part in raw_parts)
+            or any(
+                unicodedata.normalize("NFKC", part).strip(" .").casefold()
+                == "expected.yaml"
+                for part in raw_parts
+            )
+        ):
+            raise ValueError("runtime artifact path must be a safe relative POSIX path")
+        relative = PurePosixPath(raw)
+        if relative.is_absolute() or relative.as_posix() != raw:
+            raise ValueError("runtime artifact path must be canonical and relative")
+        if re.fullmatch(r"[0-9a-f]{64}", self.sha256) is None:
+            raise ValueError("runtime artifact sha256 must be lowercase 64-hex")
+        if hashlib.sha256(self.data).hexdigest() != self.sha256:
+            raise ValueError("runtime artifact bytes do not match sha256")
+
+        parts = relative.parts
+        if self.role == "financial_row":
+            valid_role_path = len(parts) >= 2 and parts[0] == "financial_rows"
+            valid_namespace = self.namespace is None
+        elif self.role == "document":
+            valid_role_path = len(parts) >= 2 and parts[0] == "documents"
+            valid_namespace = self.namespace is None
+        else:
+            valid_role_path = (
+                len(parts) == 3
+                and parts[0] == "ai_cache"
+                and parts[1] == self.namespace
+                and parts[2].endswith(".json")
+                and re.fullmatch(r"[0-9a-f]{64}", parts[2][:-5]) is not None
+            )
+            valid_namespace = self.namespace in {"document_ai", "solar"}
+        if not valid_role_path or not valid_namespace:
+            raise ValueError("runtime artifact role/namespace does not match its path")
+        return self
+
+
 class ReplayStage(StrictModel):
     name: str
     as_of_datetime: datetime
@@ -1343,6 +1492,18 @@ class ReplayBundle(StrictModel):
     history_events: list[CBEvent] = Field(default_factory=list)
     documents_dir: str
     ai_cache_dir: str
+    runtime_artifacts: tuple[ReplayRuntimeArtifact, ...] = Field(default_factory=tuple)
+
+    def runtime_artifact(self, relative_path: str) -> ReplayRuntimeArtifact:
+        """Return one exact manifest-keyed immutable artifact without path lookup."""
+        for artifact in self.runtime_artifacts:
+            if artifact.relative_path == relative_path:
+                return artifact
+        raise KeyError(f"runtime artifact is not loaded: {relative_path}")
+
+    def artifact_bytes(self, relative_path: str) -> bytes:
+        """Return checksum-verified bytes for one exact secondary artifact key."""
+        return self.runtime_artifact(relative_path).data
 
     @model_validator(mode="after")
     def validate_manifest_context_and_visibility(self) -> "ReplayBundle":
@@ -1360,9 +1521,7 @@ class ReplayBundle(StrictModel):
         ):
             raise ValueError("ReplayBundle stage must exactly match a manifest stage")
         visible = set(self.stage.visible_submission_ids)
-        disclosure_ids = [
-            disclosure.submission_id for disclosure in self.disclosures
-        ]
+        disclosure_ids = [disclosure.submission_id for disclosure in self.disclosures]
         snapshot_ids = [snapshot.submission_id for snapshot in self.cb_records]
         if (
             len(disclosure_ids) != len(set(disclosure_ids))
@@ -1371,10 +1530,7 @@ class ReplayBundle(StrictModel):
             raise ValueError(
                 "Replay disclosures must exactly match stage-visible submissions"
             )
-        if (
-            len(snapshot_ids) != len(set(snapshot_ids))
-            or set(snapshot_ids) != visible
-        ):
+        if len(snapshot_ids) != len(set(snapshot_ids)) or set(snapshot_ids) != visible:
             raise ValueError(
                 "Replay CB records must exactly match stage-visible submissions"
             )
@@ -1392,12 +1548,8 @@ class ReplayBundle(StrictModel):
                 )
         stage_date = self.stage.as_of_datetime.date()
         if any(
-            disclosure.receipt_date > stage_date
-            for disclosure in self.disclosures
-        ) or any(
-            snapshot.receipt_date > stage_date
-            for snapshot in self.cb_records
-        ):
+            disclosure.receipt_date > stage_date for disclosure in self.disclosures
+        ) or any(snapshot.receipt_date > stage_date for snapshot in self.cb_records):
             raise ValueError(
                 "Replay stage-visible submissions cannot exceed the stage cutoff"
             )
@@ -1412,6 +1564,41 @@ class ReplayBundle(StrictModel):
             for candidate in self.financial_candidates
         ):
             raise ValueError("Replay financial candidates cannot be future records")
+
+        artifact_paths = [artifact.relative_path for artifact in self.runtime_artifacts]
+        if len(artifact_paths) != len(set(artifact_paths)):
+            raise ValueError("Replay runtime artifact paths must be unique")
+        manifest_artifact_files = [
+            item
+            for item in self.manifest.files
+            if PurePosixPath(item.path).parts
+            and PurePosixPath(item.path).parts[0]
+            in {"financial_rows", "documents", "ai_cache"}
+        ]
+        manifest_artifact_paths = [item.path for item in manifest_artifact_files]
+        if len(manifest_artifact_paths) != len(set(manifest_artifact_paths)):
+            raise ValueError("Replay manifest runtime artifact paths must be unique")
+        if set(artifact_paths) != set(manifest_artifact_paths):
+            raise ValueError(
+                "Replay runtime artifacts must exactly match manifest secondary files"
+            )
+        manifest_sha256 = {item.path: item.sha256 for item in manifest_artifact_files}
+        artifacts_by_path = {
+            artifact.relative_path: artifact for artifact in self.runtime_artifacts
+        }
+        if any(
+            artifact.sha256 != manifest_sha256[artifact.relative_path]
+            for artifact in self.runtime_artifacts
+        ):
+            raise ValueError(
+                "Replay runtime artifact digest must match its manifest entry"
+            )
+        for candidate in self.financial_candidates:
+            artifact = artifacts_by_path.get(candidate.raw_rows_path)
+            if artifact is None or artifact.role != "financial_row":
+                raise ValueError(
+                    "Replay financial candidates require retained financial-row bytes"
+                )
         return self
 
 
@@ -1423,7 +1610,9 @@ class NormalizedReportName(StrictModel):
     @model_validator(mode="after")
     def validate_correction_kind(self) -> "NormalizedReportName":
         if self.is_correction != (self.correction_kind is not CorrectionKind.NONE):
-            raise ValueError("is_correction must be false exactly when correction_kind is none")
+            raise ValueError(
+                "is_correction must be false exactly when correction_kind is none"
+            )
         return self
 
 

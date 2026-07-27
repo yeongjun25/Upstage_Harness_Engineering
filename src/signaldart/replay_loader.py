@@ -2,19 +2,21 @@
 
 Only this ingestion boundary sees raw OpenDART ``rcept_no`` keys. Core JSON is
 parsed from the exact in-memory bytes that passed its checksum. Immutable
-financial-row/document files and cache records already present when a case is
-loaded form a closed manifest set; the canonical bundle can expose their
-case-local paths, but consumers must not discover undeclared files. Mutable
-runtime cache state therefore belongs outside that pre-seeded fixture boundary.
-Stage visibility is exact for target disclosures/CB snapshots, and
-human-authored ``expected.yaml`` is never opened.
+financial-row/document files and pre-seeded cache records are retained on the
+canonical bundle as checksum-bound bytes; their case-local paths are provenance
+only and must never be reopened by consumers. Mutable runtime cache state
+belongs outside that read-only fixture boundary. Stage visibility is exact for
+target disclosures/CB snapshots, and human-authored ``expected.yaml`` bytes are
+never opened.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
@@ -45,6 +47,7 @@ from .schemas import (
     ManifestFile,
     ReplayBundle,
     ReplayManifest,
+    ReplayRuntimeArtifact,
     ReplayStage,
 )
 
@@ -86,12 +89,11 @@ class VerifiedRuntimeFile:
     """One case-local path and the immutable bytes that passed its checksum."""
 
     path: Path
+    sha256: str
     data: bytes
 
 
-def load_replay_case(
-    cases_root: Path, case_id: str, stage_name: str
-) -> ReplayBundle:
+def load_replay_case(cases_root: Path, case_id: str, stage_name: str) -> ReplayBundle:
     """Load one verified Replay stage without consulting golden expectations."""
     case_dir = _resolve_case_directory(cases_root, case_id)
     manifest = _load_manifest(case_dir)
@@ -116,9 +118,10 @@ def load_replay_case(
     financial_candidates = _normalize_stage_financials(payloads.financials, stage)
     history_events = _normalize_history_events(payloads.history_events)
 
-    documents_dir = _resolve_case_local_directory(case_dir, "documents")
-    ai_cache_dir = _resolve_case_local_directory(case_dir, "ai_cache")
     try:
+        documents_dir = _resolve_case_local_directory(case_dir, "documents")
+        ai_cache_dir = _resolve_case_local_directory(case_dir, "ai_cache")
+        runtime_artifacts = _build_runtime_artifacts(verified_files)
         return ReplayBundle(
             case_id=case_id,
             scope=manifest.scope,
@@ -130,6 +133,7 @@ def load_replay_case(
             history_events=history_events,
             documents_dir=str(documents_dir),
             ai_cache_dir=str(ai_cache_dir),
+            runtime_artifacts=runtime_artifacts,
         )
     except ValidationError as error:
         raise ReplayCaseError(f"invalid Replay bundle: {error}") from error
@@ -153,33 +157,33 @@ def _read_verified_manifest_files(
     if not files:
         raise FixtureIntegrityError("manifest has no runtime files")
 
+    expected_identity = _expected_file_identity(case_dir)
     verified: dict[str, VerifiedRuntimeFile] = {}
     for item in files:
         relative = _validate_manifest_path(item.path)
         canonical_name = relative.as_posix()
         if canonical_name in verified:
-            raise FixtureIntegrityError(
-                f"duplicate manifest path: {canonical_name}"
-            )
+            raise FixtureIntegrityError(f"duplicate manifest path: {canonical_name}")
         _require_supported_runtime_path(relative)
         if _SHA256.fullmatch(item.sha256) is None:
             raise FixtureIntegrityError(
                 f"invalid lowercase sha256 for manifest path: {canonical_name}"
             )
-        target = _resolve_manifest_file(case_dir, relative)
-        _reject_expected_file_identity(case_dir, target)
-        try:
-            data = target.read_bytes()
-        except OSError as error:
-            raise FixtureIntegrityError(
-                f"could not read manifest file: {canonical_name}"
-            ) from error
+        target, data = _read_case_file(
+            case_dir,
+            relative,
+            expected_identity=expected_identity,
+        )
         digest = hashlib.sha256(data).hexdigest()
         if digest != item.sha256:
             raise FixtureIntegrityError(
                 f"checksum mismatch for manifest path: {canonical_name}"
             )
-        verified[canonical_name] = VerifiedRuntimeFile(path=target, data=data)
+        verified[canonical_name] = VerifiedRuntimeFile(
+            path=target,
+            sha256=digest,
+            data=data,
+        )
 
     missing = sorted(_REQUIRED_RUNTIME_FILES.difference(verified))
     if missing:
@@ -189,16 +193,127 @@ def _read_verified_manifest_files(
     return verified
 
 
-def _reject_expected_file_identity(case_dir: Path, target: Path) -> None:
+def _expected_file_identity(case_dir: Path) -> tuple[int, int] | None:
+    """Inspect golden metadata without ever opening or reading golden bytes."""
     expected = case_dir / "expected.yaml"
     try:
-        is_golden = expected.is_file() and target.samefile(expected)
-    except OSError:
-        is_golden = False
-    if is_golden:
+        metadata = expected.stat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
         raise FixtureIntegrityError(
-            "golden expected.yaml alias cannot be a runtime manifest file"
+            "could not inspect expected.yaml identity"
+        ) from error
+    if not stat.S_ISREG(metadata.st_mode):
+        raise FixtureIntegrityError("expected.yaml identity must be a regular file")
+    return _stat_identity(metadata)
+
+
+def _stat_identity(metadata: os.stat_result) -> tuple[int, int]:
+    return metadata.st_dev, metadata.st_ino
+
+
+def _read_case_file(
+    case_dir: Path,
+    relative: PurePosixPath,
+    *,
+    expected_identity: tuple[int, int] | None,
+) -> tuple[Path, bytes]:
+    """Open once, validate the opened identity, and read from that same handle."""
+    canonical_name = relative.as_posix()
+    target = _resolve_manifest_file(case_dir, relative)
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(target, flags)
+    except OSError as error:
+        raise FixtureIntegrityError(
+            f"could not open manifest file: {canonical_name}"
+        ) from error
+    try:
+        try:
+            opened_metadata = os.fstat(descriptor)
+        except OSError as error:
+            raise FixtureIntegrityError(
+                f"could not inspect opened manifest file: {canonical_name}"
+            ) from error
+        if not stat.S_ISREG(opened_metadata.st_mode):
+            raise FixtureIntegrityError(
+                f"manifest path is not a regular file: {canonical_name}"
+            )
+        opened_identity = _stat_identity(opened_metadata)
+        if expected_identity is not None and opened_identity == expected_identity:
+            raise FixtureIntegrityError(
+                "golden expected.yaml alias cannot be a runtime file: " + canonical_name
+            )
+        if opened_metadata.st_nlink != 1:
+            raise FixtureIntegrityError(
+                f"runtime file cannot be a hard link: {canonical_name}"
+            )
+        try:
+            path_metadata = target.stat(follow_symlinks=False)
+        except OSError as error:
+            raise FixtureIntegrityError(
+                f"could not inspect manifest path after opening: {canonical_name}"
+            ) from error
+        if stat.S_ISLNK(path_metadata.st_mode):
+            raise FixtureIntegrityError(
+                f"manifest path cannot be a symlink: {canonical_name}"
+            )
+        if _stat_identity(path_metadata) != opened_identity:
+            raise FixtureIntegrityError(
+                f"manifest path changed while opening: {canonical_name}"
+            )
+        try:
+            data = _read_opened_bytes(descriptor)
+        except OSError as error:
+            raise FixtureIntegrityError(
+                f"could not read manifest file: {canonical_name}"
+            ) from error
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+    return target, data
+
+
+def _read_opened_bytes(descriptor: int) -> bytes:
+    chunks: list[bytes] = []
+    while chunk := os.read(descriptor, 1024 * 1024):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _build_runtime_artifacts(
+    files: Mapping[str, VerifiedRuntimeFile],
+) -> tuple[ReplayRuntimeArtifact, ...]:
+    artifacts: list[ReplayRuntimeArtifact] = []
+    for relative_path, verified in files.items():
+        parts = PurePosixPath(relative_path).parts
+        if not parts or parts[0] not in _ARTIFACT_ROOTS:
+            continue
+        if parts[0] == "financial_rows":
+            role = "financial_row"
+            namespace = None
+        elif parts[0] == "documents":
+            role = "document"
+            namespace = None
+        else:
+            role = "preseeded_ai_cache"
+            namespace = parts[1]
+        artifacts.append(
+            ReplayRuntimeArtifact(
+                relative_path=relative_path,
+                sha256=verified.sha256,
+                data=verified.data,
+                role=role,
+                namespace=namespace,
+            )
         )
+    return tuple(artifacts)
 
 
 def _require_supported_runtime_path(relative: PurePosixPath) -> None:
@@ -216,9 +331,7 @@ def _require_supported_runtime_path(relative: PurePosixPath) -> None:
         and _SHA256.fullmatch(parts[2][:-5]) is not None
     ):
         return
-    raise FixtureIntegrityError(
-        f"unsupported runtime manifest path: {canonical_name}"
-    )
+    raise FixtureIntegrityError(f"unsupported runtime manifest path: {canonical_name}")
 
 
 def _resolve_case_directory(cases_root: Path, case_id: str) -> Path:
@@ -248,18 +361,17 @@ def _resolve_case_directory(cases_root: Path, case_id: str) -> Path:
 
 
 def _load_manifest(case_dir: Path) -> ReplayManifest:
-    path = case_dir / "manifest.yaml"
-    if path.is_symlink():
-        raise FixtureIntegrityError("manifest.yaml cannot be a symlink")
+    _, data = _read_case_file(
+        case_dir,
+        PurePosixPath("manifest.yaml"),
+        expected_identity=_expected_file_identity(case_dir),
+    )
     try:
-        resolved = path.resolve(strict=True)
-        if resolved.parent != case_dir or not resolved.is_file():
-            raise FixtureIntegrityError("manifest.yaml must be a case-local file")
-        payload = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+        payload = yaml.safe_load(data.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ReplayCaseError("manifest.yaml must contain a mapping")
         return ReplayManifest.model_validate(_normalize_manifest_payload(payload))
-    except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as error:
+    except (UnicodeError, yaml.YAMLError, ValidationError) as error:
         raise ReplayCaseError(f"invalid Replay manifest: {error}") from error
 
 
@@ -320,8 +432,7 @@ def _validate_manifest_path(raw: str) -> PurePosixPath:
     if any(part in {"", ".", ".."} for part in raw_parts):
         raise FixtureIntegrityError("manifest path contains unsafe path components")
     if any(
-        unicodedata.normalize("NFKC", part).strip(" .").casefold()
-        == "expected.yaml"
+        unicodedata.normalize("NFKC", part).strip(" .").casefold() == "expected.yaml"
         for part in raw_parts
     ):
         raise FixtureIntegrityError(
@@ -379,11 +490,7 @@ def _validate_runtime_artifact_closure(
         files,
     )
     declared_by_root = {
-        root: {
-            name
-            for name in files
-            if PurePosixPath(name).parts[0] == root
-        }
+        root: {name for name in files if PurePosixPath(name).parts[0] == root}
         for root in _ARTIFACT_ROOTS
     }
     if declared_by_root["financial_rows"] != referenced_financial_paths:
@@ -391,8 +498,7 @@ def _validate_runtime_artifact_closure(
             declared_by_root["financial_rows"] - referenced_financial_paths
         )
         raise FixtureIntegrityError(
-            "unreferenced financial_rows manifest artifact: "
-            + ", ".join(unreferenced)
+            "unreferenced financial_rows manifest artifact: " + ", ".join(unreferenced)
         )
 
     for root in _ARTIFACT_ROOTS:
@@ -401,14 +507,12 @@ def _validate_runtime_artifact_closure(
         unlisted = sorted(actual - declared)
         if unlisted:
             raise FixtureIntegrityError(
-                f"unlisted runtime artifact under {root}: "
-                + ", ".join(unlisted)
+                f"unlisted runtime artifact under {root}: " + ", ".join(unlisted)
             )
         missing = sorted(declared - actual)
         if missing:
             raise FixtureIntegrityError(
-                f"missing declared runtime artifact under {root}: "
-                + ", ".join(missing)
+                f"missing declared runtime artifact under {root}: " + ", ".join(missing)
             )
 
 
@@ -499,6 +603,18 @@ def _inventory_case_artifacts(case_dir: Path, root_name: str) -> set[str]:
             if entry.is_dir():
                 pending.append(entry)
             elif entry.is_file():
+                try:
+                    entry_metadata = entry.stat(follow_symlinks=False)
+                except OSError as error:
+                    raise FixtureIntegrityError(
+                        "could not inspect runtime artifact identity: "
+                        + entry.relative_to(case_dir).as_posix()
+                    ) from error
+                if entry_metadata.st_nlink != 1:
+                    raise FixtureIntegrityError(
+                        "runtime artifact cannot be a hard link: "
+                        + entry.relative_to(case_dir).as_posix()
+                    )
                 inventory.add(entry.relative_to(case_dir).as_posix())
             else:
                 raise FixtureIntegrityError(
@@ -572,14 +688,19 @@ def _normalize_visible_submissions(
     snapshots: list[CBSubmissionSnapshot] = []
     for submission_id in visible_order:
         try:
-            _validate_disclosure_received_at(
+            _validate_raw_received_at(
                 disclosure_rows[submission_id][0],
                 stage,
                 submission_id,
+                label="disclosure",
             )
-            disclosure = build_disclosure_summary(
-                disclosure_rows[submission_id][0]
+            _validate_raw_received_at(
+                cb_rows[submission_id][0],
+                stage,
+                submission_id,
+                label="CB snapshot",
             )
+            disclosure = build_disclosure_summary(disclosure_rows[submission_id][0])
             if disclosure is None:
                 raise ReplayCaseError(
                     f"visible submission is not the target filing: {submission_id}"
@@ -597,31 +718,33 @@ def _normalize_visible_submissions(
     return disclosures, snapshots
 
 
-def _validate_disclosure_received_at(
+def _validate_raw_received_at(
     row: Mapping[str, Any],
     stage: ReplayStage,
     submission_id: str,
+    *,
+    label: str,
 ) -> None:
     if "received_at" not in row:
         return
     raw_received_at = row["received_at"]
     if not isinstance(raw_received_at, str):
         raise ReplayCaseError(
-            f"visible submission {submission_id} received_at must be ISO datetime text"
+            f"visible {label} {submission_id} received_at must be ISO datetime text"
         )
     try:
         received_at = datetime.fromisoformat(raw_received_at)
     except ValueError as error:
         raise ReplayCaseError(
-            f"visible submission {submission_id} received_at is invalid"
+            f"visible {label} {submission_id} received_at is invalid"
         ) from error
     if received_at.tzinfo is None or received_at.utcoffset() is None:
         raise ReplayCaseError(
-            f"visible submission {submission_id} received_at must be timezone-aware"
+            f"visible {label} {submission_id} received_at must be timezone-aware"
         )
     if received_at > stage.as_of_datetime:
         raise ReplayCaseError(
-            f"visible submission {submission_id} received_at exceeds stage cutoff"
+            f"visible {label} {submission_id} received_at exceeds stage cutoff"
         )
 
 

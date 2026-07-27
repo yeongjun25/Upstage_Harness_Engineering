@@ -37,6 +37,7 @@ from signaldart.schemas import (
     PortfolioMetric,
     ReplayBundle,
     ReplayManifest,
+    ReplayRuntimeArtifact,
     ReplayStage,
     ReviewPriority,
     RunLog,
@@ -46,6 +47,13 @@ from signaldart.schemas import (
     WarningCode,
 )
 from tests.factories import disclosure_payload, event_factory, snapshot_factory
+
+
+_REPLAY_FINANCIAL_PATH = "financial_rows/20260630000001-CFS.json"
+_REPLAY_FINANCIAL_BYTES = b'{"list":[]}'
+_REPLAY_FINANCIAL_SHA256 = (
+    "6d355a642ffed28c2afbda550638c33deb10c7f463ea5f2ce79a5ee5a8e15a4c"
+)
 
 
 def _financial_lineage_payload(
@@ -70,9 +78,7 @@ def _financial_lineage_payload(
     if period_start_date is None and cumulative:
         period_start_date = date(2025 if prior else 2026, 1, 1)
     if period_end_date is None:
-        end_month_day = (
-            (12, 31) if prior and not cumulative else report_end_month_day
-        )
+        end_month_day = (12, 31) if prior and not cumulative else report_end_month_day
         period_end_date = date(
             2025 if prior else 2026,
             end_month_day[0],
@@ -165,6 +171,12 @@ def _valid_replay_payload() -> dict[str, object]:
             },
             dict(stage),
         ],
+        "files": [
+            {
+                "path": _REPLAY_FINANCIAL_PATH,
+                "sha256": _REPLAY_FINANCIAL_SHA256,
+            }
+        ],
     }
     original_disclosure = disclosure_payload() | {
         "submission_id": "20260710000001",
@@ -199,12 +211,21 @@ def _valid_replay_payload() -> dict[str, object]:
                 "business_year": 2026,
                 "report_code": "11013",
                 "fs_div": "CFS",
-                "raw_rows_path": "financials.json",
+                "raw_rows_path": _REPLAY_FINANCIAL_PATH,
             }
         ],
         "history_events": [event_factory().model_dump()],
         "documents_dir": "documents",
         "ai_cache_dir": "ai_cache",
+        "runtime_artifacts": (
+            {
+                "relative_path": _REPLAY_FINANCIAL_PATH,
+                "sha256": _REPLAY_FINANCIAL_SHA256,
+                "data": _REPLAY_FINANCIAL_BYTES,
+                "role": "financial_row",
+                "namespace": None,
+            },
+        ),
     }
 
 
@@ -214,8 +235,18 @@ def test_model_rejects_unknown_raw_receipt_number() -> None:
         DisclosureSummary.model_validate(payload)
 
 
-@pytest.mark.parametrize("model", [DisclosureSummary, CBSubmissionSnapshot, SignalEvaluation])
-def test_public_contract_models_have_schema_version_and_strict_configuration(model: type) -> None:
+@pytest.mark.parametrize(
+    "model",
+    [
+        DisclosureSummary,
+        CBSubmissionSnapshot,
+        SignalEvaluation,
+        ReplayRuntimeArtifact,
+    ],
+)
+def test_public_contract_models_have_schema_version_and_strict_configuration(
+    model: type,
+) -> None:
     assert model.model_fields["schema_version"].default == "1.0"
     assert model.model_config["extra"] == "forbid"
     assert model.model_config["frozen"] is True
@@ -259,15 +290,25 @@ def test_absent_and_explicit_null_have_distinct_presence_round_trips() -> None:
     )
     assert absent.counterparty_entity is None
     assert explicit_null.counterparty_entity is None
-    assert absent.model_dump(mode="json")["field_presence"]["counterparty_entity"] is False
-    assert explicit_null.model_dump(mode="json")["field_presence"]["counterparty_entity"] is True
+    assert (
+        absent.model_dump(mode="json")["field_presence"]["counterparty_entity"] is False
+    )
+    assert (
+        explicit_null.model_dump(mode="json")["field_presence"]["counterparty_entity"]
+        is True
+    )
     assert "counterparty_entity" not in absent.sources
     assert "counterparty_entity" in explicit_null.sources
     assert CBSubmissionSnapshot.model_validate_json(absent.model_dump_json()) == absent
-    assert CBSubmissionSnapshot.model_validate_json(explicit_null.model_dump_json()) == explicit_null
+    assert (
+        CBSubmissionSnapshot.model_validate_json(explicit_null.model_dump_json())
+        == explicit_null
+    )
 
 
-def test_d2_presence_and_provenance_are_complete_canonical_and_version_matched() -> None:
+def test_d2_presence_and_provenance_are_complete_canonical_and_version_matched() -> (
+    None
+):
     snapshot = snapshot_factory()
     payload = snapshot.model_dump()
     payload["field_presence"] = {"amount_krw": True}
@@ -283,11 +324,15 @@ def test_d2_presence_and_provenance_are_complete_canonical_and_version_matched()
         CBSubmissionSnapshot.model_validate(payload)
 
 
-def test_strict_models_reject_coercible_python_values_but_accept_json_dates_and_decimals() -> None:
+def test_strict_models_reject_coercible_python_values_but_accept_json_dates_and_decimals() -> (
+    None
+):
     payload = disclosure_payload() | {"is_correction": 1}
     with pytest.raises(ValidationError):
         DisclosureSummary.model_validate(payload)
-    restored = CBSubmissionSnapshot.model_validate_json(snapshot_factory().model_dump_json())
+    restored = CBSubmissionSnapshot.model_validate_json(
+        snapshot_factory().model_dump_json()
+    )
     assert restored.receipt_date == date(2026, 7, 10)
     assert restored.coupon_rate_pct == Decimal("1.25")
 
@@ -315,13 +360,17 @@ def test_event_rejects_reverse_chronological_history() -> None:
         "original_submission_id": event.latest_submission_id,
         "latest_submission_id": event.original_submission_id,
         "latest_snapshot": event.snapshot_history[0].model_dump(),
-        "snapshot_history": [snapshot.model_dump() for snapshot in reversed(event.snapshot_history)],
+        "snapshot_history": [
+            snapshot.model_dump() for snapshot in reversed(event.snapshot_history)
+        ],
     }
     with pytest.raises(ValidationError):
         type(event).model_validate(reversed_history)
 
 
-def test_event_rejects_duplicate_submission_id_even_with_different_receipt_date() -> None:
+def test_event_rejects_duplicate_submission_id_even_with_different_receipt_date() -> (
+    None
+):
     event = event_factory()
     duplicate_history = event.model_dump()
     duplicate_history["snapshot_history"][1]["submission_id"] = "20260710000001"
@@ -405,14 +454,20 @@ def test_metadata_only_counterparty_change_does_not_create_material_dimension() 
 
 
 def test_f5_original_submission_is_not_applicable() -> None:
-    result = SignalEvaluation(code="F5", evaluation_status=EvaluationStatus.NOT_APPLICABLE)
+    result = SignalEvaluation(
+        code="F5", evaluation_status=EvaluationStatus.NOT_APPLICABLE
+    )
     assert result.model_dump(mode="json")["evaluation_status"] == "not_applicable"
 
 
 @pytest.mark.parametrize("normalized_type", ["CB_ISSUANCE_DECISION", "other"])
-def test_normalized_report_type_is_a_single_canonical_literal(normalized_type: str) -> None:
+def test_normalized_report_type_is_a_single_canonical_literal(
+    normalized_type: str,
+) -> None:
     with pytest.raises(ValidationError):
-        DisclosureSummary.model_validate(disclosure_payload() | {"normalized_type": normalized_type})
+        DisclosureSummary.model_validate(
+            disclosure_payload() | {"normalized_type": normalized_type}
+        )
     with pytest.raises(ValidationError):
         NormalizedReportName(
             normalized_type=normalized_type,
@@ -427,12 +482,16 @@ def test_signal_code_is_limited_to_f1_through_f5() -> None:
 
 
 def test_option_terms_are_lossless_text() -> None:
-    snapshot = snapshot_factory(put_option="Put at 100%", call_option="Issuer call at 110%")
+    snapshot = snapshot_factory(
+        put_option="Put at 100%", call_option="Issuer call at 110%"
+    )
     assert snapshot.put_option == "Put at 100%"
     assert snapshot.call_option == "Issuer call at 110%"
 
 
-def test_snapshot_status_has_explicit_absent_or_active_presence_and_provenance() -> None:
+def test_snapshot_status_has_explicit_absent_or_active_presence_and_provenance() -> (
+    None
+):
     absent = snapshot_factory(status=None)
     assert absent.status is None
     assert absent.field_presence["status"] is False
@@ -446,7 +505,8 @@ def test_d2_source_requires_a_precise_locator() -> None:
     snapshot = snapshot_factory()
     payload = snapshot.model_dump()
     payload["sources"]["amount_krw"] = {
-        "source_type": "dart_api", "source_submission_id": snapshot.submission_id
+        "source_type": "dart_api",
+        "source_submission_id": snapshot.submission_id,
     }
     with pytest.raises(ValidationError):
         CBSubmissionSnapshot.model_validate(payload)
@@ -466,7 +526,9 @@ def test_analysis_input_rejects_corporation_mismatch() -> None:
         )
 
 
-def test_complete_f1_history_requires_current_unique_in_window_events_and_safe_financial_data() -> None:
+def test_complete_f1_history_requires_current_unique_in_window_events_and_safe_financial_data() -> (
+    None
+):
     event = event_factory()
     disclosure = DisclosureSummary.model_validate(disclosure_payload())
     financial = FinancialSnapshot(
@@ -491,7 +553,9 @@ def test_complete_f1_history_requires_current_unique_in_window_events_and_safe_f
         AnalysisInputBundle(
             disclosure=disclosure,
             event=event,
-            financial_snapshot=financial.model_copy(update={"as_of_filing_date": date(2026, 7, 11)}),
+            financial_snapshot=financial.model_copy(
+                update={"as_of_filing_date": date(2026, 7, 11)}
+            ),
             recent_events=[event],
             f1_history_complete=True,
         )
@@ -505,7 +569,9 @@ def test_complete_f1_history_requires_current_unique_in_window_events_and_safe_f
         )
 
 
-def test_complete_f1_history_uses_original_receipt_and_inclusive_364_day_window() -> None:
+def test_complete_f1_history_uses_original_receipt_and_inclusive_364_day_window() -> (
+    None
+):
     as_of_date = date(2026, 7, 10)
     current = event_factory(event_id="evt-current", receipt_date=as_of_date)
     disclosure = DisclosureSummary.model_validate(disclosure_payload())
@@ -539,7 +605,9 @@ def test_complete_f1_history_uses_original_receipt_and_inclusive_364_day_window(
 def test_complete_f1_history_rejects_old_original_with_recent_correction() -> None:
     as_of_date = date(2026, 7, 10)
     current = event_factory(event_id="evt-current", receipt_date=as_of_date)
-    old = snapshot_factory("20250709000001", receipt_date=as_of_date - timedelta(days=365))
+    old = snapshot_factory(
+        "20250709000001", receipt_date=as_of_date - timedelta(days=365)
+    )
     correction = snapshot_factory("20260710000003", receipt_date=as_of_date)
     corrected_event = CBEvent(
         event_id="evt-old-original",
@@ -592,11 +660,16 @@ def test_financial_facts_require_exact_matching_lineage() -> None:
     base["lineage"].append(dict(assets_lineage))
     with pytest.raises(ValidationError):
         FinancialSnapshot.model_validate(base)
-    assert FinancialSnapshot.model_validate(_financial_snapshot_payload()).assets_current == 100
+    assert (
+        FinancialSnapshot.model_validate(_financial_snapshot_payload()).assets_current
+        == 100
+    )
 
 
 # Requirements: ORIGINAL:10,15 · DESIGN:6.10,9
-def test_analysis_input_binds_disclosure_date_to_latest_snapshot_before_financial_cutoff() -> None:
+def test_analysis_input_binds_disclosure_date_to_latest_snapshot_before_financial_cutoff() -> (
+    None
+):
     event = event_factory(receipt_date=date(2026, 7, 10))
     disclosure = DisclosureSummary.model_validate(
         disclosure_payload() | {"receipt_date": date(2026, 7, 20)}
@@ -724,7 +797,9 @@ def test_unresolved_status_conflict_crosses_event_and_analysis_handoff() -> None
         "warning_without_conflict",
     ],
 )
-def test_structured_document_conflict_invariants_reject_contradictions(mutation: str) -> None:
+def test_structured_document_conflict_invariants_reject_contradictions(
+    mutation: str,
+) -> None:
     snapshot = snapshot_factory()
     payload = snapshot.model_dump()
     payload["amount_krw"] = None
@@ -754,7 +829,9 @@ def test_structured_document_conflict_invariants_reject_contradictions(mutation:
     if mutation == "equal_candidates":
         conflict["document_candidate"]["value"] = 10_000_000_000
     elif mutation == "wrong_submission":
-        conflict["document_candidate"]["source"]["source_submission_id"] = "20260710000099"
+        conflict["document_candidate"]["source"]["source_submission_id"] = (
+            "20260710000099"
+        )
     elif mutation == "adopted_value":
         payload["amount_krw"] = 10_000_000_000
     elif mutation == "missing_warning":
@@ -849,7 +926,12 @@ def test_instant_lineage_uses_report_end_for_current_and_year_end_for_prior_bala
         year = 2025 if lineage["period_role"] == "prior" else 2026
         lineage["period_end_date"] = date(
             year,
-            *((12, 31) if lineage["period_role"] == "prior" and lineage["period_type"] == "instant" else expected_month_day),
+            *(
+                (12, 31)
+                if lineage["period_role"] == "prior"
+                and lineage["period_type"] == "instant"
+                else expected_month_day
+            ),
         )
         if lineage["concept"].startswith("operating_cash_flow_"):
             if report_code == "11011":
@@ -1115,7 +1197,9 @@ def test_analysis_context_for_original_forbids_previous_snapshot_and_vector() ->
 
 def test_analysis_context_rejects_financial_snapshot_from_another_company() -> None:
     event = event_factory(correction_count=0)
-    financial = FinancialSnapshot.model_validate(_financial_snapshot_payload()).model_copy(
+    financial = FinancialSnapshot.model_validate(
+        _financial_snapshot_payload()
+    ).model_copy(
         update={
             "corp_code": "00999999",
             "as_of_filing_date": event.latest_snapshot.receipt_date,
@@ -1251,7 +1335,9 @@ def test_analysis_result_enforces_f5_applicability(
 
 
 # Requirements: ORIGINAL:10,16 · DESIGN:6.9
-def test_event_registry_rejects_duplicate_ids_and_overlapping_submission_membership() -> None:
+def test_event_registry_rejects_duplicate_ids_and_overlapping_submission_membership() -> (
+    None
+):
     event = event_factory(event_id="evt-a")
     same_id = event.model_copy(update={"event_id": "evt-a"})
     with pytest.raises(ValidationError):
@@ -1278,6 +1364,67 @@ def test_replay_manifest_and_bundle_accept_approved_stage_bounded_shape() -> Non
     bundle = ReplayBundle.model_validate(_valid_replay_payload())
     assert bundle.manifest.watchlist_path == "config/watchlist.csv"
     assert bundle.stage.name == "T2"
+    assert bundle.artifact_bytes(_REPLAY_FINANCIAL_PATH) == _REPLAY_FINANCIAL_BYTES
+    with pytest.raises(KeyError):
+        bundle.artifact_bytes(f"./{_REPLAY_FINANCIAL_PATH}")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "duplicate_path",
+        "tampered_bytes",
+        "manifest_digest_mismatch",
+        "missing_candidate_artifact",
+        "wrong_role",
+        "extra_artifact",
+        "missing_declared_artifact",
+    ],
+)
+def test_replay_bundle_requires_exact_verified_runtime_artifact_closure(
+    mutation: str,
+) -> None:
+    payload = _valid_replay_payload()
+    raw_artifacts = payload["runtime_artifacts"]
+    assert isinstance(raw_artifacts, tuple)
+    artifacts = [dict(item) for item in raw_artifacts]
+    manifest = payload["manifest"]
+    assert isinstance(manifest, dict)
+    files = manifest["files"]
+    assert isinstance(files, list)
+    if mutation == "duplicate_path":
+        artifacts.append(dict(artifacts[0]))
+    elif mutation == "tampered_bytes":
+        artifacts[0]["data"] = b"tampered"
+    elif mutation == "manifest_digest_mismatch":
+        files[0]["sha256"] = "a" * 64
+    elif mutation == "missing_candidate_artifact":
+        artifacts.clear()
+    elif mutation == "wrong_role":
+        artifacts[0]["role"] = "document"
+    elif mutation == "extra_artifact":
+        artifacts.append(
+            {
+                "relative_path": "documents/extra.pdf",
+                "sha256": (
+                    "43cc23fa52b87b4cc1d02b5b114154151d6adddb17c9fddc06b027fa99e24008"
+                ),
+                "data": b"document",
+                "role": "document",
+                "namespace": None,
+            }
+        )
+    else:
+        files.append(
+            {
+                "path": "documents/missing.pdf",
+                "sha256": "a" * 64,
+            }
+        )
+    payload["runtime_artifacts"] = tuple(artifacts)
+
+    with pytest.raises(ValidationError):
+        ReplayBundle.model_validate(payload)
 
 
 def test_replay_stage_requires_timezone_aware_datetime() -> None:
@@ -1369,7 +1516,9 @@ def test_portfolio_analysis_rejects_cross_scope_or_cross_run_metric() -> None:
         )
 
 
-def test_portfolio_analysis_rejects_reversed_dates_invalid_dimensions_and_duplicate_metrics() -> None:
+def test_portfolio_analysis_rejects_reversed_dates_invalid_dimensions_and_duplicate_metrics() -> (
+    None
+):
     with pytest.raises(ValidationError):
         PortfolioAnalysis(
             run_id="run-1",
@@ -1502,8 +1651,15 @@ def test_run_log_runtime_mode_and_output_flags_serialize() -> None:
 
 
 def test_confidence_levels_and_portfolio_fields_serialize() -> None:
-    extraction = DocumentExtraction(submission_id="20260710000002", extraction_confidence=ConfidenceLevel.HIGH)
-    draft = EvidenceDraft(run_id="run-1", claim_code="F5", source_type="dart", confidence=ConfidenceLevel.MEDIUM)
+    extraction = DocumentExtraction(
+        submission_id="20260710000002", extraction_confidence=ConfidenceLevel.HIGH
+    )
+    draft = EvidenceDraft(
+        run_id="run-1",
+        claim_code="F5",
+        source_type="dart",
+        confidence=ConfidenceLevel.MEDIUM,
+    )
     metric = PortfolioMetric(
         run_id="run-1",
         scope=AnalysisScope.PILOT,
@@ -1512,9 +1668,14 @@ def test_confidence_levels_and_portfolio_fields_serialize() -> None:
         notes="note",
     )
     portfolio = PortfolioAnalysis(
-        run_id="run-1", scope=AnalysisScope.PILOT, company_count=1,
-        query_start_date=date(2026, 1, 1), query_end_date=date(2026, 7, 10),
-        correction_submission_count=2, compound_change_event_count=1, metrics=[metric],
+        run_id="run-1",
+        scope=AnalysisScope.PILOT,
+        company_count=1,
+        query_start_date=date(2026, 1, 1),
+        query_end_date=date(2026, 7, 10),
+        correction_submission_count=2,
+        compound_change_event_count=1,
+        metrics=[metric],
     )
     assert extraction.model_dump(mode="json")["extraction_confidence"] == "high"
     assert draft.model_dump(mode="json")["confidence"] == "medium"
@@ -1527,10 +1688,18 @@ def test_confidence_levels_and_portfolio_fields_serialize() -> None:
 
 def test_valid_json_handoff_fixture_validates() -> None:
     fixture = Path(__file__).parent / "fixtures" / "valid_analysis_input.json"
-    bundle = AnalysisInputBundle.model_validate_json(fixture.read_text(encoding="utf-8"))
+    bundle = AnalysisInputBundle.model_validate_json(
+        fixture.read_text(encoding="utf-8")
+    )
     assert bundle.event.latest_snapshot.submission_id == bundle.disclosure.submission_id
     assert bundle.f1_history_complete is True
-    assert {event.event_id for event in bundle.recent_events} == {"evt-001", "evt-prior-001"}
+    assert {event.event_id for event in bundle.recent_events} == {
+        "evt-001",
+        "evt-prior-001",
+    }
     assert bundle.financial_snapshot is not None
     assert bundle.financial_snapshot.lineage
-    assert bundle.event.latest_snapshot.sources["amount_krw"].source_submission_id == "20260710000002"
+    assert (
+        bundle.event.latest_snapshot.sources["amount_krw"].source_submission_id
+        == "20260710000002"
+    )
