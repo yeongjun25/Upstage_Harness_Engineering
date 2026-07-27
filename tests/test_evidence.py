@@ -108,6 +108,16 @@ def test_calculation_requires_registered_source_phase_parents_in_order() -> None
     assert [record.evidence_phase for record in builder.records] == ["source", "calculation"]
 
 
+def test_calculation_rejects_an_empty_source_parent_set() -> None:
+    builder = evidence.EvidenceBuilder(run_id="run-a")
+    draft = evidence_draft_factory(
+        claim_code="F2_RATIO", field_or_account="amount_over_assets", normalized_value=None
+    ).model_copy(update={"formula": "amount/assets", "result": "10.0"})
+
+    with pytest.raises(evidence.EvidenceReferenceError):
+        builder.add_calculation(draft, ())
+
+
 def test_calculation_parent_ids_are_sorted_deduplicated_and_idempotent() -> None:
     builder = evidence.EvidenceBuilder(run_id="run-a")
     amount = builder.add_source(evidence_draft_factory())
@@ -446,6 +456,31 @@ def test_source_builder_skips_present_but_blank_adopted_field() -> None:
         record.field_or_account == "use_of_proceeds.other_krw"
         for record in records
     )
+
+
+@pytest.mark.parametrize("blank_value", ["", "  \t\r\n"])
+def test_source_builder_skips_empty_or_whitespace_strings_but_keeps_zero_and_false(
+    blank_value: str,
+) -> None:
+    event = event_factory(correction_count=0)
+    snapshot_payload = event.latest_snapshot.model_dump()
+    snapshot_payload["counterparty_entity"] = blank_value
+    blank_snapshot = CBSubmissionSnapshot.model_validate(snapshot_payload)
+    blank_event = event.model_copy(
+        update={"latest_snapshot": blank_snapshot, "snapshot_history": [blank_snapshot]}
+    )
+    context = AnalysisContext(
+        run_id="run-a",
+        event=blank_event,
+        current_snapshot=blank_snapshot,
+        f1_history_complete=False,
+    )
+
+    records = evidence.build_evidence(context)
+    fields = {record.field_or_account: record.normalized_value for record in records}
+    assert "counterparty_entity" not in fields
+    assert fields["use_of_proceeds.operating_krw"] == 0
+    assert fields["collateral.exists"] is False
 
 
 def test_full_source_builder_order_is_stable_for_reordered_history() -> None:

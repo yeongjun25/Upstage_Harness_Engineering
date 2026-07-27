@@ -73,6 +73,8 @@ class EvidenceBuilder:
         self, draft: EvidenceDraft, source_ids: tuple[str, ...]
     ) -> EvidenceRecord:
         source_ids = tuple(sorted(set(source_ids)))
+        if not source_ids:
+            raise EvidenceReferenceError(())
         invalid = tuple(
             evidence_id
             for evidence_id in source_ids
@@ -158,7 +160,9 @@ def _snapshot_drafts(context: AnalysisContext) -> list[EvidenceDraft]:
         for field_path in sorted(snapshot.sources):
             source_location = snapshot.sources[field_path]
             normalized_value = _nested_value(snapshot, field_path)
-            if normalized_value in (None, {}):
+            if normalized_value in (None, {}) or (
+                isinstance(normalized_value, str) and not normalized_value.strip()
+            ):
                 continue
             draft = EvidenceDraft(
                 run_id=context.run_id,
