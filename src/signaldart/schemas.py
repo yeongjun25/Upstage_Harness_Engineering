@@ -1367,6 +1367,14 @@ class DocumentChangedField(StrictModel):
     source_page: NonNegativeInt | None = None
     source_section: str | None = None
 
+    @model_validator(mode="after")
+    def validate_optional_text(self) -> "DocumentChangedField":
+        if self.evidence_text is not None and not self.evidence_text.strip():
+            raise ValueError("evidence_text cannot be blank when supplied")
+        if self.source_section is not None and not self.source_section.strip():
+            raise ValueError("source_section cannot be blank when supplied")
+        return self
+
 
 class DocumentExtractionRequest(StrictModel):
     case_id: str
@@ -1392,7 +1400,20 @@ class DocumentExtractionResult(StrictModel):
     extraction: DocumentExtraction | None = None
     usable_changes: bool
     warning_codes: list[WarningCode] = Field(default_factory=list)
-    source: str
+    source: Literal["live", "cache", "unavailable", "not_required"]
+    conflicts: list[StructuredDocumentConflict] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_document_result(self) -> "DocumentExtractionResult":
+        if len(self.warning_codes) != len(set(self.warning_codes)):
+            raise ValueError("warning_codes cannot contain duplicates")
+        has_conflict = bool(self.conflicts)
+        marked_conflict = WarningCode.STRUCTURED_DOCUMENT_CONFLICT in self.warning_codes
+        if has_conflict != marked_conflict:
+            raise ValueError("document conflicts require STRUCTURED_DOCUMENT_CONFLICT")
+        if has_conflict and self.usable_changes:
+            raise ValueError("conflicted document changes cannot be usable")
+        return self
 
 
 class EvidenceCanonicalKey(StrictModel):
