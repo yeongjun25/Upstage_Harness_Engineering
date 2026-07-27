@@ -148,33 +148,35 @@ class DartClient:
                 collected.setdefault(receipt, row)
         return list(collected.values())
 
-    def fetch_cb_records(self, submission_ids: Sequence[str]) -> tuple[RawApiResponse, ...]:
-        known = tuple(dict.fromkeys(submission_ids))
-        if not known:
-            raise ValueError("known submission_ids are required")
-        records: list[RawApiResponse] = []
-        for submission_id in known:
-            if not submission_id:
-                raise ValueError("known submission_ids must not be blank")
-            response = self._request_json(
-                CB_ENDPOINT,
-                {"crtfc_key": self._api_key, "rcept_no": submission_id},
-            )
-            if response is None:
-                continue
-            returned = _returned_receipt(response.payload)
-            if returned != submission_id:
-                raise DartResponseError("CB response receipt does not match request")
-            records.append(
-                RawApiResponse(
-                    endpoint=response.endpoint,
-                    request_params=response.request_params,
-                    content=response.content,
-                    payload=response.payload,
-                    submission_ids=(submission_id,),
-                )
-            )
-        return tuple(records)
+    def fetch_cb_records(
+        self,
+        corp_code: str,
+        first_receipt_start: date,
+        first_receipt_end: date,
+        known_submission_ids: Sequence[str],
+    ) -> RawApiResponse:
+        known = _validated_known_ids(known_submission_ids)
+        if first_receipt_start > first_receipt_end:
+            raise ValueError("first receipt start must not be after end")
+        response = self._request_json(
+            CB_ENDPOINT,
+            {
+                "crtfc_key": self._api_key,
+                "corp_code": corp_code,
+                "bgn_de": first_receipt_start.strftime("%Y%m%d"),
+                "end_de": first_receipt_end.strftime("%Y%m%d"),
+            },
+        )
+        if response is None:
+            raise DartResponseError("structured CB response is missing known submissions")
+        validated_ids = validate_structured_cb_payload(response.payload, known)
+        return RawApiResponse(
+            endpoint=response.endpoint,
+            request_params=response.request_params,
+            content=response.content,
+            payload=response.payload,
+            submission_ids=validated_ids,
+        )
 
     def fetch_document(self, submission_id: str) -> RawBinaryResponse:
         if not submission_id:
@@ -371,14 +373,6 @@ def _submission_ids(rows: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
     return tuple(receipt for row in rows if (receipt := _receipt_number(row)) is not None)
 
 
-def _returned_receipt(payload: Mapping[str, Any]) -> str | None:
-    direct = _receipt_number(payload)
-    if direct is not None:
-        return direct
-    rows = _rows(payload)
-    return _receipt_number(rows[0]) if rows else None
-
-
 def _is_cb_report(value: object) -> bool:
     return isinstance(value, str) and "전환사채권발행결정" in "".join(value.split())
 
@@ -392,3 +386,37 @@ def target_submission_ids(pages: Sequence[RawApiResponse]) -> tuple[str, ...]:
             if receipt is not None and _is_cb_report(row.get("report_nm")):
                 discovered.setdefault(receipt, None)
     return tuple(discovered)
+
+
+def validate_structured_cb_payload(
+    payload: Mapping[str, Any], known_submission_ids: Sequence[str]
+) -> tuple[str, ...]:
+    """Require the range response rows to equal the discovered submission set."""
+    known = _validated_known_ids(known_submission_ids)
+    if payload.get("status") != "000":
+        raise DartResponseError("structured CB response is missing known submissions")
+
+    seen: set[str] = set()
+    for row in _rows(payload):
+        receipt = _receipt_number(row)
+        if receipt is None:
+            raise DartResponseError("structured CB row has no submission ID")
+        if receipt in seen:
+            raise DartResponseError("structured CB response has duplicate submission IDs")
+        seen.add(receipt)
+
+    known_set = set(known)
+    if seen - known_set:
+        raise DartResponseError("structured CB response has unknown submission IDs")
+    if known_set - seen:
+        raise DartResponseError("structured CB response is missing known submissions")
+    return known
+
+
+def _validated_known_ids(submission_ids: Sequence[str]) -> tuple[str, ...]:
+    known = tuple(submission_ids)
+    if not known or any(not value for value in known):
+        raise ValueError("known submission_ids are required")
+    if len(known) != len(set(known)):
+        raise ValueError("duplicate known submission_ids")
+    return known

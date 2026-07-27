@@ -18,8 +18,10 @@ import requests
 from signaldart.dart_client import (
     ArchiveEntry,
     DartClient,
+    DartResponseError,
     FixtureCollector,
     target_submission_ids,
+    validate_structured_cb_payload,
 )
 
 
@@ -55,6 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--corp-code", required=True, type=_corp_code)
     parser.add_argument("--start", required=True, type=date.fromisoformat)
     parser.add_argument("--end", required=True, type=date.fromisoformat)
+    parser.add_argument("--first-receipt-start", required=True, type=date.fromisoformat)
+    parser.add_argument("--first-receipt-end", required=True, type=date.fromisoformat)
     parser.add_argument("--output-root", required=True, type=Path)
     parser.add_argument("--api-key-env", default="OPENDART_API_KEY", type=_env_name)
     return parser
@@ -76,6 +80,8 @@ def main(
 ) -> int:
     if args.start > args.end:
         raise ValueError("start date must not be after end date")
+    if args.first_receipt_start > args.first_receipt_end:
+        raise ValueError("first receipt start must not be after end")
 
     api_key = os.environ.get(args.api_key_env)
     if not api_key:
@@ -110,13 +116,24 @@ def main(
         submission_ids = target_submission_ids(pages)
         _validate_submission_ids(submission_ids)
         if submission_ids:
-            for response in client.fetch_cb_records(submission_ids):
-                submission_id = _single_submission_id(response.submission_ids)
-                entries.append(
-                    collector.archive_json(
-                        response, staging / "cb" / f"{submission_id}.json"
-                    )
+            structured_response = client.fetch_cb_records(
+                args.corp_code,
+                args.first_receipt_start,
+                args.first_receipt_end,
+                submission_ids,
+            )
+            validated_ids = validate_structured_cb_payload(
+                structured_response.payload, submission_ids
+            )
+            if tuple(structured_response.submission_ids) != validated_ids:
+                raise DartResponseError(
+                    "structured CB response metadata does not match known submissions"
                 )
+            entries.append(
+                collector.archive_json(
+                    structured_response, staging / "cb" / "cvbdIsDecsn.json"
+                )
+            )
             for submission_id in submission_ids:
                 entries.append(
                     collector.archive_bytes(
@@ -132,6 +149,8 @@ def main(
             "corp_code": args.corp_code,
             "query_start_date": args.start.isoformat(),
             "query_end_date": args.end.isoformat(),
+            "first_receipt_start_date": args.first_receipt_start.isoformat(),
+            "first_receipt_end_date": args.first_receipt_end.isoformat(),
             "submission_ids": list(submission_ids),
             "entries": collector.manifest_entries(entries),
         }
@@ -147,13 +166,6 @@ def main(
 def _validate_submission_ids(submission_ids: tuple[str, ...]) -> None:
     if any(not _SUBMISSION_ID.fullmatch(value) for value in submission_ids):
         raise ValueError("OpenDART returned a path-unsafe submission ID")
-
-
-def _single_submission_id(submission_ids: tuple[str, ...]) -> str:
-    if len(submission_ids) != 1:
-        raise ValueError("archive response must identify exactly one submission")
-    _validate_submission_ids(submission_ids)
-    return submission_ids[0]
 
 
 def _write_and_validate_manifest(

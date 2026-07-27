@@ -112,15 +112,90 @@ def test_unknown_status_and_bad_total_page_raise_sanitized_typed_errors() -> Non
         DartClient("secret", session=malformed).fetch_disclosures("00123456", date(2026, 1, 1), date(2026, 1, 2))
 
 
-def test_cb_endpoint_only_accepts_known_submission_and_verifies_returned_receipt() -> None:
+def test_cb_endpoint_uses_corp_and_first_receipt_range_and_preserves_raw_response() -> None:
+    content = b'{"status":"000","list":[{"rcept_no":"20260101000001"}]}\n'
+    session = FakeSession(
+        [
+            FakeResponse(
+                {
+                    "status": "000",
+                    "list": [{"rcept_no": "20260101000001"}],
+                },
+                content=content,
+            )
+        ]
+    )
+    response = DartClient("secret", session=session).fetch_cb_records(
+        "00123456",
+        date(2025, 1, 1),
+        date(2026, 1, 2),
+        ["20260101000001"],
+    )
+
+    assert session.calls[0].params == {
+        "crtfc_key": "secret",
+        "corp_code": "00123456",
+        "bgn_de": "20250101",
+        "end_de": "20260102",
+    }
+    assert response.content == content
+    assert response.submission_ids == ("20260101000001",)
+    assert response.payload["list"] == [{"rcept_no": "20260101000001"}]
+
+
+def test_cb_endpoint_requires_a_nonempty_unique_known_set_without_requesting() -> None:
+    session = FakeSession([])
+    client = DartClient("secret", session=session)
+    with pytest.raises(ValueError, match="known"):
+        client.fetch_cb_records(
+            "00123456", date(2025, 1, 1), date(2026, 1, 2), []
+        )
+    with pytest.raises(ValueError, match="duplicate"):
+        client.fetch_cb_records(
+            "00123456",
+            date(2025, 1, 1),
+            date(2026, 1, 2),
+            ["20260101000001", "20260101000001"],
+        )
+    assert session.calls == []
+
+
+@pytest.mark.parametrize(
+    ("rows", "match"),
+    [
+        ([{"rcept_no": "20260101000099"}], "unknown"),
+        ([{"rcept_no": "20260101000001"}, {"rcept_no": "20260101000001"}], "duplicate"),
+        ([{"rcept_no": "20260101000001"}], "missing"),
+    ],
+)
+def test_cb_endpoint_rejects_unknown_duplicate_and_missing_rows(
+    rows: list[dict[str, str]], match: str
+) -> None:
     client = DartClient(
         "secret",
-        session=FakeSession([FakeResponse({"status": "000", "rcept_no": "wrong", "list": []})]),
+        session=FakeSession([FakeResponse({"status": "000", "list": rows})]),
     )
-    with pytest.raises(ValueError, match="known"):
-        client.fetch_cb_records([])
-    with pytest.raises(DartResponseError, match="receipt"):
-        client.fetch_cb_records(["20260101000001"])
+    with pytest.raises(DartResponseError, match=match):
+        client.fetch_cb_records(
+            "00123456",
+            date(2025, 1, 1),
+            date(2026, 1, 2),
+            ["20260101000001", "20260102000002"],
+        )
+
+
+def test_cb_endpoint_no_data_is_failure_for_nonempty_known_set() -> None:
+    client = DartClient(
+        "secret",
+        session=FakeSession([FakeResponse({"status": "013", "message": "none"})]),
+    )
+    with pytest.raises(DartResponseError, match="missing"):
+        client.fetch_cb_records(
+            "00123456",
+            date(2025, 1, 1),
+            date(2026, 1, 2),
+            ["20260101000001"],
+        )
 
 
 def test_archiving_preserves_exact_bytes_checksum_redacts_key_and_promotes_pair(tmp_path: Path) -> None:
