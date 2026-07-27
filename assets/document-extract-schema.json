@@ -13,17 +13,17 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["schema_version", "field", "before", "after", "evidence_text", "source_page", "source_section"],
+        "required": ["schema_version", "field", "before", "after", "source_page", "source_section"],
         "properties": {
           "schema_version": {"const": "1.0"},
           "field": {"type": "string", "minLength": 1},
           "before": {},
           "after": {},
-          "evidence_text": {"type": ["string", "null"]},
+          "evidence_text": {"type": ["string", "null"], "pattern": ".*\\S.*"},
           "source_page": {"type": ["integer", "null"], "minimum": 0},
-          "source_section": {"type": ["string", "null"]}
+          "source_section": {"type": ["string", "null"], "pattern": ".*\\S.*"}
         },
-        "anyOf": [{"properties": {"source_page": {"type": "integer"}}}, {"properties": {"source_section": {"type": "string", "minLength": 1}}}]
+        "anyOf": [{"properties": {"source_page": {"type": "integer"}}}, {"properties": {"source_section": {"type": "string", "pattern": ".*\\S.*"}}}]
       }
     },
     "collateral_change": {"type": ["boolean", "null"]},

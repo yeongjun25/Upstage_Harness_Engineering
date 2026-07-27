@@ -59,7 +59,18 @@ class ValidatedJsonCache:
         self._require_safe_segment(namespace, "namespace")
         if not _SHA256.fullmatch(cache_key):
             raise ValueError("cache_key must be a lowercase SHA-256 hex digest")
-        return self.root / "replay" / "cases" / case_id / "ai_cache" / namespace / f"{cache_key}.json"
+        cases_root = (self.root / "replay" / "cases").resolve()
+        case_root = (cases_root / case_id).resolve()
+        if case_root.parent != cases_root:
+            raise ValueError("case_id resolves outside the Replay cases root")
+        namespaces_root = (case_root / "ai_cache").resolve()
+        namespace_root = (namespaces_root / namespace).resolve()
+        if namespace_root.parent != namespaces_root:
+            raise ValueError("namespace resolves outside the case cache root")
+        path = (namespace_root / f"{cache_key}.json").resolve()
+        if path.parent != namespace_root:
+            raise ValueError("cache key resolves outside its namespace")
+        return path
 
     def read(
         self,
@@ -131,14 +142,6 @@ class ValidatedJsonCache:
         # the same contract used by cache reads.
         type(payload).model_validate_json(canonical_json_bytes(serialized))
         path = self.cache_path(case_id, namespace, cache_key)
-        if path.exists():
-            existing = self.read(
-                case_id, namespace, cache_key, schema_version, adapter_version, type(payload),
-                json_schema=json_schema,
-            )
-            if existing.payload is None:
-                return False
-            return True
         record = {
             "cache_key": cache_key,
             "schema_version": schema_version,
@@ -154,9 +157,24 @@ class ValidatedJsonCache:
                 stream.write(canonical_json_bytes(record))
                 stream.flush()
                 os.fsync(stream.fileno())
-            # The file did not exist at the check above. replace is still atomic;
-            # a concurrent cache writer may only supply the same deterministic key.
-            os.replace(temporary_name, path)
+            try:
+                # A hard-link publish creates the destination atomically and
+                # fails if *anything* already occupies it.  Unlike replace(),
+                # this cannot overwrite corrupt evidence or a concurrent writer.
+                os.link(temporary_name, path)
+            except FileExistsError:
+                expected_submission_id = getattr(payload, "submission_id", None)
+                existing = self.read(
+                    case_id,
+                    namespace,
+                    cache_key,
+                    schema_version,
+                    adapter_version,
+                    type(payload),
+                    json_schema=json_schema,
+                    expected_submission_id=expected_submission_id,
+                )
+                return existing.payload == payload
         finally:
             if os.path.exists(temporary_name):
                 os.unlink(temporary_name)
@@ -164,5 +182,5 @@ class ValidatedJsonCache:
 
     @staticmethod
     def _require_safe_segment(value: str, name: str) -> None:
-        if not _SAFE_SEGMENT.fullmatch(value):
+        if value in {".", ".."} or not _SAFE_SEGMENT.fullmatch(value):
             raise ValueError(f"{name} contains an unsafe path segment")

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 from signaldart.ai_cache import ValidatedJsonCache
 from signaldart.document_ai import document_cache_key
@@ -65,3 +68,40 @@ def test_corrupt_or_wrong_submission_cache_is_miss_not_overwritten(tmp_path: Pat
     assert path.read_text(encoding="utf-8") != original
     assert not cache.write("case-a", "document_ai", key, "1.0", "adapter-1", payload)
     assert path.read_text(encoding="utf-8") == "{not-json"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "namespace"),
+    [(".", "document_ai"), ("..", "document_ai"), ("case-a", "."), ("case-a", "..")],
+)
+def test_cache_rejects_traversal_segments(
+    tmp_path: Path, case_id: str, namespace: str
+) -> None:
+    cache = ValidatedJsonCache(tmp_path)
+    with pytest.raises(ValueError, match="unsafe"):
+        cache.cache_path(case_id, namespace, "c" * 64)
+
+
+def test_concurrent_publish_never_overwrites_same_key_with_other_submission(
+    tmp_path: Path,
+) -> None:
+    cache = ValidatedJsonCache(tmp_path)
+    key = "d" * 64
+    first = DocumentExtraction(submission_id="20260710000001")
+    second = DocumentExtraction(submission_id="20260710000002")
+
+    def publish(payload: DocumentExtraction) -> bool:
+        return cache.write("case-a", "document_ai", key, "1.0", "adapter-1", payload)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(publish, (first, second)))
+
+    assert sorted(results) == [False, True]
+    path = cache.cache_path("case-a", "document_ai", key)
+    original_bytes = path.read_bytes()
+    record = json.loads(original_bytes)
+    assert record["payload"]["submission_id"] in {
+        first.submission_id,
+        second.submission_id,
+    }
+    assert path.read_bytes() == original_bytes

@@ -1361,11 +1361,11 @@ class NormalizedReportName(StrictModel):
 
 class DocumentChangedField(StrictModel):
     field: str
-    before: ExchangeValue = None
-    after: ExchangeValue = None
+    before: ExchangeValue
+    after: ExchangeValue
     evidence_text: str | None = None
-    source_page: NonNegativeInt | None = None
-    source_section: str | None = None
+    source_page: NonNegativeInt | None
+    source_section: str | None
 
     @model_validator(mode="after")
     def validate_optional_text(self) -> "DocumentChangedField":
@@ -1373,6 +1373,8 @@ class DocumentChangedField(StrictModel):
             raise ValueError("evidence_text cannot be blank when supplied")
         if self.source_section is not None and not self.source_section.strip():
             raise ValueError("source_section cannot be blank when supplied")
+        if self.source_page is None and self.source_section is None:
+            raise ValueError("document change requires a page or section locator")
         return self
 
 
