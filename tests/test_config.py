@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,37 @@ def test_watchlist_rejects_duplicate_active_corp_codes(tmp_path: Path) -> None:
         load_watchlist(write_rows(tmp_path, rows))
 
 
+@pytest.mark.parametrize("required_column", ["corp_code", "corp_name", "test_role", "active"])
+def test_watchlist_rejects_missing_required_header(
+    tmp_path: Path, required_column: str
+) -> None:
+    rows = valid_watchlist_rows()
+    for row in rows:
+        del row[required_column]
+    with pytest.raises(ConfigError, match=required_column):
+        load_watchlist(write_rows(tmp_path, rows))
+
+
+@pytest.mark.parametrize("required_field", ["corp_code", "corp_name", "test_role", "active"])
+def test_watchlist_rejects_blank_required_value(
+    tmp_path: Path, required_field: str
+) -> None:
+    rows = valid_watchlist_rows()
+    rows[0][required_field] = "   "
+    with pytest.raises(ConfigError, match=required_field):
+        load_watchlist(write_rows(tmp_path, rows))
+
+
+def test_watchlist_rejects_duplicate_corp_code_in_inactive_row(tmp_path: Path) -> None:
+    rows = valid_watchlist_rows()
+    inactive_duplicate = rows[0].copy()
+    inactive_duplicate["corp_name"] = "Inactive duplicate"
+    inactive_duplicate["active"] = "false"
+    rows.append(inactive_duplicate)
+    with pytest.raises(ConfigError, match="duplicate corp_code"):
+        load_watchlist(write_rows(tmp_path, rows))
+
+
 def test_replay_settings_reject_live_mode(tmp_path: Path) -> None:
     path = write_config(tmp_path, execution={"mode": "live"})
     with pytest.raises(ConfigError, match="replay"):
@@ -83,8 +115,37 @@ def test_settings_reject_unknown_keys(tmp_path: Path) -> None:
         load_settings(path)
 
 
+def test_settings_reject_user_supplied_config_path(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        Path("config/config.yaml").read_text(encoding="utf-8")
+        + "\nconfig_path: untrusted-value\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="config_path"):
+        load_settings(path)
+
+
 def test_approved_config_loads_as_replay_only_contract() -> None:
     settings = load_settings(Path("config/config.yaml"))
     assert settings.execution.mode == "replay"
     assert settings.monitoring.required_active_company_count == 8
     assert settings.signals.f5_amount_change_krw == 500000000
+
+
+def test_percentage_thresholds_are_decimal_safe() -> None:
+    signals = load_settings(Path("config/config.yaml")).signals
+    thresholds = (
+        signals.f2_financing_to_assets_pct,
+        signals.f4_debt_ratio_increase_pp,
+        signals.f5_amount_change_pct,
+        signals.f5_purpose_reallocation_pct,
+    )
+    assert thresholds == (
+        Decimal("10.0"),
+        Decimal("20.0"),
+        Decimal("5.0"),
+        Decimal("10.0"),
+    )
+    assert all(isinstance(value, Decimal) for value in thresholds)
+    assert signals.f2_financing_to_assets_pct + Decimal("0.1") == Decimal("10.1")

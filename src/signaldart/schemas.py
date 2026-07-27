@@ -27,6 +27,9 @@ from pydantic import (
 
 CorpCode = Annotated[str, StringConstraints(pattern=r"^\d{8}$", strict=True)]
 SubmissionId = Annotated[str, StringConstraints(min_length=1, strict=True)]
+NonBlankString = Annotated[
+    str, StringConstraints(min_length=1, pattern=r".*\S.*", strict=True)
+]
 NonNegativeInt = Annotated[int, Field(ge=0, strict=True)]
 NonNegativeDecimal = Annotated[Decimal, Field(ge=0)]
 ReportCode = Literal["11011", "11012", "11013", "11014"]
@@ -166,11 +169,11 @@ class ConfidenceLevel(StrEnum):
 # D.1 collection records
 class WatchlistEntry(StrictModel):
     corp_code: CorpCode
-    corp_name: str
+    corp_name: NonBlankString
     stock_code: str | None = None
     market: str | None = None
-    test_role: str | None = None
-    active: bool = True
+    test_role: NonBlankString
+    active: bool
     note: str | None = None
 
 
@@ -1148,12 +1151,12 @@ class FinancialSettings(StrictModel):
 
 class SignalConfig(StrictModel):
     f1_repeated_cb_event_count: NonNegativeInt
-    f2_financing_to_assets_pct: float
-    f4_debt_ratio_increase_pp: float
+    f2_financing_to_assets_pct: NonNegativeDecimal
+    f4_debt_ratio_increase_pp: NonNegativeDecimal
     f5_payment_date_abs_change_days: NonNegativeInt
-    f5_amount_change_pct: float
+    f5_amount_change_pct: NonNegativeDecimal
     f5_amount_change_krw: NonNegativeInt
-    f5_purpose_reallocation_pct: float
+    f5_purpose_reallocation_pct: NonNegativeDecimal
     f5_detect_maturity_change: bool
     f5_detect_conversion_period_change: bool
     f5_detect_option_change: bool
@@ -1212,7 +1215,6 @@ class AppSettings(StrictModel):
     analysis: AnalysisSettings
     outputs: OutputSettings
     replay: ReplaySettings
-    config_path: str | None = None
 
 
 class AccountMapping(StrictModel):
