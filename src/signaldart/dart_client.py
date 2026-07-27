@@ -10,10 +10,12 @@ import hashlib
 import json
 import os
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 
 LIST_ENDPOINT = "https://opendart.fss.or.kr/api/list.json"
@@ -65,6 +67,8 @@ class RawBinaryResponse:
 class ArchiveEntry:
     path: str
     sha256: str
+    metadata_path: str
+    metadata_sha256: str
 
 
 class DartClient:
@@ -111,8 +115,8 @@ class DartClient:
             payload = response.payload
             try:
                 total_page = int(payload.get("total_page", "1"))
-            except (TypeError, ValueError) as error:
-                raise DartResponseError("invalid total_page") from error
+            except (TypeError, ValueError):
+                raise DartResponseError("invalid total_page") from None
             if total_page < 1:
                 raise DartResponseError("invalid total_page")
             if expected_total is None:
@@ -133,11 +137,13 @@ class DartClient:
         return tuple(pages)
 
     def fetch_disclosures(self, corp_code: str, start: date, end: date) -> list[dict[str, Any]]:
+        pages = self.fetch_disclosure_pages(corp_code, start, end)
+        target_ids = set(target_submission_ids(pages))
         collected: dict[str, dict[str, Any]] = {}
-        for page in self.fetch_disclosure_pages(corp_code, start, end):
+        for page in pages:
             for row in _rows(page.payload):
                 receipt = _receipt_number(row)
-                if receipt is None or not _is_cb_report(row.get("report_nm")):
+                if receipt not in target_ids:
                     continue
                 collected.setdefault(receipt, row)
         return list(collected.values())
@@ -175,6 +181,7 @@ class DartClient:
             raise ValueError("submission_id is required")
         params = {"crtfc_key": self._api_key, "rcept_no": submission_id}
         for attempt in range(1, self.retry_count + 1):
+            failed = False
             try:
                 response = self.session.get(DOCUMENT_ENDPOINT, params=params, timeout=self.timeout_seconds)
                 response.raise_for_status()
@@ -184,23 +191,31 @@ class DartClient:
                     content=response.content,
                     submission_ids=(submission_id,),
                 )
-            except Exception as error:
+            except Exception:
                 if attempt == self.retry_count:
-                    raise DartTemporaryError("OpenDART document request failed") from error
-                self.sleeper(2 ** (attempt - 1))
+                    failed = True
+            if failed:
+                raise DartTemporaryError("OpenDART document request failed") from None
+            self.sleeper(2 ** (attempt - 1))
         raise AssertionError("retry loop exhausted")
 
     def _request_json(self, endpoint: str, params: dict[str, str]) -> RawApiResponse | None:
         for attempt in range(1, self.retry_count + 1):
+            failed = False
+            parsed: Mapping[str, Any] | None = None
             try:
                 response = self.session.get(endpoint, params=params, timeout=self.timeout_seconds)
                 response.raise_for_status()
-                parsed = response.json()
-                if not isinstance(parsed, Mapping):
+                candidate = response.json()
+                if not isinstance(candidate, Mapping):
                     raise ValueError("JSON response is not an object")
-            except Exception as error:
+                parsed = candidate
+            except Exception:
                 if attempt == self.retry_count:
-                    raise DartTemporaryError("OpenDART request failed") from error
+                    failed = True
+            if failed:
+                raise DartTemporaryError("OpenDART request failed") from None
+            if parsed is None:
                 self.sleeper(2 ** (attempt - 1))
                 continue
 
@@ -216,13 +231,24 @@ class DartClient:
             if status in NO_DATA_DART_STATUS:
                 return None
             if status not in RETRYABLE_DART_STATUS or attempt == self.retry_count:
-                raise DartResponseError(f"OpenDART returned status {status!r}")
+                raise DartResponseError("OpenDART returned a non-success status")
             self.sleeper(2 ** (attempt - 1))
         raise AssertionError("retry loop exhausted")
 
 
 class FixtureCollector:
     """Persist response bytes and a validated sidecar without serializing them again."""
+
+    def __init__(
+        self,
+        *,
+        archive_root: Path | None = None,
+        clock: Callable[[], datetime] | None = None,
+        replacer: Callable[[Path, Path], None] | None = None,
+    ) -> None:
+        self.archive_root = archive_root.resolve() if archive_root is not None else None
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.replacer = replacer or (lambda source, target: source.replace(target))
 
     def archive_json(self, response: RawApiResponse, destination: Path) -> ArchiveEntry:
         # Parsing is intentionally retained only as a validation guard; the exact bytes win.
@@ -241,20 +267,25 @@ class FixtureCollector:
         submission_ids: tuple[str, ...],
         destination: Path,
     ) -> ArchiveEntry:
+        self._ensure_within_root(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
+        metadata_path = destination.with_name(destination.name + ".metadata.json")
+        if destination.exists() or metadata_path.exists():
+            raise FileExistsError(f"archive pair already exists: {destination.name}")
         digest = hashlib.sha256(content).hexdigest()
         metadata = {
             "source": "OpenDART",
-            "endpoint": Path(endpoint).name,
+            "endpoint": Path(urlsplit(endpoint).path).name,
             "request_params_redacted": _redacted(dict(request_params)),
-            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "collected_at": self.clock().astimezone(timezone.utc).isoformat(),
             "source_url": _official_url(endpoint),
             "submission_ids": list(submission_ids),
             "sha256": digest,
         }
-        metadata_path = destination.with_name(destination.name + ".metadata.json")
-        payload_tmp = destination.with_name(destination.name + ".tmp")
-        metadata_tmp = metadata_path.with_name(metadata_path.name + ".tmp")
+        transaction_id = uuid.uuid4().hex
+        payload_tmp = destination.with_name(f".{destination.name}.{transaction_id}.tmp")
+        metadata_tmp = metadata_path.with_name(f".{metadata_path.name}.{transaction_id}.tmp")
+        payload_promoted = False
         try:
             payload_tmp.write_bytes(content)
             metadata_bytes = json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -263,20 +294,54 @@ class FixtureCollector:
                 raise DartResponseError("archive checksum validation failed")
             if json.loads(metadata_tmp.read_text(encoding="utf-8"))["sha256"] != digest:
                 raise DartResponseError("archive metadata validation failed")
-            payload_tmp.replace(destination)
-            metadata_tmp.replace(metadata_path)
+            self.replacer(payload_tmp, destination)
+            payload_promoted = True
+            self.replacer(metadata_tmp, metadata_path)
         except Exception:
+            if payload_promoted:
+                destination.unlink(missing_ok=True)
+                metadata_path.unlink(missing_ok=True)
             payload_tmp.unlink(missing_ok=True)
             metadata_tmp.unlink(missing_ok=True)
             raise
-        return ArchiveEntry(path=destination.name, sha256=digest)
+        metadata_digest = hashlib.sha256(metadata_path.read_bytes()).hexdigest()
+        return ArchiveEntry(
+            path=self._relative_path(destination),
+            sha256=digest,
+            metadata_path=self._relative_path(metadata_path),
+            metadata_sha256=metadata_digest,
+        )
 
     @staticmethod
     def manifest_entries(entries: Sequence[ArchiveEntry]) -> list[dict[str, str]]:
-        return [
-            {"path": entry.path.replace(os.sep, "/"), "sha256": entry.sha256}
-            for entry in sorted(entries, key=lambda item: item.path)
+        files = [
+            item
+            for entry in entries
+            for item in (
+                {"path": entry.path.replace(os.sep, "/"), "sha256": entry.sha256},
+                {
+                    "path": entry.metadata_path.replace(os.sep, "/"),
+                    "sha256": entry.metadata_sha256,
+                },
+            )
         ]
+        return sorted(files, key=lambda item: item["path"])
+
+    def _relative_path(self, path: Path) -> str:
+        if self.archive_root is None:
+            return path.name
+        try:
+            return path.resolve().relative_to(self.archive_root).as_posix()
+        except ValueError as error:
+            raise ValueError("archive destination escapes archive root") from error
+
+    def _ensure_within_root(self, path: Path) -> None:
+        if self.archive_root is None:
+            return
+        try:
+            path.resolve().relative_to(self.archive_root)
+        except ValueError as error:
+            raise ValueError("archive destination escapes archive root") from error
 
 
 def _redacted(params: Mapping[str, str]) -> dict[str, str]:
@@ -284,7 +349,8 @@ def _redacted(params: Mapping[str, str]) -> dict[str, str]:
 
 
 def _official_url(endpoint: str) -> str:
-    return endpoint.split("?", 1)[0]
+    parts = urlsplit(endpoint)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
 
 def _rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -315,3 +381,14 @@ def _returned_receipt(payload: Mapping[str, Any]) -> str | None:
 
 def _is_cb_report(value: object) -> bool:
     return isinstance(value, str) and "전환사채권발행결정" in "".join(value.split())
+
+
+def target_submission_ids(pages: Sequence[RawApiResponse]) -> tuple[str, ...]:
+    """Return target CB receipts discovered by list.json, in first-seen order."""
+    discovered: dict[str, None] = {}
+    for page in pages:
+        for row in _rows(page.payload):
+            receipt = _receipt_number(row)
+            if receipt is not None and _is_cb_report(row.get("report_nm")):
+                discovered.setdefault(receipt, None)
+    return tuple(discovered)

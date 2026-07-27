@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import traceback
 from datetime import date
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from signaldart.dart_client import (
     DartTemporaryError,
     FixtureCollector,
     RawApiResponse,
+    RawBinaryResponse,
 )
 
 
@@ -140,20 +142,116 @@ def test_archiving_preserves_exact_bytes_checksum_redacts_key_and_promotes_pair(
     assert "secret" not in json.dumps(metadata)
     assert metadata["request_params_redacted"] == {"corp_code": "00123456", "last_reprt_at": "N"}
     assert FixtureCollector.manifest_entries([entry]) == [
-        {"path": "raw.json", "sha256": entry.sha256}
+        {"path": "raw.json", "sha256": entry.sha256},
+        {"path": "raw.json.metadata.json", "sha256": entry.metadata_sha256},
     ]
 
 
+def test_archive_second_promotion_failure_removes_new_pair(tmp_path: Path) -> None:
+    destination = tmp_path / "raw.bin"
+
+    def fail_second(source: Path, target: Path) -> None:
+        if target.name.endswith(".metadata.json"):
+            raise OSError("simulated metadata promotion failure")
+        source.replace(target)
+
+    response = RawBinaryResponse(
+        endpoint="https://opendart.fss.or.kr/api/document.xml",
+        request_params={"rcept_no": "20260101000001"},
+        content=b"document bytes",
+        submission_ids=("20260101000001",),
+    )
+    with pytest.raises(OSError, match="metadata promotion"):
+        FixtureCollector(replacer=fail_second).archive_bytes(response, destination)
+
+    assert not destination.exists()
+    assert not (tmp_path / "raw.bin.metadata.json").exists()
+
+
+def test_archive_never_overwrites_existing_pair(tmp_path: Path) -> None:
+    destination = tmp_path / "raw.bin"
+    metadata_path = tmp_path / "raw.bin.metadata.json"
+    destination.write_bytes(b"previous payload")
+    metadata_path.write_bytes(b"previous metadata")
+    response = RawBinaryResponse(
+        endpoint="https://opendart.fss.or.kr/api/document.xml",
+        request_params={},
+        content=b"new payload",
+        submission_ids=("20260101000001",),
+    )
+
+    with pytest.raises(FileExistsError):
+        FixtureCollector().archive_bytes(response, destination)
+
+    assert destination.read_bytes() == b"previous payload"
+    assert metadata_path.read_bytes() == b"previous metadata"
+
+
+def test_archive_root_rejects_destination_outside_before_writing(tmp_path: Path) -> None:
+    root = tmp_path / "case"
+    root.mkdir()
+    outside = tmp_path / "outside.bin"
+    response = RawBinaryResponse(
+        endpoint="https://opendart.fss.or.kr/api/document.xml",
+        request_params={},
+        content=b"payload",
+        submission_ids=("20260101000001",),
+    )
+
+    with pytest.raises(ValueError, match="escapes archive root"):
+        FixtureCollector(archive_root=root).archive_bytes(response, outside)
+
+    assert not outside.exists()
+    assert not (tmp_path / "outside.bin.metadata.json").exists()
+
+
 def test_retry_transport_error_does_not_leak_api_key() -> None:
+    api_key = "TOP-SECRET-KEY-9274"
     fake_session = FakeSession(
         [
-            FakeResponse({}, error=RuntimeError("https://example/?crtfc_key=secret")),
-            FakeResponse({}, error=RuntimeError("https://example/?crtfc_key=secret")),
-            FakeResponse({}, error=RuntimeError("https://example/?crtfc_key=secret")),
+            FakeResponse({}, error=RuntimeError(f"https://example/?crtfc_key={api_key}")),
+            FakeResponse({}, error=RuntimeError(f"https://example/?crtfc_key={api_key}")),
+            FakeResponse({}, error=RuntimeError(f"https://example/?crtfc_key={api_key}")),
         ]
     )
     with pytest.raises(DartTemporaryError) as error:
-        DartClient("secret", session=fake_session, sleeper=lambda _: None).fetch_disclosures(
+        DartClient(api_key, session=fake_session, sleeper=lambda _: None).fetch_disclosures(
             "00123456", date(2026, 1, 1), date(2026, 1, 2)
         )
-    assert "secret" not in str(error.value)
+    formatted = "".join(traceback.format_exception(error.value))
+    assert error.value.__cause__ is None
+    assert api_key not in formatted
+
+
+def test_document_transport_error_traceback_does_not_leak_api_key() -> None:
+    api_key = "TOP-SECRET-KEY-9274"
+    fake_session = FakeSession(
+        [FakeResponse({}, error=RuntimeError(f"crtfc_key={api_key}")) for _ in range(3)]
+    )
+    with pytest.raises(DartTemporaryError) as error:
+        DartClient(api_key, session=fake_session, sleeper=lambda _: None).fetch_document(
+            "20260101000001"
+        )
+    assert error.value.__cause__ is None
+    assert api_key not in "".join(traceback.format_exception(error.value))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"status": "TOP-SECRET-KEY-9274"},
+        {"status": "000", "total_page": "TOP-SECRET-KEY-9274", "list": []},
+    ],
+)
+def test_malformed_response_traceback_does_not_echo_secret_payload(
+    payload: dict[str, object],
+) -> None:
+    api_key = "TOP-SECRET-KEY-9274"
+    with pytest.raises(DartResponseError) as error:
+        DartClient(
+            api_key,
+            session=FakeSession([FakeResponse(payload)]),
+            sleeper=lambda _: None,
+        ).fetch_disclosures("00123456", date(2026, 1, 1), date(2026, 1, 2))
+    assert error.value.__cause__ is None
+    assert api_key not in "".join(traceback.format_exception(error.value))
