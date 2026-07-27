@@ -6,6 +6,7 @@ from decimal import Decimal
 import pytest
 
 from signaldart.evidence import EvidenceBuilder, build_source_evidence_builder
+from signaldart.signal_engine import build_change_vector, evaluate_signals
 from signaldart.schemas import (
     AnalysisContext,
     AnalysisScope,
@@ -87,8 +88,6 @@ def context(
 
 
 def evaluate(ctx: AnalysisContext):
-    from signaldart.signal_engine import build_change_vector, evaluate_signals
-
     evidence = build_source_evidence_builder(ctx)
     if ctx.previous_snapshot is not None:
         vector = build_change_vector(
@@ -107,8 +106,6 @@ def signal(result, code: str):
 
 
 def corrected_context(previous: CBSubmissionSnapshot, current: CBSubmissionSnapshot) -> AnalysisContext:
-    from signaldart.signal_engine import build_change_vector
-
     event = CBEvent(
         event_id="evt-correction", corp_code="00126380",
         original_submission_id=previous.submission_id, latest_submission_id=current.submission_id,
@@ -128,6 +125,41 @@ def corrected_context(previous: CBSubmissionSnapshot, current: CBSubmissionSnaps
     evidence = build_source_evidence_builder(before_context)
     vector = build_change_vector(event.event_id, previous, current, evidence, signal_config())
     return before_context.model_copy(update={"change_vector": vector})
+
+
+def complete_purpose(
+    snapshot: CBSubmissionSnapshot, facility: int, operating: int
+) -> CBSubmissionSnapshot:
+    payload = snapshot.model_dump()
+    values = {
+        "use_of_proceeds.facility_krw": facility,
+        "use_of_proceeds.business_acquisition_krw": 0,
+        "use_of_proceeds.operating_krw": operating,
+        "use_of_proceeds.debt_repayment_krw": 0,
+        "use_of_proceeds.other_securities_acquisition_krw": 0,
+        "use_of_proceeds.other_krw": 0,
+    }
+    for path, value in values.items():
+        _, field = path.split(".")
+        payload["use_of_proceeds"][field] = value
+        payload["field_presence"][path] = True
+        payload["sources"][path] = SourceLocation(
+            source_type="dart_api",
+            source_submission_id=snapshot.submission_id,
+            source_path=f"cb.{path}",
+        ).model_dump()
+    return CBSubmissionSnapshot.model_validate(payload)
+
+
+def without_field(
+    snapshot: CBSubmissionSnapshot, path: str
+) -> CBSubmissionSnapshot:
+    payload = snapshot.model_dump()
+    root, field = path.split(".")
+    payload[root][field] = None
+    payload["field_presence"][path] = False
+    payload["sources"].pop(path)
+    return CBSubmissionSnapshot.model_validate(payload)
 
 
 @pytest.mark.parametrize(("event_count", "expected"), [(1, "not_triggered"), (2, "triggered")])
@@ -240,6 +272,49 @@ def test_f5_metadata_only_correction_is_not_triggered() -> None:
     assert signal(result, "F5").evaluation_status is EvaluationStatus.NOT_TRIGGERED
 
 
+def test_f5_symmetric_missing_purpose_component_is_not_evaluated() -> None:
+    previous = without_field(
+        complete_purpose(snapshot_factory("20260710000001"), 500, 500),
+        "use_of_proceeds.other_krw",
+    )
+    current = without_field(
+        complete_purpose(snapshot_factory("20260710000002"), 600, 400),
+        "use_of_proceeds.other_krw",
+    )
+
+    result = evaluate(corrected_context(previous, current))
+
+    assert signal(result, "F5").evaluation_status is EvaluationStatus.NOT_EVALUATED
+    assert result.data_quality is DataQuality.PARTIAL
+
+
+def test_f5_nonpositive_purpose_total_preserves_trigger_but_lowers_quality() -> None:
+    previous = complete_purpose(snapshot_factory("20260710000001"), 0, 0)
+    current = complete_purpose(snapshot_factory("20260710000002"), 1, 0)
+    ctx = corrected_context(previous, current)
+    ctx = ctx.model_copy(
+        update={
+            "financial_snapshot": financial_snapshot(
+                assets_current=100_000_000_000,
+                operating_cash_flow_current_cumulative=1,
+                operating_cash_flow_prior_cumulative=1,
+                liabilities_current=100,
+                equity_current=100,
+                liabilities_prior=100,
+                equity_prior=100,
+            ),
+            "recent_events": [ctx.event],
+            "recent_event_count": 1,
+            "f1_history_complete": True,
+        }
+    )
+
+    result = evaluate(ctx)
+
+    assert signal(result, "F5").evaluation_status is EvaluationStatus.TRIGGERED
+    assert result.data_quality is DataQuality.PARTIAL
+
+
 def test_f5_one_sided_required_field_is_not_evaluated() -> None:
     previous = snapshot_factory("20260710000001")
     payload = snapshot_factory("20260710000002").model_dump()
@@ -267,6 +342,52 @@ def test_f5_known_material_change_wins_over_incomplete_comparison_but_stays_part
 
     assert signal(result, "F5").evaluation_status is EvaluationStatus.TRIGGERED
     assert result.data_quality is DataQuality.PARTIAL
+
+
+def test_f5_material_change_with_no_diff_cannot_hide_behind_another_valid_chain() -> None:
+    previous = snapshot_factory("20260710000001")
+    current = snapshot_factory("20260710000002").model_copy(
+        update={
+            "amount_krw": 9_000_000_000,
+            "payment_date": date(2026, 8, 20),
+        }
+    )
+    context_with_vector = corrected_context(previous, current)
+    evidence = build_source_evidence_builder(context_with_vector)
+    vector = build_change_vector(
+        context_with_vector.event.event_id,
+        previous,
+        current,
+        evidence,
+        signal_config(),
+    )
+    changes = [
+        change.model_copy(update={"evidence_ids": []})
+        if change.field == "payment_date"
+        else change
+        for change in vector.changes
+    ]
+    incomplete_vector = vector.model_copy(
+        update={
+            "changes": changes,
+            "evidence_ids": sorted(
+                {
+                    evidence_id
+                    for change in changes
+                    for evidence_id in change.evidence_ids
+                }
+            ),
+        }
+    )
+    context_with_vector = context_with_vector.model_copy(
+        update={"change_vector": incomplete_vector}
+    )
+
+    result = evaluate_signals(context_with_vector, evidence, signal_config())
+
+    assert signal(result, "F5").evaluation_status is EvaluationStatus.TRIGGERED
+    assert result.data_quality is DataQuality.FAILED
+    assert WarningCode.EVIDENCE_COVERAGE_MISSING in result.warning_codes
 
 
 def test_known_material_f5_incompleteness_alone_lowers_complete_inputs_to_partial() -> None:

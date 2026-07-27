@@ -6,11 +6,16 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from .evidence import EvidenceBuilder, validate_evidence_coverage
+from .evidence import (
+    EvidenceBuilder,
+    validate_evidence_coverage,
+    validate_f5_change_evidence_coverage,
+)
 from .schemas import (
     AnalysisContext,
     AnalysisResult,
     CANONICAL_CHANGE_DIMENSIONS,
+    CBEvent,
     CBSubmissionSnapshot,
     ChangeDimension,
     CorrectionChangeVector,
@@ -277,32 +282,91 @@ def _diff_formula_and_result(
 
 
 def _registered_status_roots(
-    evidence: EvidenceBuilder, source_ids: tuple[str, ...]
+    evidence: EvidenceBuilder,
+    source_ids: tuple[str, ...],
+    *,
+    event_id: str,
+    event: CBEvent,
+    previous: CBSubmissionSnapshot,
+    current: CBSubmissionSnapshot,
+    previous_status: EventStatus,
+    current_status: EventStatus,
 ) -> tuple[str, str]:
     records = {record.evidence_id: record for record in evidence.records}
-    if len(set(source_ids)) != 2:
-        raise ValueError("event status transition requires two distinct source roots")
-    before = [
-        evidence_id
-        for evidence_id in source_ids
-        if evidence_id in records
-        and records[evidence_id].evidence_phase == "source"
-        and records[evidence_id].claim_code == "F5_BEFORE:status"
-        and records[evidence_id].field_or_account == "status"
-    ]
-    after = [
-        evidence_id
-        for evidence_id in source_ids
-        if evidence_id in records
-        and records[evidence_id].evidence_phase == "source"
-        and records[evidence_id].claim_code == "F5_AFTER:status"
-        and records[evidence_id].field_or_account == "status"
-    ]
-    if len(before) != 1 or len(after) != 1:
+    if (
+        len(source_ids) != 2
+        or len(set(source_ids)) != 2
+        or any(evidence_id not in records for evidence_id in source_ids)
+    ):
         raise ValueError(
-            "event status transition roots must be registered before/after status sources"
+            "event status transition requires two distinct registered source roots"
         )
-    return before[0], after[0]
+    if (
+        event.event_id != event_id
+        or event.corp_code != previous.corp_code
+        or current.corp_code != previous.corp_code
+        or event.latest_snapshot != current
+        or len(event.snapshot_history) < 2
+        or event.snapshot_history[-2] != previous
+        or event.status != current_status
+        or (
+            _is_comparable(previous, "status")
+            and previous.status != previous_status
+        )
+        or (
+            _is_comparable(current, "status")
+            and current.status != current_status
+        )
+    ):
+        raise ValueError(
+            "event status transition must match the event and adjacent snapshots"
+        )
+
+    expected = {
+        "F5_BEFORE:status": (
+            previous.submission_id,
+            "event_registry",
+            previous_status,
+        ),
+        "F5_AFTER:status": (
+            current.submission_id,
+            "disclosure_registry",
+            current_status,
+        ),
+    }
+    matched: dict[str, str] = {}
+    for evidence_id in source_ids:
+        record = records[evidence_id]
+        root_expectation = expected.get(record.claim_code)
+        if root_expectation is None:
+            raise ValueError(
+                "event status transition roots must be before/after status sources"
+            )
+        submission_id, source_type, status = root_expectation
+        if (
+            record.evidence_phase != "source"
+            or record.run_id != evidence.run_id
+            or record.event_id != event_id
+            or record.corp_code != event.corp_code
+            or record.submission_id != submission_id
+            or record.source_type != source_type
+            or record.source_submission_id != submission_id
+            or record.field_or_account != "status"
+            or record.normalized_value != status.value
+            or (
+                record.result is not None
+                and record.result != status.value
+            )
+        ):
+            raise ValueError(
+                "event status transition root identity or value does not match"
+            )
+        matched[record.claim_code] = evidence_id
+    if set(matched) != set(expected):
+        raise ValueError(
+            "event status transition roots must contain one before and one after source"
+        )
+    return matched["F5_BEFORE:status"], matched["F5_AFTER:status"]
 
 
 def build_change_vector(
@@ -315,6 +379,7 @@ def build_change_vector(
     previous_event_status: EventStatus | None = None,
     current_event_status: EventStatus | None = None,
     event_status_source_ids: tuple[str, ...] = (),
+    event: CBEvent | None = None,
 ) -> CorrectionChangeVector:
     """Compare immediate submission versions in a canonical stable order."""
     changes: list[FieldChange] = []
@@ -325,12 +390,22 @@ def build_change_vector(
         previous_event_status is None
         or current_event_status is None
         or not event_status_source_ids
+        or event is None
     ):
         raise ValueError(
-            "explicit event status transition requires both statuses and source roots"
+            "explicit event status transition requires both statuses, source roots, and event"
         )
     status_roots = (
-        _registered_status_roots(evidence, event_status_source_ids)
+        _registered_status_roots(
+            evidence,
+            event_status_source_ids,
+            event_id=event_id,
+            event=event,
+            previous=previous,
+            current=current,
+            previous_status=previous_event_status,
+            current_status=current_event_status,
+        )
         if explicit_status
         else ()
     )
@@ -402,6 +477,25 @@ def build_change_vector(
             absolute_change_krw=absolute, relative_change_pct=relative,
             material=material, evidence_ids=ids,
         ))
+    purpose_changes = [
+        change for change in changes if change.field in _PURPOSE_FIELDS
+    ]
+    if purpose_changes:
+        incomplete_purpose_fields = {
+            field
+            for field in _PURPOSE_FIELDS
+            if not (
+                _is_comparable(previous, field)
+                and _is_comparable(current, field)
+            )
+        }
+        if incomplete_purpose_fields:
+            incomplete.update(incomplete_purpose_fields)
+        elif (
+            _purpose_total(previous) <= 0
+            or _purpose_total(current) <= 0
+        ):
+            incomplete.update(change.field for change in purpose_changes)
     if WarningCode.PURPOSE_SUM_MISMATCH in (
         set(previous.warning_codes) | set(current.warning_codes)
     ):
@@ -612,6 +706,22 @@ def evaluate_signals(context: AnalysisContext, evidence: EvidenceBuilder, config
         evidence_ids=sorted({evidence_id for signal in signals for evidence_id in signal.evidence_ids}),
     )
     warnings.update(validate_evidence_coverage(result, list(evidence.records)))
+    f5 = next(
+        (
+            signal
+            for signal in result.signals
+            if signal.code == "F5"
+            and signal.evaluation_status is EvaluationStatus.TRIGGERED
+        ),
+        None,
+    )
+    if f5 is not None:
+        assert context.change_vector is not None
+        warnings.update(
+            validate_f5_change_evidence_coverage(
+                context.change_vector, list(evidence.records)
+            )
+        )
     if WarningCode.EVIDENCE_COVERAGE_MISSING in warnings:
         quality = DataQuality.FAILED
         return result.model_copy(

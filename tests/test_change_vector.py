@@ -19,7 +19,7 @@ from signaldart.schemas import (
     SourceLocation,
     WarningCode,
 )
-from tests.factories import event_factory, snapshot_factory
+from tests.factories import snapshot_factory
 
 
 def signal_config() -> SignalConfig:
@@ -216,6 +216,50 @@ def test_purpose_sum_mismatch_retains_change_but_blocks_share_materiality() -> N
     assert "use_of_proceeds.facility_krw" in vector.incomplete_comparison_fields
 
 
+def test_purpose_share_change_marks_a_component_missing_on_both_sides_incomplete() -> None:
+    previous = without_field(
+        complete_purpose(snapshot_factory("20260710000001"), 500, 500),
+        "use_of_proceeds.other_krw",
+    )
+    current = without_field(
+        complete_purpose(snapshot_factory("20260710000002"), 600, 400),
+        "use_of_proceeds.other_krw",
+    )
+
+    vector = vector_for(previous, current)
+    purpose_changes = [
+        change
+        for change in vector.changes
+        if change.field
+        in {
+            "use_of_proceeds.facility_krw",
+            "use_of_proceeds.operating_krw",
+        }
+    ]
+
+    assert purpose_changes
+    assert not any(change.material for change in purpose_changes)
+    assert (
+        "use_of_proceeds.other_krw"
+        in vector.incomplete_comparison_fields
+    )
+
+
+def test_nonpositive_purpose_total_keeps_zero_crossing_material_but_incomplete() -> None:
+    previous = complete_purpose(snapshot_factory("20260710000001"), 0, 0)
+    current = complete_purpose(snapshot_factory("20260710000002"), 1, 0)
+
+    vector = vector_for(previous, current)
+    change = next(
+        item
+        for item in vector.changes
+        if item.field == "use_of_proceeds.facility_krw"
+    )
+
+    assert change.material is True
+    assert change.field in vector.incomplete_comparison_fields
+
+
 def test_large_purpose_amount_change_below_share_threshold_is_not_material() -> None:
     previous = complete_purpose(
         snapshot_factory("20260710000001"), 5_000_000_000, 5_000_000_000
@@ -326,11 +370,168 @@ def test_source_less_cancelled_event_status_uses_explicit_registered_event_roots
         previous_event_status=EventStatus.ACTIVE,
         current_event_status=EventStatus.CANCELLED,
         event_status_source_ids=(before.evidence_id, after.evidence_id),
+        event=event,
     )
 
     change = next(item for item in vector.changes if item.field == "status")
     assert change.direction == "cancelled"
     assert change.material is True
+
+
+@pytest.mark.parametrize(
+    ("side", "overrides"),
+    [
+        ("before", {"normalized_value": EventStatus.CANCELLED}),
+        ("after", {"normalized_value": EventStatus.ACTIVE}),
+        ("after", {"event_id": "evt-other"}),
+        ("after", {"corp_code": "99999999"}),
+        ("after", {"submission_id": "20260710000003"}),
+        ("after", {"source_submission_id": "20260710000003"}),
+        ("after", {"source_type": "invented_registry"}),
+        ("after", {"result": EventStatus.ACTIVE}),
+    ],
+)
+def test_explicit_status_transition_rejects_unbound_source_roots(
+    side: str, overrides: dict[str, object]
+) -> None:
+    previous = snapshot_factory("20260710000001", status=None)
+    current = snapshot_factory("20260710000002", status=None)
+    event = corrected_event(previous, current, status=EventStatus.CANCELLED)
+    evidence = EvidenceBuilder(run_id="run-signal")
+    before_payload: dict[str, object] = {
+        "run_id": "run-signal",
+        "corp_code": event.corp_code,
+        "event_id": event.event_id,
+        "submission_id": previous.submission_id,
+        "claim_code": "F5_BEFORE:status",
+        "source_type": "event_registry",
+        "source_submission_id": previous.submission_id,
+        "field_or_account": "status",
+        "normalized_value": EventStatus.ACTIVE,
+    }
+    after_payload: dict[str, object] = {
+        "run_id": "run-signal",
+        "corp_code": event.corp_code,
+        "event_id": event.event_id,
+        "submission_id": current.submission_id,
+        "claim_code": "F5_AFTER:status",
+        "source_type": "disclosure_registry",
+        "source_submission_id": current.submission_id,
+        "field_or_account": "status",
+        "normalized_value": EventStatus.CANCELLED,
+    }
+    (before_payload if side == "before" else after_payload).update(overrides)
+    before = evidence.add_source(EvidenceDraft(**before_payload))
+    after = evidence.add_source(EvidenceDraft(**after_payload))
+
+    with pytest.raises(ValueError, match="status transition"):
+        build_change_vector(
+            event.event_id,
+            previous,
+            current,
+            evidence,
+            signal_config(),
+            previous_event_status=EventStatus.ACTIVE,
+            current_event_status=EventStatus.CANCELLED,
+            event_status_source_ids=(before.evidence_id, after.evidence_id),
+            event=event,
+        )
+
+
+def test_explicit_status_transition_rejects_event_status_mismatch() -> None:
+    previous = snapshot_factory("20260710000001", status=None)
+    current = snapshot_factory("20260710000002", status=None)
+    event = corrected_event(previous, current, status=EventStatus.ACTIVE)
+    evidence = EvidenceBuilder(run_id="run-signal")
+    before = evidence.add_source(EvidenceDraft(
+        run_id="run-signal", corp_code=event.corp_code, event_id=event.event_id,
+        submission_id=previous.submission_id, claim_code="F5_BEFORE:status",
+        source_type="event_registry", source_submission_id=previous.submission_id,
+        field_or_account="status", normalized_value=EventStatus.ACTIVE,
+    ))
+    after = evidence.add_source(EvidenceDraft(
+        run_id="run-signal", corp_code=event.corp_code, event_id=event.event_id,
+        submission_id=current.submission_id, claim_code="F5_AFTER:status",
+        source_type="disclosure_registry", source_submission_id=current.submission_id,
+        field_or_account="status", normalized_value=EventStatus.CANCELLED,
+    ))
+
+    with pytest.raises(ValueError, match="status transition"):
+        build_change_vector(
+            event.event_id,
+            previous,
+            current,
+            evidence,
+            signal_config(),
+            previous_event_status=EventStatus.ACTIVE,
+            current_event_status=EventStatus.CANCELLED,
+            event_status_source_ids=(before.evidence_id, after.evidence_id),
+            event=event,
+        )
+
+
+def test_explicit_status_transition_rejects_a_foreign_run_root() -> None:
+    previous = snapshot_factory("20260710000001", status=None)
+    current = snapshot_factory("20260710000002", status=None)
+    event = corrected_event(previous, current, status=EventStatus.CANCELLED)
+    evidence = EvidenceBuilder(run_id="run-signal")
+    after = evidence.add_source(EvidenceDraft(
+        run_id="run-signal", corp_code=event.corp_code, event_id=event.event_id,
+        submission_id=current.submission_id, claim_code="F5_AFTER:status",
+        source_type="disclosure_registry", source_submission_id=current.submission_id,
+        field_or_account="status", normalized_value=EventStatus.CANCELLED,
+    ))
+    foreign = EvidenceBuilder(run_id="run-foreign")
+    before = foreign.add_source(EvidenceDraft(
+        run_id="run-foreign", corp_code=event.corp_code, event_id=event.event_id,
+        submission_id=previous.submission_id, claim_code="F5_BEFORE:status",
+        source_type="event_registry", source_submission_id=previous.submission_id,
+        field_or_account="status", normalized_value=EventStatus.ACTIVE,
+    ))
+
+    with pytest.raises(ValueError, match="status transition"):
+        build_change_vector(
+            event.event_id,
+            previous,
+            current,
+            evidence,
+            signal_config(),
+            previous_event_status=EventStatus.ACTIVE,
+            current_event_status=EventStatus.CANCELLED,
+            event_status_source_ids=(before.evidence_id, after.evidence_id),
+            event=event,
+        )
+
+
+def test_explicit_status_transition_requires_event_aware_binding() -> None:
+    previous = snapshot_factory("20260710000001", status=None)
+    current = snapshot_factory("20260710000002", status=None)
+    event = corrected_event(previous, current, status=EventStatus.CANCELLED)
+    evidence = EvidenceBuilder(run_id="run-signal")
+    before = evidence.add_source(EvidenceDraft(
+        run_id="run-signal", corp_code=event.corp_code, event_id=event.event_id,
+        submission_id=previous.submission_id, claim_code="F5_BEFORE:status",
+        source_type="event_registry", source_submission_id=previous.submission_id,
+        field_or_account="status", normalized_value=EventStatus.ACTIVE,
+    ))
+    after = evidence.add_source(EvidenceDraft(
+        run_id="run-signal", corp_code=event.corp_code, event_id=event.event_id,
+        submission_id=current.submission_id, claim_code="F5_AFTER:status",
+        source_type="disclosure_registry", source_submission_id=current.submission_id,
+        field_or_account="status", normalized_value=EventStatus.CANCELLED,
+    ))
+
+    with pytest.raises(ValueError, match="status transition"):
+        build_change_vector(
+            event.event_id,
+            previous,
+            current,
+            evidence,
+            signal_config(),
+            previous_event_status=EventStatus.ACTIVE,
+            current_event_status=EventStatus.CANCELLED,
+            event_status_source_ids=(before.evidence_id, after.evidence_id),
+        )
 
 
 @pytest.mark.parametrize(

@@ -11,6 +11,7 @@ from typing import Any
 from .schemas import (
     AnalysisContext,
     AnalysisResult,
+    CorrectionChangeVector,
     EvidenceCanonicalKey,
     EvidenceDraft,
     EvidenceRecord,
@@ -363,36 +364,134 @@ def _signal_has_coverage(signal_code: str, records: list[EvidenceRecord]) -> boo
         )
     if signal_code == "F5":
         records_by_id = {record.evidence_id: record for record in records}
-        for record in records:
-            if record.evidence_phase != "calculation" or record.claim_code != "F5_DIFF":
-                continue
-            field = record.field_or_account
-            if field is None:
-                continue
-            parents = _direct_source_parents(record, records_by_id)
-            if parents is None:
-                continue
-            before_claim = f"F5_BEFORE:{field}"
-            after_claim = f"F5_AFTER:{field}"
-            before = [
-                parent
-                for parent in parents
-                if parent.claim_code == before_claim and parent.field_or_account == field
-            ]
-            after = [
-                parent
-                for parent in parents
-                if parent.claim_code == after_claim and parent.field_or_account == field
-            ]
-            if (
-                before
-                and after
-                and record.formula is not None
-                and record.result is not None
-            ):
-                return True
-        return False
+        diffs = [
+            record
+            for record in records
+            if record.evidence_phase == "calculation"
+            and record.claim_code == "F5_DIFF"
+        ]
+        if not diffs:
+            return False
+        diff_fields = [record.field_or_account for record in diffs]
+        if None in diff_fields or len(diff_fields) != len(set(diff_fields)):
+            return False
+        source_fields = {
+            record.field_or_account
+            for record in records
+            if record.evidence_phase == "source"
+            and (
+                record.claim_code.startswith("F5_BEFORE:")
+                or record.claim_code.startswith("F5_AFTER:")
+            )
+        }
+        if source_fields != set(diff_fields):
+            return False
+        return all(
+            _f5_diff_has_coverage(record, records_by_id)
+            for record in diffs
+        )
     return False
+
+
+def _f5_diff_has_coverage(
+    record: EvidenceRecord, records_by_id: dict[str, EvidenceRecord]
+) -> bool:
+    field = record.field_or_account
+    if (
+        record.evidence_phase != "calculation"
+        or record.claim_code != "F5_DIFF"
+        or field is None
+        or record.formula is None
+        or not isinstance(record.result, dict)
+        or record.result.get("material") is not True
+    ):
+        return False
+    parents = _direct_source_parents(record, records_by_id)
+    if parents is None or len(parents) != 2:
+        return False
+    before_claim = f"F5_BEFORE:{field}"
+    after_claim = f"F5_AFTER:{field}"
+    before = [
+        parent
+        for parent in parents
+        if parent.claim_code == before_claim
+        and parent.field_or_account == field
+    ]
+    after = [
+        parent
+        for parent in parents
+        if parent.claim_code == after_claim
+        and parent.field_or_account == field
+    ]
+    return (
+        len(before) == 1
+        and len(after) == 1
+        and all(
+            parent.run_id == record.run_id
+            and parent.event_id == record.event_id
+            and parent.corp_code == record.corp_code
+            and parent.normalized_value is not None
+            for parent in parents
+        )
+    )
+
+
+def validate_f5_change_evidence_coverage(
+    change_vector: CorrectionChangeVector,
+    evidence: list[EvidenceRecord],
+) -> list[WarningCode]:
+    """Require one exact before/after/diff chain for every material F5 change."""
+    records_by_id = {record.evidence_id: record for record in evidence}
+    for change in change_vector.changes:
+        if not change.material:
+            continue
+        evidence_ids = set(change.evidence_ids)
+        if (
+            not evidence_ids
+            or any(evidence_id not in records_by_id for evidence_id in evidence_ids)
+        ):
+            return [WarningCode.EVIDENCE_COVERAGE_MISSING]
+        diffs = [
+            records_by_id[evidence_id]
+            for evidence_id in evidence_ids
+            if records_by_id[evidence_id].evidence_phase == "calculation"
+            and records_by_id[evidence_id].claim_code == "F5_DIFF"
+            and records_by_id[evidence_id].field_or_account == change.field
+        ]
+        if len(diffs) != 1:
+            return [WarningCode.EVIDENCE_COVERAGE_MISSING]
+        diff = diffs[0]
+        parents = _direct_source_parents(diff, records_by_id)
+        if (
+            parents is None
+            or not _f5_diff_has_coverage(diff, records_by_id)
+            or evidence_ids
+            != {diff.evidence_id, *diff.parent_evidence_ids}
+            or diff.event_id != change_vector.event_id
+            or diff.submission_id != change_vector.to_submission_id
+        ):
+            return [WarningCode.EVIDENCE_COVERAGE_MISSING]
+        before = next(
+            parent
+            for parent in parents
+            if parent.claim_code == f"F5_BEFORE:{change.field}"
+        )
+        after = next(
+            parent
+            for parent in parents
+            if parent.claim_code == f"F5_AFTER:{change.field}"
+        )
+        if (
+            before.submission_id != change_vector.from_submission_id
+            or before.source_submission_id
+            != change_vector.from_submission_id
+            or after.submission_id != change_vector.to_submission_id
+            or after.source_submission_id != change_vector.to_submission_id
+            or before.normalized_value != change.before
+            or after.normalized_value != change.after
+        ):
+            return [WarningCode.EVIDENCE_COVERAGE_MISSING]
+    return []
 
 
 def validate_evidence_coverage(

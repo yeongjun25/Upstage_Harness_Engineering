@@ -264,7 +264,13 @@ def test_triggered_signal_requires_complete_semantic_parent_chain(
             ).model_copy(
                 update={
                     "formula": "deterministic formula",
-                    "result": len(source_claims) if claim == "F1_COUNT" else 1,
+                    "result": (
+                        len(source_claims)
+                        if claim == "F1_COUNT"
+                        else {"material": True}
+                        if claim == "F5_DIFF"
+                        else 1
+                    ),
                 }
             ),
             tuple(source.evidence_id for source in sources),
@@ -370,6 +376,71 @@ def test_f5_coverage_rejects_cross_field_before_after_pair() -> None:
     assert evidence.validate_evidence_coverage(result, list(builder.records)) == [
         WarningCode.EVIDENCE_COVERAGE_MISSING
     ]
+
+
+def test_f5_coverage_requires_every_material_diff_chain() -> None:
+    builder = evidence.EvidenceBuilder(run_id="run-a")
+    amount_before = builder.add_source(
+        evidence_draft_factory(
+            claim_code="F5_BEFORE:amount_krw",
+            field_or_account="amount_krw",
+            normalized_value=10_000_000_000,
+        )
+    )
+    amount_after = builder.add_source(
+        evidence_draft_factory(
+            claim_code="F5_AFTER:amount_krw",
+            field_or_account="amount_krw",
+            normalized_value=9_000_000_000,
+        )
+    )
+    payment_after = builder.add_source(
+        evidence_draft_factory(
+            claim_code="F5_AFTER:payment_date",
+            field_or_account="payment_date",
+            normalized_value=date(2026, 8, 20),
+        )
+    )
+    amount_diff = builder.add_calculation(
+        evidence_draft_factory(
+            claim_code="F5_DIFF",
+            field_or_account="amount_krw",
+            normalized_value=None,
+        ).model_copy(
+            update={
+                "formula": "absolute_change_krw = abs(after - before)",
+                "result": {"absolute_change_krw": 1_000_000_000, "material": True},
+            }
+        ),
+        (amount_before.evidence_id, amount_after.evidence_id),
+    )
+    payment_diff = builder.add_calculation(
+        evidence_draft_factory(
+            claim_code="F5_DIFF",
+            field_or_account="payment_date",
+            normalized_value=None,
+        ).model_copy(
+            update={
+                "formula": "delta_days = (after - before).days",
+                "result": {"delta_days": 31, "material": True},
+            }
+        ),
+        (payment_after.evidence_id,),
+    )
+    result = analysis_result_factory(
+        [
+            SignalEvaluation(
+                code="F5",
+                evaluation_status=EvaluationStatus.TRIGGERED,
+                evidence_ids=[amount_diff.evidence_id, payment_diff.evidence_id],
+            )
+        ],
+        correction_count=1,
+    )
+
+    assert evidence.validate_evidence_coverage(
+        result, list(builder.records)
+    ) == [WarningCode.EVIDENCE_COVERAGE_MISSING]
 
 
 def test_source_builder_keeps_f1_history_complete_and_does_not_turn_unknown_into_zero() -> None:
