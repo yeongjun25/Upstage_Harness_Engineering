@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from signaldart.event_registry import match_or_create_event
 from signaldart.schemas import (
     AnalysisContext,
     AnalysisInputBundle,
@@ -1132,6 +1133,38 @@ def test_bundle_binds_correction_metadata_and_withdrawal_status_to_event() -> No
             recent_events=[corrected_event],
             f1_history_complete=False,
         )
+
+
+def test_bundle_accepts_withdrawal_event_without_fabricated_d2_status_source() -> None:
+    original = event_factory(correction_count=0)
+    withdrawal_snapshot = snapshot_factory(
+        "20260711000003", receipt_date=date(2026, 7, 11), status=None
+    )
+    withdrawal = DisclosureSummary.model_validate(
+        disclosure_payload()
+        | {
+            "submission_id": withdrawal_snapshot.submission_id,
+            "receipt_date": withdrawal_snapshot.receipt_date,
+            "correction_kind": CorrectionKind.WITHDRAWAL,
+        }
+    )
+    match = match_or_create_event(
+        withdrawal,
+        withdrawal_snapshot,
+        EventRegistry(events=[original]),
+    )
+    assert match.event is not None
+
+    bundle = AnalysisInputBundle(
+        disclosure=withdrawal,
+        event=match.event,
+        recent_events=[match.event],
+        f1_history_complete=False,
+    )
+
+    assert bundle.event.status is EventStatus.WITHDRAWN
+    assert bundle.event.latest_snapshot.status is None
+    assert "status" not in bundle.event.latest_snapshot.sources
 
 
 def test_analysis_result_rejects_duplicate_signal_codes() -> None:

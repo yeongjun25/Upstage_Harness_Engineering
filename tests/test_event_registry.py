@@ -31,7 +31,7 @@ def _original_event(
             "correction_kind": CorrectionKind.NONE,
         }
     )
-    return create_event(disclosure, snapshot, ())
+    return create_event(disclosure, snapshot, EventRegistry())
 
 
 def test_apply_snapshot_keeps_immutable_chronological_history_and_deduplicates_submission() -> None:
@@ -86,6 +86,17 @@ def test_replace_event_returns_new_registry_and_rejects_unknown_event() -> None:
     assert replaced.events == [updated]
     with pytest.raises(ValueError, match="not found"):
         replace_event(EventRegistry(), updated)
+
+
+def test_replace_event_rejects_an_unrelated_event_reusing_the_same_id() -> None:
+    """Event ID equality alone must not authorize logical-event replacement."""
+    original = _original_event()
+    unrelated = _original_event(
+        "20260702000001", date(2026, 7, 2), date(2026, 7, 10)
+    ).model_copy(update={"event_id": original.event_id})
+
+    with pytest.raises(ValueError, match="identity"):
+        replace_event(EventRegistry(events=[original]), unrelated)
 
 
 def test_f1_count_uses_original_receipt_date_and_includes_only_the_364_day_boundary() -> None:

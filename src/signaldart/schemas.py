@@ -1117,11 +1117,16 @@ class AnalysisInputBundle(StrictModel):
         event_is_correction = self.event.correction_count > 0
         if self.disclosure.is_correction != event_is_correction:
             raise ValueError("disclosure correction metadata must match event history")
-        if self.disclosure.correction_kind is CorrectionKind.WITHDRAWAL and (
-            self.event.status is not EventStatus.WITHDRAWN
-            or self.event.latest_snapshot.status is not EventStatus.WITHDRAWN
-        ):
-            raise ValueError("withdrawal disclosure requires WITHDRAWN latest event status")
+        if self.disclosure.correction_kind is CorrectionKind.WITHDRAWAL:
+            if self.event.status is not EventStatus.WITHDRAWN:
+                raise ValueError("withdrawal disclosure requires WITHDRAWN event status")
+            if (
+                "status" in self.event.latest_snapshot.sources
+                and self.event.latest_snapshot.status is not self.event.status
+            ):
+                raise ValueError(
+                    "explicit withdrawal snapshot status must match event status"
+                )
         if self.financial_snapshot is not None and self.financial_snapshot.corp_code != corp_code:
             raise ValueError("financial_snapshot corp_code must match disclosure")
         if self.financial_snapshot is not None and self.financial_snapshot.as_of_filing_date != self.disclosure.receipt_date:

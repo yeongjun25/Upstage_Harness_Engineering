@@ -40,7 +40,7 @@ def _original_event():
     return create_event(
         _disclosure(snapshot.submission_id, receipt_date=snapshot.receipt_date, correction=False),
         snapshot,
-        (),
+        EventRegistry(),
     )
 
 
@@ -99,7 +99,7 @@ def test_invalid_correction_candidates_remain_unmatched_without_an_event(mutatio
                 correction=False,
             ),
             second_snapshot,
-            {event.event_id},
+            EventRegistry(events=[event]),
         )
         events.append(second)
     else:
@@ -114,7 +114,7 @@ def test_invalid_correction_candidates_remain_unmatched_without_an_event(mutatio
                 corp_code="00999999",
             ),
             other_snapshot,
-            (),
+            EventRegistry(),
         )
         events = [other_event]
 
@@ -134,7 +134,19 @@ def test_original_creates_base_id_and_complete_base_collision_uses_submission_su
     snapshot = snapshot_factory("20260701000001", receipt_date=date(2026, 7, 1))
     disclosure = _disclosure(snapshot.submission_id, receipt_date=snapshot.receipt_date, correction=False)
 
-    event = create_event(disclosure, snapshot, {"CB-00126380-20260709-3"})
+    occupied_snapshot = snapshot_factory(
+        "20260601000001", receipt_date=date(2026, 6, 1)
+    )
+    occupied = create_event(
+        _disclosure(
+            occupied_snapshot.submission_id,
+            receipt_date=occupied_snapshot.receipt_date,
+            correction=False,
+        ),
+        occupied_snapshot,
+        EventRegistry(),
+    )
+    event = create_event(disclosure, snapshot, EventRegistry(events=[occupied]))
 
     assert event.event_id == "CB-00126380-20260709-3-20260701"
 
@@ -144,9 +156,95 @@ def test_full_event_id_collision_is_rejected_not_silently_merged() -> None:
     snapshot = snapshot_factory("20260701000001", receipt_date=date(2026, 7, 1))
     disclosure = _disclosure(snapshot.submission_id, receipt_date=snapshot.receipt_date, correction=False)
 
+    first_snapshot = snapshot_factory(
+        "20260601000001", receipt_date=date(2026, 6, 1)
+    )
+    first = create_event(
+        _disclosure(
+            first_snapshot.submission_id,
+            receipt_date=first_snapshot.receipt_date,
+            correction=False,
+        ),
+        first_snapshot,
+        EventRegistry(),
+    )
+    second = create_event(disclosure, snapshot, EventRegistry(events=[first]))
+    conflicting_snapshot = snapshot.model_copy(
+        update={"submission_id": "20260701999999", "amount_krw": 9_000_000_000}
+    )
+    conflicting_snapshot = conflicting_snapshot.model_copy(
+        update={
+            "sources": {
+                path: source.model_copy(
+                    update={"source_submission_id": conflicting_snapshot.submission_id}
+                )
+                for path, source in conflicting_snapshot.sources.items()
+            }
+        }
+    )
+    conflicting_disclosure = _disclosure(
+        conflicting_snapshot.submission_id,
+        receipt_date=conflicting_snapshot.receipt_date,
+        correction=False,
+    )
+
     with pytest.raises(DeterministicIdCollision):
         create_event(
-            disclosure,
+            conflicting_disclosure,
+            conflicting_snapshot,
+            EventRegistry(events=[first, second]),
+        )
+
+
+def test_replaying_identical_original_returns_existing_event_unchanged() -> None:
+    """Replaying an original submission must not create a suffixed F1 duplicate."""
+    existing = _original_event()
+
+    result = match_or_create_event(
+        _disclosure(
+            existing.original_submission_id,
+            receipt_date=existing.snapshot_history[0].receipt_date,
+            correction=False,
+        ),
+        existing.snapshot_history[0],
+        EventRegistry(events=[existing]),
+    )
+
+    assert result.event is existing
+    assert result.reason == "existing_original"
+
+
+def test_replaying_original_submission_with_changed_canonical_snapshot_is_rejected() -> None:
+    """An original ID may be idempotent only for the identical canonical D2 input."""
+    existing = _original_event()
+    contradictory = existing.snapshot_history[0].model_copy(update={"amount_krw": 1})
+
+    with pytest.raises(DeterministicIdCollision, match="original submission"):
+        match_or_create_event(
+            _disclosure(
+                existing.original_submission_id,
+                receipt_date=existing.snapshot_history[0].receipt_date,
+                correction=False,
+            ),
+            contradictory,
+            EventRegistry(events=[existing]),
+        )
+
+
+@pytest.mark.parametrize("correction", [False, True])
+def test_disclosure_and_snapshot_receipt_dates_must_match(correction: bool) -> None:
+    """A forged D2 receipt date must not affect chronology or the F1 window."""
+    existing = _original_event()
+    submission_id = "20260710000002" if correction else "20260702000001"
+    snapshot = snapshot_factory(submission_id, receipt_date=date(2026, 7, 10))
+
+    with pytest.raises(ValueError, match="receipt_date"):
+        match_or_create_event(
+            _disclosure(
+                submission_id,
+                receipt_date=date(2026, 7, 9),
+                correction=correction,
+            ),
             snapshot,
-            {"CB-00126380-20260709-3", "CB-00126380-20260709-3-20260701"},
+            EventRegistry(events=[existing]),
         )

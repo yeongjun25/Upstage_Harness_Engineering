@@ -7,7 +7,6 @@ names, or any external lookup.
 
 from __future__ import annotations
 
-from collections.abc import Collection
 from datetime import date
 
 from .schemas import (
@@ -53,30 +52,75 @@ def _event_base(snapshot: CBSubmissionSnapshot) -> tuple[str, bool]:
 def make_event_id(
     snapshot: CBSubmissionSnapshot,
     original_submission_id: str,
-    occupied_ids: Collection[str],
+    registry: EventRegistry,
 ) -> str:
-    """Build a replay-stable event ID, refusing an irreducible collision."""
+    """Build a replay-stable ID using canonical occupied-event identity.
+
+    An identical original already in ``registry`` resolves to its existing ID.
+    Reusing that submission ID with a different original snapshot, or occupying
+    both the base and its deterministic suffix with different events, is a hard
+    collision rather than an invitation to guess another ID.
+    """
+    existing = _resolve_existing_original(snapshot, original_submission_id, registry)
+    if existing is not None:
+        return existing.event_id
     base, missing_component = _event_base(snapshot)
     suffix = original_submission_id[:8]
+    occupied_ids = {event.event_id for event in registry.events}
     candidate = f"{base}-{suffix}" if missing_component or base in occupied_ids else base
     if candidate in occupied_ids:
         raise DeterministicIdCollision(f"event ID collision: {candidate}")
     return candidate
 
 
-def create_event(
-    disclosure: DisclosureSummary,
+def _resolve_existing_original(
     snapshot: CBSubmissionSnapshot,
-    occupied_ids: Collection[str],
-) -> CBEvent:
-    """Create one original D3 event from a version-matched original disclosure."""
-    if disclosure.is_correction:
-        raise ValueError("only original disclosures can create an event")
+    original_submission_id: str,
+    registry: EventRegistry,
+) -> CBEvent | None:
+    existing = [
+        event
+        for event in registry.events
+        if event.original_submission_id == original_submission_id
+    ]
+    if existing:
+        event = existing[0]
+        if event.snapshot_history[0] != snapshot:
+            raise DeterministicIdCollision(
+                f"original submission {original_submission_id} has contradictory canonical input"
+            )
+        return event
+    if any(original_submission_id in event.submission_ids for event in registry.events):
+        raise DeterministicIdCollision(
+            f"submission {original_submission_id} already belongs to another event version"
+        )
+    return None
+
+
+def _validate_version_identity(
+    disclosure: DisclosureSummary, snapshot: CBSubmissionSnapshot
+) -> None:
     if disclosure.submission_id != snapshot.submission_id:
         raise ValueError("disclosure and snapshot submission_id must match")
     if disclosure.corp_code != snapshot.corp_code:
         raise ValueError("disclosure and snapshot corp_code must match")
-    event_id = make_event_id(snapshot, disclosure.submission_id, occupied_ids)
+    if disclosure.receipt_date != snapshot.receipt_date:
+        raise ValueError("disclosure and snapshot receipt_date must match")
+
+
+def create_event(
+    disclosure: DisclosureSummary,
+    snapshot: CBSubmissionSnapshot,
+    registry: EventRegistry,
+) -> CBEvent:
+    """Create one original D3 event from a version-matched original disclosure."""
+    if disclosure.is_correction:
+        raise ValueError("only original disclosures can create an event")
+    _validate_version_identity(disclosure, snapshot)
+    existing = _resolve_existing_original(snapshot, disclosure.submission_id, registry)
+    if existing is not None:
+        return existing
+    event_id = make_event_id(snapshot, disclosure.submission_id, registry)
     status = snapshot.status or EventStatus.ACTIVE
     return CBEvent(
         event_id=event_id,
@@ -125,15 +169,13 @@ def match_or_create_event(
     Original filings create a standalone event.  Corrections never create an
     event when their original cannot be proven from version-bound stable keys.
     """
-    if disclosure.submission_id != snapshot.submission_id:
-        raise ValueError("disclosure and snapshot submission_id must match")
-    if disclosure.corp_code != snapshot.corp_code:
-        raise ValueError("disclosure and snapshot corp_code must match")
+    _validate_version_identity(disclosure, snapshot)
     if not disclosure.is_correction:
+        existing = _resolve_existing_original(snapshot, disclosure.submission_id, registry)
         return MatchResult(
             matched=False,
-            event=create_event(disclosure, snapshot, [event.event_id for event in registry.events]),
-            reason="original_disclosure",
+            event=existing or create_event(disclosure, snapshot, registry),
+            reason="existing_original" if existing is not None else "original_disclosure",
         )
     if disclosure.correction_kind is CorrectionKind.WITHDRAWAL and (
         snapshot.board_decision_date is None and snapshot.bond_round is None
@@ -182,6 +224,13 @@ def replace_event(registry: EventRegistry, event: CBEvent) -> EventRegistry:
     indexes = [index for index, current in enumerate(registry.events) if current.event_id == event.event_id]
     if len(indexes) != 1:
         raise ValueError(f"event_id not found in registry: {event.event_id}")
+    current = registry.events[indexes[0]]
+    if (
+        current.corp_code != event.corp_code
+        or current.original_submission_id != event.original_submission_id
+        or current.snapshot_history[0] != event.snapshot_history[0]
+    ):
+        raise ValueError("replacement event identity must match existing original event")
     events = list(registry.events)
     events[indexes[0]] = event
     return EventRegistry(events=events)
