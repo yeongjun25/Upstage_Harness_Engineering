@@ -32,9 +32,11 @@ def disclosure_payload() -> dict[str, object]:
 def snapshot_factory(
     submission_id: str = "20260710000002",
     *,
+    receipt_date: date = date(2026, 7, 10),
     counterparty_entity: str | None = "Example Fund",
     put_option: str | None = "Holder put at 100%",
     call_option: str | None = "Issuer call at 110%",
+    status: EventStatus | None = EventStatus.ACTIVE,
     field_presence_overrides: dict[str, bool] | None = None,
 ) -> CBSubmissionSnapshot:
     present_paths = {
@@ -63,6 +65,10 @@ def snapshot_factory(
         present_paths.add("call_option")
     if counterparty_entity is None:
         present_paths.discard("counterparty_entity")
+    if status is None:
+        present_paths.discard("status")
+    else:
+        present_paths.add("status")
     field_presence = {path: path in present_paths for path in F5_CANONICAL_PATHS}
     field_presence.update(field_presence_overrides or {})
     sources = {
@@ -77,7 +83,7 @@ def snapshot_factory(
     return CBSubmissionSnapshot(
         submission_id=submission_id,
         corp_code="00126380",
-        receipt_date=date(2026, 7, 10),
+        receipt_date=receipt_date,
         bond_round="3",
         bond_kind="convertible_bond",
         board_decision_date=date(2026, 7, 9),
@@ -96,19 +102,24 @@ def snapshot_factory(
         put_option=put_option,
         call_option=call_option,
         collateral=CollateralTerms(exists=False, amount_krw=0),
-        status=EventStatus.ACTIVE,
+        status=status,
         raw_values={"amount": "10000000000"},
         field_presence=field_presence,
         sources=sources,
     )
 
 
-def event_factory(correction_count: int = 1) -> CBEvent:
-    snapshots = [snapshot_factory("20260710000001")]
+def event_factory(
+    correction_count: int = 1,
+    *,
+    event_id: str = "evt-001",
+    receipt_date: date = date(2026, 7, 10),
+) -> CBEvent:
+    snapshots = [snapshot_factory("20260710000001", receipt_date=receipt_date)]
     for number in range(correction_count):
-        snapshots.append(snapshot_factory(f"202607100000{number + 2:02d}"))
+        snapshots.append(snapshot_factory(f"202607100000{number + 2:02d}", receipt_date=receipt_date))
     return CBEvent(
-        event_id="evt-001",
+        event_id=event_id,
         corp_code="00126380",
         original_submission_id=snapshots[0].submission_id,
         latest_submission_id=snapshots[-1].submission_id,

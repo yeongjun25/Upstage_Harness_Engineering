@@ -124,3 +124,48 @@ python -m pytest -q
 code 0. A final self-review confirmed every open Important reviewer finding
 and all controller-confirmed contract gaps above have dedicated coverage; no
 signal or external-service behavior was added.
+
+## Review fix round 2/5
+
+### RED verification
+
+Before production changes for this round:
+
+```text
+python -m pytest tests/test_models.py -q
+6 failed, 31 passed
+```
+
+The failures covered duplicate D3 IDs, inactive D2 status semantics, missing
+source locators, the F1 day-365/original-filing boundary, and missing D4
+lineage validation.
+
+### Changes and decisions
+
+- D3 rejects duplicate `submission_id` values directly, independently of the
+  chronological `(receipt_date, submission_id)` order check.
+- Complete F1 history is the inclusive calendar interval
+  `[as_of_date - 364 days, as_of_date]`, measured from each event's original
+  snapshot receipt date rather than its latest correction.
+- D2 `status` is now nullable, canonical, presence-tracked, and sourced. An
+  absent status remains distinct from an explicitly present `ACTIVE` status.
+- `SourceLocation` now requires a usable field locator: `source_path`, `page`,
+  or `section`.
+- Each non-null financial fact requires exactly one same-concept lineage with
+  the snapshot's financial submission ID and identical normalized value.
+- The published handoff fixture now explicitly marks and sources active D2
+  statuses for every supplied snapshot.
+
+### GREEN verification
+
+```text
+python -m pytest tests/test_models.py -q
+37 passed in 0.43s
+
+python -m pytest -q
+37 passed in 0.42s
+```
+
+`git diff --check` and `python -m compileall -q src` both completed with exit
+code 0. Self-review confirmed the fixture has explicit status provenance and
+one matching lineage for its populated `assets_current` fact.

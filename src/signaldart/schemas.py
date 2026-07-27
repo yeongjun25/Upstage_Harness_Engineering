@@ -147,6 +147,12 @@ class SourceLocation(StrictModel):
     page: NonNegativeInt | None = None
     section: str | None = None
 
+    @model_validator(mode="after")
+    def require_precise_locator(self) -> "SourceLocation":
+        if not self.source_path and self.page is None and not self.section:
+            raise ValueError("source location requires source_path, page, or section")
+        return self
+
 
 class UseOfProceeds(StrictModel):
     facility_krw: NonNegativeInt | None = None
@@ -198,6 +204,7 @@ F5_CANONICAL_PATHS = frozenset(
         "collateral.beneficiary",
         "collateral.release_condition",
         "collateral.change_reason",
+        "status",
     }
 )
 
@@ -233,7 +240,7 @@ class CBSubmissionSnapshot(StrictModel):
     put_option: str | None = None
     call_option: str | None = None
     collateral: CollateralTerms | None = None
-    status: EventStatus = EventStatus.ACTIVE
+    status: EventStatus | None = None
     raw_values: dict[str, Any] = Field(default_factory=dict)
     field_presence: dict[str, bool]
     sources: dict[str, SourceLocation]
@@ -271,6 +278,8 @@ class CBEvent(StrictModel):
         if not self.snapshot_history:
             raise ValueError("snapshot_history must contain the event versions")
         snapshots = [snapshot.submission_id for snapshot in self.snapshot_history]
+        if len(snapshots) != len(set(snapshots)):
+            raise ValueError("snapshot_history cannot contain duplicate submission_id values")
         if any(snapshot.corp_code != self.corp_code for snapshot in self.snapshot_history):
             raise ValueError("snapshot_history corp_code must match event")
         if self.latest_snapshot.submission_id != self.latest_submission_id:
@@ -346,6 +355,28 @@ class FinancialSnapshot(StrictModel):
     def prevent_future_financial_data(self) -> "FinancialSnapshot":
         if self.financial_receipt_date > self.as_of_filing_date:
             raise ValueError("financial_receipt_date cannot be after as_of_filing_date")
+        financial_values = {
+            "assets_current": self.assets_current,
+            "liabilities_current": self.liabilities_current,
+            "equity_current": self.equity_current,
+            "liabilities_prior": self.liabilities_prior,
+            "equity_prior": self.equity_prior,
+            "operating_cash_flow_current_cumulative": self.operating_cash_flow_current_cumulative,
+            "operating_cash_flow_prior_cumulative": self.operating_cash_flow_prior_cumulative,
+            "cash_and_cash_equivalents": self.cash_and_cash_equivalents,
+        }
+        for concept, value in financial_values.items():
+            if value is None:
+                continue
+            matching = [lineage for lineage in self.lineage if lineage.concept == concept]
+            if len(matching) != 1:
+                raise ValueError(f"financial value {concept} requires exactly one matching lineage")
+            lineage = matching[0]
+            if (
+                lineage.source_submission_id != self.financial_submission_id
+                or lineage.normalized_value != value
+            ):
+                raise ValueError(f"financial lineage for {concept} must match submission and value")
         return self
 
 
@@ -584,10 +615,10 @@ class AnalysisInputBundle(StrictModel):
             event_ids = [event.event_id for event in self.recent_events]
             if len(current_events) != 1 or current_events[0] != self.event or len(event_ids) != len(set(event_ids)):
                 raise ValueError("complete F1 history must include current event exactly once")
-            window_start = self.disclosure.receipt_date - timedelta(days=365)
+            window_start = self.disclosure.receipt_date - timedelta(days=364)
             if any(
-                event.latest_snapshot.receipt_date < window_start
-                or event.latest_snapshot.receipt_date > self.disclosure.receipt_date
+                event.snapshot_history[0].receipt_date < window_start
+                or event.snapshot_history[0].receipt_date > self.disclosure.receipt_date
                 for event in self.recent_events
             ):
                 raise ValueError("complete F1 history must contain only in-window events")

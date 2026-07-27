@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from signaldart.schemas import (
     AnalysisInputBundle,
+    CBEvent,
     CBSubmissionSnapshot,
     ChangeDimension,
     ConfidenceLevel,
@@ -18,6 +19,7 @@ from signaldart.schemas import (
     DocumentExtraction,
     EvidenceDraft,
     EvaluationStatus,
+    EventStatus,
     FinancialLineage,
     FinancialSnapshot,
     FieldChange,
@@ -29,6 +31,7 @@ from signaldart.schemas import (
     RunLog,
     RunStatus,
     SignalEvaluation,
+    SourceLocation,
 )
 from tests.factories import disclosure_payload, event_factory, snapshot_factory
 
@@ -133,7 +136,7 @@ def test_event_round_trip_keeps_snapshot_history() -> None:
     assert len(restored.snapshot_history) == 3
 
 
-def test_event_rejects_duplicate_or_reverse_chronological_history() -> None:
+def test_event_rejects_reverse_chronological_history() -> None:
     event = event_factory()
     reversed_history = event.model_dump() | {
         "submission_ids": list(reversed(event.submission_ids)),
@@ -144,6 +147,20 @@ def test_event_rejects_duplicate_or_reverse_chronological_history() -> None:
     }
     with pytest.raises(ValidationError):
         type(event).model_validate(reversed_history)
+
+
+def test_event_rejects_duplicate_submission_id_even_with_different_receipt_date() -> None:
+    event = event_factory()
+    duplicate_history = event.model_dump()
+    duplicate_history["snapshot_history"][1]["submission_id"] = "20260710000001"
+    duplicate_history["snapshot_history"][1]["receipt_date"] = date(2026, 7, 11)
+    for source in duplicate_history["snapshot_history"][1]["sources"].values():
+        source["source_submission_id"] = "20260710000001"
+    duplicate_history["submission_ids"] = ["20260710000001", "20260710000001"]
+    duplicate_history["latest_submission_id"] = "20260710000001"
+    duplicate_history["latest_snapshot"] = duplicate_history["snapshot_history"][1]
+    with pytest.raises(ValidationError):
+        CBEvent.model_validate(duplicate_history)
 
 
 def test_change_vector_includes_detailed_changes_and_validates_flags() -> None:
@@ -235,6 +252,26 @@ def test_option_terms_are_lossless_text() -> None:
     assert snapshot.call_option == "Issuer call at 110%"
 
 
+def test_snapshot_status_has_explicit_absent_or_active_presence_and_provenance() -> None:
+    absent = snapshot_factory(status=None)
+    assert absent.status is None
+    assert absent.field_presence["status"] is False
+    assert "status" not in absent.sources
+    active = snapshot_factory(status=EventStatus.ACTIVE)
+    assert active.field_presence["status"] is True
+    assert active.sources["status"].source_submission_id == active.submission_id
+
+
+def test_d2_source_requires_a_precise_locator() -> None:
+    snapshot = snapshot_factory()
+    payload = snapshot.model_dump()
+    payload["sources"]["amount_krw"] = {
+        "source_type": "dart_api", "source_submission_id": snapshot.submission_id
+    }
+    with pytest.raises(ValidationError):
+        CBSubmissionSnapshot.model_validate(payload)
+
+
 def test_analysis_input_rejects_corporation_mismatch() -> None:
     event = event_factory()
     disclosure = DisclosureSummary.model_validate(disclosure_payload())
@@ -290,6 +327,60 @@ def test_complete_f1_history_requires_current_unique_in_window_events_and_safe_f
         )
 
 
+def test_complete_f1_history_uses_original_receipt_and_inclusive_364_day_window() -> None:
+    as_of_date = date(2026, 7, 10)
+    current = event_factory(event_id="evt-current", receipt_date=as_of_date)
+    disclosure = DisclosureSummary.model_validate(disclosure_payload())
+    boundary_event = event_factory(
+        correction_count=0,
+        event_id="evt-boundary",
+        receipt_date=as_of_date - timedelta(days=364),
+    )
+    AnalysisInputBundle(
+        disclosure=disclosure,
+        event=current,
+        recent_events=[current, boundary_event],
+        f1_history_complete=True,
+    )
+    too_old = event_factory(
+        correction_count=0,
+        event_id="evt-too-old",
+        receipt_date=as_of_date - timedelta(days=365),
+    )
+    with pytest.raises(ValidationError):
+        AnalysisInputBundle(
+            disclosure=disclosure,
+            event=current,
+            recent_events=[current, too_old],
+            f1_history_complete=True,
+        )
+
+
+def test_complete_f1_history_rejects_old_original_with_recent_correction() -> None:
+    as_of_date = date(2026, 7, 10)
+    current = event_factory(event_id="evt-current", receipt_date=as_of_date)
+    old = snapshot_factory("20250709000001", receipt_date=as_of_date - timedelta(days=365))
+    correction = snapshot_factory("20260710000003", receipt_date=as_of_date)
+    corrected_event = CBEvent(
+        event_id="evt-old-original",
+        corp_code="00126380",
+        original_submission_id=old.submission_id,
+        latest_submission_id=correction.submission_id,
+        submission_ids=[old.submission_id, correction.submission_id],
+        correction_count=1,
+        status=EventStatus.ACTIVE,
+        latest_snapshot=correction,
+        snapshot_history=[old, correction],
+    )
+    with pytest.raises(ValidationError):
+        AnalysisInputBundle(
+            disclosure=DisclosureSummary.model_validate(disclosure_payload()),
+            event=current,
+            recent_events=[current, corrected_event],
+            f1_history_complete=True,
+        )
+
+
 def test_financial_receipt_cannot_be_after_as_of_date() -> None:
     with pytest.raises(ValidationError):
         FinancialSnapshot(
@@ -301,6 +392,39 @@ def test_financial_receipt_cannot_be_after_as_of_date() -> None:
             report_code="11013",
             fs_div="CFS",
         )
+
+
+def test_financial_facts_require_exact_matching_lineage() -> None:
+    base = {
+        "corp_code": "00126380",
+        "as_of_filing_date": date(2026, 7, 10),
+        "financial_receipt_date": date(2026, 6, 30),
+        "financial_submission_id": "20260630000001",
+        "business_year": 2026,
+        "report_code": "11013",
+        "fs_div": "CFS",
+        "assets_current": 100,
+    }
+    with pytest.raises(ValidationError):
+        FinancialSnapshot(**base)
+    mismatched = FinancialLineage(
+        concept="assets_current", amount_field="thstrm_amount", normalized_value=99,
+        source_submission_id="20260630000001",
+    )
+    with pytest.raises(ValidationError):
+        FinancialSnapshot(**base, lineage=[mismatched])
+    matching = FinancialLineage(
+        concept="assets_current", amount_field="thstrm_amount", normalized_value=100,
+        source_submission_id="20260630000001",
+    )
+    with pytest.raises(ValidationError):
+        FinancialSnapshot(
+            **base,
+            lineage=[matching.model_copy(update={"source_submission_id": "20260630000002"})],
+        )
+    with pytest.raises(ValidationError):
+        FinancialSnapshot(**base, lineage=[matching, matching])
+    assert FinancialSnapshot(**base, lineage=[matching]).assets_current == 100
 
 
 def test_run_log_runtime_mode_and_output_flags_serialize() -> None:

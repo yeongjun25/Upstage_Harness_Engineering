@@ -15,44 +15,459 @@
     "corp_code": "00126380",
     "original_submission_id": "20260709000001",
     "latest_submission_id": "20260710000002",
-    "submission_ids": ["20260709000001", "20260710000002"],
+    "submission_ids": [
+      "20260709000001",
+      "20260710000002"
+    ],
     "correction_count": 1,
     "status": "ACTIVE",
     "latest_snapshot": {
-      "submission_id": "20260710000002", "corp_code": "00126380", "receipt_date": "2026-07-10", "amount_krw": 10000000000,
-      "field_presence": {"bond_round": false, "bond_kind": false, "board_decision_date": false, "amount_krw": true, "coupon_rate_pct": false, "maturity_rate_pct": false, "payment_date": false, "maturity_date": false, "conversion_start_date": false, "conversion_end_date": false, "conversion_price_krw": false, "use_of_proceeds.facility_krw": false, "use_of_proceeds.business_acquisition_krw": false, "use_of_proceeds.operating_krw": false, "use_of_proceeds.debt_repayment_krw": false, "use_of_proceeds.other_securities_acquisition_krw": false, "use_of_proceeds.other_krw": false, "counterparty_entity": false, "counterparty_metadata": false, "repayment_method": false, "put_option": false, "call_option": false, "collateral.exists": false, "collateral.collateral_type": false, "collateral.amount_krw": false, "collateral.provider": false, "collateral.beneficiary": false, "collateral.release_condition": false, "collateral.change_reason": false},
-      "sources": {"amount_krw": {"source_type": "dart_api", "source_submission_id": "20260710000002", "source_path": "cb.amount_krw"}}
+      "submission_id": "20260710000002",
+      "corp_code": "00126380",
+      "receipt_date": "2026-07-10",
+      "amount_krw": 10000000000,
+      "field_presence": {
+        "bond_round": false,
+        "bond_kind": false,
+        "board_decision_date": false,
+        "amount_krw": true,
+        "coupon_rate_pct": false,
+        "maturity_rate_pct": false,
+        "payment_date": false,
+        "maturity_date": false,
+        "conversion_start_date": false,
+        "conversion_end_date": false,
+        "conversion_price_krw": false,
+        "use_of_proceeds.facility_krw": false,
+        "use_of_proceeds.business_acquisition_krw": false,
+        "use_of_proceeds.operating_krw": false,
+        "use_of_proceeds.debt_repayment_krw": false,
+        "use_of_proceeds.other_securities_acquisition_krw": false,
+        "use_of_proceeds.other_krw": false,
+        "counterparty_entity": false,
+        "counterparty_metadata": false,
+        "repayment_method": false,
+        "put_option": false,
+        "call_option": false,
+        "collateral.exists": false,
+        "collateral.collateral_type": false,
+        "collateral.amount_krw": false,
+        "collateral.provider": false,
+        "collateral.beneficiary": false,
+        "collateral.release_condition": false,
+        "collateral.change_reason": false,
+        "status": true
+      },
+      "sources": {
+        "amount_krw": {
+          "source_type": "dart_api",
+          "source_submission_id": "20260710000002",
+          "source_path": "cb.amount_krw"
+        },
+        "status": {
+          "source_type": "dart_api",
+          "source_submission_id": "20260710000002",
+          "source_path": "cb.status"
+        }
+      },
+      "status": "ACTIVE"
     },
     "snapshot_history": [
       {
-        "submission_id": "20260709000001", "corp_code": "00126380", "receipt_date": "2026-07-09", "amount_krw": 9000000000,
-        "field_presence": {"bond_round": false, "bond_kind": false, "board_decision_date": false, "amount_krw": true, "coupon_rate_pct": false, "maturity_rate_pct": false, "payment_date": false, "maturity_date": false, "conversion_start_date": false, "conversion_end_date": false, "conversion_price_krw": false, "use_of_proceeds.facility_krw": false, "use_of_proceeds.business_acquisition_krw": false, "use_of_proceeds.operating_krw": false, "use_of_proceeds.debt_repayment_krw": false, "use_of_proceeds.other_securities_acquisition_krw": false, "use_of_proceeds.other_krw": false, "counterparty_entity": false, "counterparty_metadata": false, "repayment_method": false, "put_option": false, "call_option": false, "collateral.exists": false, "collateral.collateral_type": false, "collateral.amount_krw": false, "collateral.provider": false, "collateral.beneficiary": false, "collateral.release_condition": false, "collateral.change_reason": false},
-        "sources": {"amount_krw": {"source_type": "dart_api", "source_submission_id": "20260709000001", "source_path": "cb.amount_krw"}}
+        "submission_id": "20260709000001",
+        "corp_code": "00126380",
+        "receipt_date": "2026-07-09",
+        "amount_krw": 9000000000,
+        "field_presence": {
+          "bond_round": false,
+          "bond_kind": false,
+          "board_decision_date": false,
+          "amount_krw": true,
+          "coupon_rate_pct": false,
+          "maturity_rate_pct": false,
+          "payment_date": false,
+          "maturity_date": false,
+          "conversion_start_date": false,
+          "conversion_end_date": false,
+          "conversion_price_krw": false,
+          "use_of_proceeds.facility_krw": false,
+          "use_of_proceeds.business_acquisition_krw": false,
+          "use_of_proceeds.operating_krw": false,
+          "use_of_proceeds.debt_repayment_krw": false,
+          "use_of_proceeds.other_securities_acquisition_krw": false,
+          "use_of_proceeds.other_krw": false,
+          "counterparty_entity": false,
+          "counterparty_metadata": false,
+          "repayment_method": false,
+          "put_option": false,
+          "call_option": false,
+          "collateral.exists": false,
+          "collateral.collateral_type": false,
+          "collateral.amount_krw": false,
+          "collateral.provider": false,
+          "collateral.beneficiary": false,
+          "collateral.release_condition": false,
+          "collateral.change_reason": false,
+          "status": true
+        },
+        "sources": {
+          "amount_krw": {
+            "source_type": "dart_api",
+            "source_submission_id": "20260709000001",
+            "source_path": "cb.amount_krw"
+          },
+          "status": {
+            "source_type": "dart_api",
+            "source_submission_id": "20260709000001",
+            "source_path": "cb.status"
+          }
+        },
+        "status": "ACTIVE"
       },
       {
-        "submission_id": "20260710000002", "corp_code": "00126380", "receipt_date": "2026-07-10", "amount_krw": 10000000000,
-        "field_presence": {"bond_round": false, "bond_kind": false, "board_decision_date": false, "amount_krw": true, "coupon_rate_pct": false, "maturity_rate_pct": false, "payment_date": false, "maturity_date": false, "conversion_start_date": false, "conversion_end_date": false, "conversion_price_krw": false, "use_of_proceeds.facility_krw": false, "use_of_proceeds.business_acquisition_krw": false, "use_of_proceeds.operating_krw": false, "use_of_proceeds.debt_repayment_krw": false, "use_of_proceeds.other_securities_acquisition_krw": false, "use_of_proceeds.other_krw": false, "counterparty_entity": false, "counterparty_metadata": false, "repayment_method": false, "put_option": false, "call_option": false, "collateral.exists": false, "collateral.collateral_type": false, "collateral.amount_krw": false, "collateral.provider": false, "collateral.beneficiary": false, "collateral.release_condition": false, "collateral.change_reason": false},
-        "sources": {"amount_krw": {"source_type": "dart_api", "source_submission_id": "20260710000002", "source_path": "cb.amount_krw"}}
+        "submission_id": "20260710000002",
+        "corp_code": "00126380",
+        "receipt_date": "2026-07-10",
+        "amount_krw": 10000000000,
+        "field_presence": {
+          "bond_round": false,
+          "bond_kind": false,
+          "board_decision_date": false,
+          "amount_krw": true,
+          "coupon_rate_pct": false,
+          "maturity_rate_pct": false,
+          "payment_date": false,
+          "maturity_date": false,
+          "conversion_start_date": false,
+          "conversion_end_date": false,
+          "conversion_price_krw": false,
+          "use_of_proceeds.facility_krw": false,
+          "use_of_proceeds.business_acquisition_krw": false,
+          "use_of_proceeds.operating_krw": false,
+          "use_of_proceeds.debt_repayment_krw": false,
+          "use_of_proceeds.other_securities_acquisition_krw": false,
+          "use_of_proceeds.other_krw": false,
+          "counterparty_entity": false,
+          "counterparty_metadata": false,
+          "repayment_method": false,
+          "put_option": false,
+          "call_option": false,
+          "collateral.exists": false,
+          "collateral.collateral_type": false,
+          "collateral.amount_krw": false,
+          "collateral.provider": false,
+          "collateral.beneficiary": false,
+          "collateral.release_condition": false,
+          "collateral.change_reason": false,
+          "status": true
+        },
+        "sources": {
+          "amount_krw": {
+            "source_type": "dart_api",
+            "source_submission_id": "20260710000002",
+            "source_path": "cb.amount_krw"
+          },
+          "status": {
+            "source_type": "dart_api",
+            "source_submission_id": "20260710000002",
+            "source_path": "cb.status"
+          }
+        },
+        "status": "ACTIVE"
       }
     ]
   },
   "financial_snapshot": {
-    "corp_code": "00126380", "as_of_filing_date": "2026-07-10", "financial_receipt_date": "2026-06-30", "financial_submission_id": "20260630000001", "business_year": 2026, "report_code": "11013", "fs_div": "CFS", "currency": "KRW", "assets_current": 100000000000,
-    "lineage": [{"concept": "assets_current", "amount_field": "thstrm_amount", "raw_value": "100000000000", "normalized_value": 100000000000, "currency": "KRW", "source_submission_id": "20260630000001"}]
+    "corp_code": "00126380",
+    "as_of_filing_date": "2026-07-10",
+    "financial_receipt_date": "2026-06-30",
+    "financial_submission_id": "20260630000001",
+    "business_year": 2026,
+    "report_code": "11013",
+    "fs_div": "CFS",
+    "currency": "KRW",
+    "assets_current": 100000000000,
+    "lineage": [
+      {
+        "concept": "assets_current",
+        "amount_field": "thstrm_amount",
+        "raw_value": "100000000000",
+        "normalized_value": 100000000000,
+        "currency": "KRW",
+        "source_submission_id": "20260630000001"
+      }
+    ]
   },
   "recent_events": [
     {
-      "event_id": "evt-001", "corp_code": "00126380", "original_submission_id": "20260709000001", "latest_submission_id": "20260710000002", "submission_ids": ["20260709000001", "20260710000002"], "correction_count": 1, "status": "ACTIVE",
-      "latest_snapshot": {"submission_id": "20260710000002", "corp_code": "00126380", "receipt_date": "2026-07-10", "amount_krw": 10000000000, "field_presence": {"bond_round": false, "bond_kind": false, "board_decision_date": false, "amount_krw": true, "coupon_rate_pct": false, "maturity_rate_pct": false, "payment_date": false, "maturity_date": false, "conversion_start_date": false, "conversion_end_date": false, "conversion_price_krw": false, "use_of_proceeds.facility_krw": false, "use_of_proceeds.business_acquisition_krw": false, "use_of_proceeds.operating_krw": false, "use_of_proceeds.debt_repayment_krw": false, "use_of_proceeds.other_securities_acquisition_krw": false, "use_of_proceeds.other_krw": false, "counterparty_entity": false, "counterparty_metadata": false, "repayment_method": false, "put_option": false, "call_option": false, "collateral.exists": false, "collateral.collateral_type": false, "collateral.amount_krw": false, "collateral.provider": false, "collateral.beneficiary": false, "collateral.release_condition": false, "collateral.change_reason": false}, "sources": {"amount_krw": {"source_type": "dart_api", "source_submission_id": "20260710000002", "source_path": "cb.amount_krw"}}},
+      "event_id": "evt-001",
+      "corp_code": "00126380",
+      "original_submission_id": "20260709000001",
+      "latest_submission_id": "20260710000002",
+      "submission_ids": [
+        "20260709000001",
+        "20260710000002"
+      ],
+      "correction_count": 1,
+      "status": "ACTIVE",
+      "latest_snapshot": {
+        "submission_id": "20260710000002",
+        "corp_code": "00126380",
+        "receipt_date": "2026-07-10",
+        "amount_krw": 10000000000,
+        "field_presence": {
+          "bond_round": false,
+          "bond_kind": false,
+          "board_decision_date": false,
+          "amount_krw": true,
+          "coupon_rate_pct": false,
+          "maturity_rate_pct": false,
+          "payment_date": false,
+          "maturity_date": false,
+          "conversion_start_date": false,
+          "conversion_end_date": false,
+          "conversion_price_krw": false,
+          "use_of_proceeds.facility_krw": false,
+          "use_of_proceeds.business_acquisition_krw": false,
+          "use_of_proceeds.operating_krw": false,
+          "use_of_proceeds.debt_repayment_krw": false,
+          "use_of_proceeds.other_securities_acquisition_krw": false,
+          "use_of_proceeds.other_krw": false,
+          "counterparty_entity": false,
+          "counterparty_metadata": false,
+          "repayment_method": false,
+          "put_option": false,
+          "call_option": false,
+          "collateral.exists": false,
+          "collateral.collateral_type": false,
+          "collateral.amount_krw": false,
+          "collateral.provider": false,
+          "collateral.beneficiary": false,
+          "collateral.release_condition": false,
+          "collateral.change_reason": false,
+          "status": true
+        },
+        "sources": {
+          "amount_krw": {
+            "source_type": "dart_api",
+            "source_submission_id": "20260710000002",
+            "source_path": "cb.amount_krw"
+          },
+          "status": {
+            "source_type": "dart_api",
+            "source_submission_id": "20260710000002",
+            "source_path": "cb.status"
+          }
+        },
+        "status": "ACTIVE"
+      },
       "snapshot_history": [
-        {"submission_id": "20260709000001", "corp_code": "00126380", "receipt_date": "2026-07-09", "amount_krw": 9000000000, "field_presence": {"bond_round": false, "bond_kind": false, "board_decision_date": false, "amount_krw": true, "coupon_rate_pct": false, "maturity_rate_pct": false, "payment_date": false, "maturity_date": false, "conversion_start_date": false, "conversion_end_date": false, "conversion_price_krw": false, "use_of_proceeds.facility_krw": false, "use_of_proceeds.business_acquisition_krw": false, "use_of_proceeds.operating_krw": false, "use_of_proceeds.debt_repayment_krw": false, "use_of_proceeds.other_securities_acquisition_krw": false, "use_of_proceeds.other_krw": false, "counterparty_entity": false, "counterparty_metadata": false, "repayment_method": false, "put_option": false, "call_option": false, "collateral.exists": false, "collateral.collateral_type": false, "collateral.amount_krw": false, "collateral.provider": false, "collateral.beneficiary": false, "collateral.release_condition": false, "collateral.change_reason": false}, "sources": {"amount_krw": {"source_type": "dart_api", "source_submission_id": "20260709000001", "source_path": "cb.amount_krw"}}},
-        {"submission_id": "20260710000002", "corp_code": "00126380", "receipt_date": "2026-07-10", "amount_krw": 10000000000, "field_presence": {"bond_round": false, "bond_kind": false, "board_decision_date": false, "amount_krw": true, "coupon_rate_pct": false, "maturity_rate_pct": false, "payment_date": false, "maturity_date": false, "conversion_start_date": false, "conversion_end_date": false, "conversion_price_krw": false, "use_of_proceeds.facility_krw": false, "use_of_proceeds.business_acquisition_krw": false, "use_of_proceeds.operating_krw": false, "use_of_proceeds.debt_repayment_krw": false, "use_of_proceeds.other_securities_acquisition_krw": false, "use_of_proceeds.other_krw": false, "counterparty_entity": false, "counterparty_metadata": false, "repayment_method": false, "put_option": false, "call_option": false, "collateral.exists": false, "collateral.collateral_type": false, "collateral.amount_krw": false, "collateral.provider": false, "collateral.beneficiary": false, "collateral.release_condition": false, "collateral.change_reason": false}, "sources": {"amount_krw": {"source_type": "dart_api", "source_submission_id": "20260710000002", "source_path": "cb.amount_krw"}}}
+        {
+          "submission_id": "20260709000001",
+          "corp_code": "00126380",
+          "receipt_date": "2026-07-09",
+          "amount_krw": 9000000000,
+          "field_presence": {
+            "bond_round": false,
+            "bond_kind": false,
+            "board_decision_date": false,
+            "amount_krw": true,
+            "coupon_rate_pct": false,
+            "maturity_rate_pct": false,
+            "payment_date": false,
+            "maturity_date": false,
+            "conversion_start_date": false,
+            "conversion_end_date": false,
+            "conversion_price_krw": false,
+            "use_of_proceeds.facility_krw": false,
+            "use_of_proceeds.business_acquisition_krw": false,
+            "use_of_proceeds.operating_krw": false,
+            "use_of_proceeds.debt_repayment_krw": false,
+            "use_of_proceeds.other_securities_acquisition_krw": false,
+            "use_of_proceeds.other_krw": false,
+            "counterparty_entity": false,
+            "counterparty_metadata": false,
+            "repayment_method": false,
+            "put_option": false,
+            "call_option": false,
+            "collateral.exists": false,
+            "collateral.collateral_type": false,
+            "collateral.amount_krw": false,
+            "collateral.provider": false,
+            "collateral.beneficiary": false,
+            "collateral.release_condition": false,
+            "collateral.change_reason": false,
+            "status": true
+          },
+          "sources": {
+            "amount_krw": {
+              "source_type": "dart_api",
+              "source_submission_id": "20260709000001",
+              "source_path": "cb.amount_krw"
+            },
+            "status": {
+              "source_type": "dart_api",
+              "source_submission_id": "20260709000001",
+              "source_path": "cb.status"
+            }
+          },
+          "status": "ACTIVE"
+        },
+        {
+          "submission_id": "20260710000002",
+          "corp_code": "00126380",
+          "receipt_date": "2026-07-10",
+          "amount_krw": 10000000000,
+          "field_presence": {
+            "bond_round": false,
+            "bond_kind": false,
+            "board_decision_date": false,
+            "amount_krw": true,
+            "coupon_rate_pct": false,
+            "maturity_rate_pct": false,
+            "payment_date": false,
+            "maturity_date": false,
+            "conversion_start_date": false,
+            "conversion_end_date": false,
+            "conversion_price_krw": false,
+            "use_of_proceeds.facility_krw": false,
+            "use_of_proceeds.business_acquisition_krw": false,
+            "use_of_proceeds.operating_krw": false,
+            "use_of_proceeds.debt_repayment_krw": false,
+            "use_of_proceeds.other_securities_acquisition_krw": false,
+            "use_of_proceeds.other_krw": false,
+            "counterparty_entity": false,
+            "counterparty_metadata": false,
+            "repayment_method": false,
+            "put_option": false,
+            "call_option": false,
+            "collateral.exists": false,
+            "collateral.collateral_type": false,
+            "collateral.amount_krw": false,
+            "collateral.provider": false,
+            "collateral.beneficiary": false,
+            "collateral.release_condition": false,
+            "collateral.change_reason": false,
+            "status": true
+          },
+          "sources": {
+            "amount_krw": {
+              "source_type": "dart_api",
+              "source_submission_id": "20260710000002",
+              "source_path": "cb.amount_krw"
+            },
+            "status": {
+              "source_type": "dart_api",
+              "source_submission_id": "20260710000002",
+              "source_path": "cb.status"
+            }
+          },
+          "status": "ACTIVE"
+        }
       ]
     },
     {
-      "event_id": "evt-prior-001", "corp_code": "00126380", "original_submission_id": "20260110000001", "latest_submission_id": "20260110000001", "submission_ids": ["20260110000001"], "correction_count": 0, "status": "ACTIVE",
-      "latest_snapshot": {"submission_id": "20260110000001", "corp_code": "00126380", "receipt_date": "2026-01-10", "field_presence": {"bond_round": false, "bond_kind": false, "board_decision_date": false, "amount_krw": false, "coupon_rate_pct": false, "maturity_rate_pct": false, "payment_date": false, "maturity_date": false, "conversion_start_date": false, "conversion_end_date": false, "conversion_price_krw": false, "use_of_proceeds.facility_krw": false, "use_of_proceeds.business_acquisition_krw": false, "use_of_proceeds.operating_krw": false, "use_of_proceeds.debt_repayment_krw": false, "use_of_proceeds.other_securities_acquisition_krw": false, "use_of_proceeds.other_krw": false, "counterparty_entity": false, "counterparty_metadata": false, "repayment_method": false, "put_option": false, "call_option": false, "collateral.exists": false, "collateral.collateral_type": false, "collateral.amount_krw": false, "collateral.provider": false, "collateral.beneficiary": false, "collateral.release_condition": false, "collateral.change_reason": false}, "sources": {}},
-      "snapshot_history": [{"submission_id": "20260110000001", "corp_code": "00126380", "receipt_date": "2026-01-10", "field_presence": {"bond_round": false, "bond_kind": false, "board_decision_date": false, "amount_krw": false, "coupon_rate_pct": false, "maturity_rate_pct": false, "payment_date": false, "maturity_date": false, "conversion_start_date": false, "conversion_end_date": false, "conversion_price_krw": false, "use_of_proceeds.facility_krw": false, "use_of_proceeds.business_acquisition_krw": false, "use_of_proceeds.operating_krw": false, "use_of_proceeds.debt_repayment_krw": false, "use_of_proceeds.other_securities_acquisition_krw": false, "use_of_proceeds.other_krw": false, "counterparty_entity": false, "counterparty_metadata": false, "repayment_method": false, "put_option": false, "call_option": false, "collateral.exists": false, "collateral.collateral_type": false, "collateral.amount_krw": false, "collateral.provider": false, "collateral.beneficiary": false, "collateral.release_condition": false, "collateral.change_reason": false}, "sources": {}}]
+      "event_id": "evt-prior-001",
+      "corp_code": "00126380",
+      "original_submission_id": "20260110000001",
+      "latest_submission_id": "20260110000001",
+      "submission_ids": [
+        "20260110000001"
+      ],
+      "correction_count": 0,
+      "status": "ACTIVE",
+      "latest_snapshot": {
+        "submission_id": "20260110000001",
+        "corp_code": "00126380",
+        "receipt_date": "2026-01-10",
+        "field_presence": {
+          "bond_round": false,
+          "bond_kind": false,
+          "board_decision_date": false,
+          "amount_krw": false,
+          "coupon_rate_pct": false,
+          "maturity_rate_pct": false,
+          "payment_date": false,
+          "maturity_date": false,
+          "conversion_start_date": false,
+          "conversion_end_date": false,
+          "conversion_price_krw": false,
+          "use_of_proceeds.facility_krw": false,
+          "use_of_proceeds.business_acquisition_krw": false,
+          "use_of_proceeds.operating_krw": false,
+          "use_of_proceeds.debt_repayment_krw": false,
+          "use_of_proceeds.other_securities_acquisition_krw": false,
+          "use_of_proceeds.other_krw": false,
+          "counterparty_entity": false,
+          "counterparty_metadata": false,
+          "repayment_method": false,
+          "put_option": false,
+          "call_option": false,
+          "collateral.exists": false,
+          "collateral.collateral_type": false,
+          "collateral.amount_krw": false,
+          "collateral.provider": false,
+          "collateral.beneficiary": false,
+          "collateral.release_condition": false,
+          "collateral.change_reason": false,
+          "status": true
+        },
+        "sources": {
+          "status": {
+            "source_type": "dart_api",
+            "source_submission_id": "20260110000001",
+            "source_path": "cb.status"
+          }
+        },
+        "status": "ACTIVE"
+      },
+      "snapshot_history": [
+        {
+          "submission_id": "20260110000001",
+          "corp_code": "00126380",
+          "receipt_date": "2026-01-10",
+          "field_presence": {
+            "bond_round": false,
+            "bond_kind": false,
+            "board_decision_date": false,
+            "amount_krw": false,
+            "coupon_rate_pct": false,
+            "maturity_rate_pct": false,
+            "payment_date": false,
+            "maturity_date": false,
+            "conversion_start_date": false,
+            "conversion_end_date": false,
+            "conversion_price_krw": false,
+            "use_of_proceeds.facility_krw": false,
+            "use_of_proceeds.business_acquisition_krw": false,
+            "use_of_proceeds.operating_krw": false,
+            "use_of_proceeds.debt_repayment_krw": false,
+            "use_of_proceeds.other_securities_acquisition_krw": false,
+            "use_of_proceeds.other_krw": false,
+            "counterparty_entity": false,
+            "counterparty_metadata": false,
+            "repayment_method": false,
+            "put_option": false,
+            "call_option": false,
+            "collateral.exists": false,
+            "collateral.collateral_type": false,
+            "collateral.amount_krw": false,
+            "collateral.provider": false,
+            "collateral.beneficiary": false,
+            "collateral.release_condition": false,
+            "collateral.change_reason": false,
+            "status": true
+          },
+          "sources": {
+            "status": {
+              "source_type": "dart_api",
+              "source_submission_id": "20260110000001",
+              "source_path": "cb.status"
+            }
+          },
+          "status": "ACTIVE"
+        }
+      ]
     }
   ],
   "f1_history_complete": true
