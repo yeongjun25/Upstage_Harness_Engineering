@@ -1057,6 +1057,9 @@ def test_analysis_context_binds_latest_previous_and_vector_versions() -> None:
     )
     with pytest.raises(ValidationError):
         AnalysisContext(
+            run_id="run-a",
+            scope=AnalysisScope.WATCHLIST,
+            corp_name="Example Corp",
             event=event,
             current_snapshot=event.latest_snapshot,
             previous_snapshot=skipped_previous,
@@ -1064,6 +1067,9 @@ def test_analysis_context_binds_latest_previous_and_vector_versions() -> None:
         )
     with pytest.raises(ValidationError):
         AnalysisContext(
+            run_id="run-a",
+            scope=AnalysisScope.WATCHLIST,
+            corp_name="Example Corp",
             event=event,
             current_snapshot=event.latest_snapshot,
             previous_snapshot=event.snapshot_history[-2],
@@ -1075,6 +1081,9 @@ def test_analysis_context_for_original_forbids_previous_snapshot_and_vector() ->
     event = event_factory(correction_count=0)
     with pytest.raises(ValidationError):
         AnalysisContext(
+            run_id="run-a",
+            scope=AnalysisScope.WATCHLIST,
+            corp_name="Example Corp",
             event=event,
             current_snapshot=event.latest_snapshot,
             previous_snapshot=event.latest_snapshot,
@@ -1083,6 +1092,26 @@ def test_analysis_context_for_original_forbids_previous_snapshot_and_vector() ->
                 from_submission_id=event.latest_submission_id,
                 to_submission_id=event.latest_submission_id,
             ),
+        )
+
+
+def test_analysis_context_rejects_financial_snapshot_from_another_company() -> None:
+    event = event_factory(correction_count=0)
+    financial = FinancialSnapshot.model_validate(_financial_snapshot_payload()).model_copy(
+        update={
+            "corp_code": "00999999",
+            "as_of_filing_date": event.latest_snapshot.receipt_date,
+        }
+    )
+
+    with pytest.raises(ValidationError, match="financial_snapshot corp_code"):
+        AnalysisContext(
+            run_id="run-a",
+            scope=AnalysisScope.WATCHLIST,
+            corp_name="Example Corp",
+            event=event,
+            current_snapshot=event.latest_snapshot,
+            financial_snapshot=financial,
         )
 
 

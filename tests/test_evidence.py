@@ -376,6 +376,8 @@ def test_source_builder_keeps_f1_history_complete_and_does_not_turn_unknown_into
     event = event_factory(correction_count=0)
     complete_context = AnalysisContext(
         run_id="run-a",
+        scope=AnalysisScope.WATCHLIST,
+        corp_name="Example Corp",
         event=event,
         current_snapshot=event.latest_snapshot,
         recent_events=[event],
@@ -429,6 +431,8 @@ def test_source_builder_does_not_fabricate_source_for_unresolved_conflict() -> N
     )
     context = AnalysisContext(
         run_id="run-a",
+        scope=AnalysisScope.WATCHLIST,
+        corp_name="Example Corp",
         event=conflicted_event,
         current_snapshot=conflicted,
         f1_history_complete=False,
@@ -446,6 +450,8 @@ def test_source_builder_skips_present_but_blank_adopted_field() -> None:
     assert event.latest_snapshot.use_of_proceeds.other_krw is None
     context = AnalysisContext(
         run_id="run-a",
+        scope=AnalysisScope.WATCHLIST,
+        corp_name="Example Corp",
         event=event,
         current_snapshot=event.latest_snapshot,
         f1_history_complete=False,
@@ -471,6 +477,8 @@ def test_source_builder_skips_empty_or_whitespace_strings_but_keeps_zero_and_fal
     )
     context = AnalysisContext(
         run_id="run-a",
+        scope=AnalysisScope.WATCHLIST,
+        corp_name="Example Corp",
         event=blank_event,
         current_snapshot=blank_snapshot,
         f1_history_complete=False,
@@ -535,6 +543,8 @@ def test_full_source_builder_order_is_stable_for_reordered_history() -> None:
     def context(history: list) -> AnalysisContext:
         return AnalysisContext(
             run_id="run-a",
+            scope=AnalysisScope.WATCHLIST,
+            corp_name="Example Corp",
             event=current,
             current_snapshot=current.latest_snapshot,
             financial_snapshot=financial,

@@ -846,6 +846,7 @@ class CorrectionChangeVector(StrictModel):
     from_submission_id: SubmissionId
     to_submission_id: SubmissionId
     changes: list[FieldChange] = Field(default_factory=list)
+    incomplete_comparison_fields: list[str] = Field(default_factory=list)
     dimension_flags: DimensionFlags = Field(default_factory=DimensionFlags)
     counterparty_metadata_changed: bool = False
     changed_dimension_count: NonNegativeInt = 0
@@ -886,6 +887,19 @@ class CorrectionChangeVector(StrictModel):
 
     @model_validator(mode="after")
     def validate_derived_flags(self) -> "CorrectionChangeVector":
+        if self.incomplete_comparison_fields != sorted(
+            set(self.incomplete_comparison_fields)
+        ):
+            raise ValueError(
+                "incomplete_comparison_fields must be sorted and unique"
+            )
+        if any(
+            field not in CANONICAL_CHANGE_DIMENSIONS
+            for field in self.incomplete_comparison_fields
+        ):
+            raise ValueError(
+                "incomplete_comparison_fields must use canonical comparison paths"
+            )
         metadata_changes = [
             change
             for change in self.changes
@@ -922,6 +936,8 @@ class SignalEvaluation(StrictModel):
 
 class AnalysisContext(StrictModel):
     run_id: str
+    scope: AnalysisScope
+    corp_name: NonBlankString
     event: CBEvent
     current_snapshot: CBSubmissionSnapshot
     previous_snapshot: CBSubmissionSnapshot | None = None
@@ -936,6 +952,19 @@ class AnalysisContext(StrictModel):
     def validate_event_versions(self) -> "AnalysisContext":
         if self.current_snapshot != self.event.latest_snapshot:
             raise ValueError("current_snapshot must equal the event latest snapshot")
+        if (
+            self.financial_snapshot is not None
+            and self.financial_snapshot.corp_code != self.event.corp_code
+        ):
+            raise ValueError("financial_snapshot corp_code must match event")
+        if (
+            self.financial_snapshot is not None
+            and self.financial_snapshot.as_of_filing_date
+            != self.current_snapshot.receipt_date
+        ):
+            raise ValueError(
+                "financial_snapshot as_of_filing_date must match current filing"
+            )
         if any(event.corp_code != self.event.corp_code for event in self.recent_events):
             raise ValueError("recent_events corp_code must match event")
         if self.f1_history_complete:
@@ -1185,7 +1214,7 @@ class FinancialSettings(StrictModel):
 
 
 class SignalConfig(StrictModel):
-    f1_repeated_cb_event_count: NonNegativeInt
+    f1_repeated_cb_event_count: Literal[2]
     f2_financing_to_assets_pct: NonNegativeDecimal
     f4_debt_ratio_increase_pp: NonNegativeDecimal
     f5_payment_date_abs_change_days: NonNegativeInt
