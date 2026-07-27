@@ -3,6 +3,9 @@ from __future__ import annotations
 from datetime import date
 import json
 from pathlib import Path
+import os
+import subprocess
+import sys
 
 import pytest
 from jsonschema import ValidationError as JsonSchemaValidationError
@@ -181,6 +184,73 @@ def test_changed_field_pydantic_and_json_schema_locator_contract_agree() -> None
             validate_json_schema(payload, schema)
         with pytest.raises(ValidationError):
             DocumentExtraction.model_validate_json(json.dumps(payload))
+
+
+@pytest.mark.parametrize("blank_field", ["", "   ", "\t\r\n"])
+def test_changed_field_pydantic_and_json_schema_reject_blank_field(
+    blank_field: str,
+) -> None:
+    schema = json.loads(
+        (Path(__file__).parents[1] / "assets/document-extract-schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    payload = extraction_factory().model_dump(mode="json")
+    payload["changed_fields"][0]["field"] = blank_field
+
+    with pytest.raises(JsonSchemaValidationError):
+        validate_json_schema(payload, schema)
+    with pytest.raises(ValidationError):
+        DocumentExtraction.model_validate_json(json.dumps(payload))
+
+
+def test_default_pytest_deselects_integration_and_explicit_marker_opts_in() -> None:
+    environment = os.environ.copy()
+    repository_root = Path(__file__).parents[1]
+    integration_test = (
+        repository_root / "tests/integration/test_upstage_document_ai.py"
+    )
+    # Even a credential-looking environment must be harmless during this
+    # collect-only contract check.
+    environment.update(
+        {
+            "UPSTAGE_DOCUMENT_AI_URL": "https://must-not-run.invalid",
+            "UPSTAGE_API_KEY": "must-not-run",
+            "UPSTAGE_DOCUMENT_PATH": str(integration_test),
+            "UPSTAGE_DOCUMENT_SUBMISSION_ID": "20260710000002",
+        }
+    )
+
+    default = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "--collect-only", str(integration_test)],
+        cwd=repository_root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert default.returncode == 5
+    assert "deselected" in default.stdout
+
+    explicit = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--collect-only",
+            "-m",
+            "integration",
+            str(integration_test),
+        ],
+        cwd=repository_root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert explicit.returncode == 0, explicit.stdout + explicit.stderr
+    assert "test_real_document_ai_response_validates_canonical_extraction" in explicit.stdout
 
 
 def test_same_bytes_other_submission_is_live_but_not_claimed_cached(

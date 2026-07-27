@@ -54,6 +54,14 @@ contract change rather than silently changing dates.
 
 ## Return checks
 
+The default test command excludes every test marked `integration`, even when
+live credentials happen to exist in the environment. Only a human performing
+the Document AI preflight should opt in explicitly:
+
+```powershell
+python -m pytest -q -m integration tests/integration/test_upstage_document_ai.py
+```
+
 Run these commands from the repository root before returning the work for
 review:
 

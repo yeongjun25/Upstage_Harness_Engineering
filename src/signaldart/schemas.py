@@ -1389,7 +1389,7 @@ class NormalizedReportName(StrictModel):
 
 
 class DocumentChangedField(StrictModel):
-    field: str
+    field: NonBlankString
     before: ExchangeValue
     after: ExchangeValue
     evidence_text: str | None = None
