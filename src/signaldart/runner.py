@@ -1,0 +1,1140 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from pydantic import ValidationError
+
+from signaldart.ai_cache import ValidatedJsonCache
+from signaldart.config import load_settings, load_watchlist
+from signaldart.document_ai import extract_with_cache as extract_document_with_cache
+from signaldart.event_registry import match_or_create_event, replace_event
+from signaldart.evidence import build_source_evidence_builder
+from signaldart.financial_pipeline import (
+    build_financial_snapshot,
+    load_account_mapping,
+    select_latest_financial_report,
+)
+from signaldart.output_contracts import OutputManifest, validate_safe_run_id
+from signaldart.portfolio_analysis import (
+    PortfolioAggregationContext,
+    aggregate_portfolio_findings,
+)
+from signaldart.schemas import (
+    AiMode,
+    AnalysisContext,
+    AnalysisResult,
+    AppSettings,
+    CBEvent,
+    CBSubmissionSnapshot,
+    CorrectionChangeVector,
+    DataQuality,
+    DisclosureSummary,
+    DocumentExtractionResult,
+    DocumentExtractionRequest,
+    EvidenceDraft,
+    EventRegistry,
+    NarrativeResult,
+    ReplayBundle,
+    ReplayRunRequest,
+    ReplayState,
+    ReportingBundle,
+    RunContext,
+    RunLog,
+    RunStatus,
+    RunnerDependencies,
+    SolarRequest,
+    SolarSignal,
+    SourceLocation,
+    WarningCode,
+    WatchlistEntry,
+)
+from signaldart.signal_engine import build_change_vector, evaluate_signals
+from signaldart.solar import generate_with_cache as generate_solar_with_cache
+
+
+_CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{number}" for number in range(1, 10)),
+    *(f"LPT{number}" for number in range(1, 10)),
+}
+_RUN_ID_LOCK = threading.Lock()
+_ISSUED_RUN_IDS: dict[str, int] = {}
+
+
+class RunnerError(RuntimeError):
+    """Base error for Replay orchestration."""
+
+
+class RunnerValidationError(RunnerError):
+    """A request or injected runtime dependency violates the Replay contract."""
+
+
+class StateDriftError(RunnerValidationError):
+    """Committed state belongs to different configuration or fixture inputs."""
+
+
+class StageOrderError(RunnerValidationError):
+    """A request would expose state from a later Replay stage."""
+
+
+class RunnerExecutionError(RunnerError):
+    """A non-isolated execution failure aborted the run."""
+
+
+@dataclass(frozen=True, slots=True)
+class _EventAnalysis:
+    event: CBEvent
+    result: AnalysisResult
+    evidence: tuple[Any, ...]
+    vector: CorrectionChangeVector | None
+
+
+@dataclass(frozen=True, slots=True)
+class _SubmissionOutcome:
+    registry: EventRegistry
+    processed: bool
+    event_processed: bool
+    warning_codes: tuple[WarningCode, ...] = ()
+    document_ai_fallback_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _Failure:
+    submission_id: str
+    corp_code: str
+    error: Exception
+
+
+class _DeterministicFallbackGenerator:
+    adapter_version = "harness-solar-open-2-v1"
+    # FAKE mode deliberately refuses network-capable generators before calling.
+    network_capable = True
+
+    def generate(self, request: SolarRequest) -> Any:  # pragma: no cover
+        raise AssertionError("deterministic fallback generator must never be called")
+
+
+def run_replay(
+    request: ReplayRunRequest,
+    dependencies: RunnerDependencies,
+    *,
+    run_id_factory: Callable[[datetime], str] | Callable[[], str] | None = None,
+) -> RunLog:
+    """Run one validated, Replay-only invocation and commit state after output."""
+
+    request = _revalidate_request(request)
+    _validate_case_id(request.case_id)
+    if not request.stage.strip():
+        raise RunnerValidationError("stage must be non-blank")
+
+    config_path = Path(request.config_path)
+    config_bytes = _read_config_bytes(config_path)
+    settings = load_settings(config_path)
+    project_root = _configuration_root(config_path)
+    watchlist_path = _configured_path(
+        settings.monitoring.watchlist_path,
+        project_root,
+    )
+    watchlist = load_watchlist(
+        watchlist_path,
+        settings.monitoring.required_active_company_count,
+    )
+    cases_root = _configured_path(settings.replay.cases_root, project_root)
+
+    # The loader validates case/stage/manifest/checksums and retains immutable
+    # runtime bytes. It must complete before an explicitly requested reset.
+    bundle = _load_bundle(
+        dependencies.replay_loader,
+        cases_root,
+        request.case_id,
+        request.stage,
+    )
+    config_hash = hashlib.sha256(config_bytes).hexdigest()
+    manifest_hash = _model_hash(bundle.manifest.model_dump(mode="json"))
+
+    state_store = dependencies.state_store
+    if request.reset_state:
+        if not settings.replay.allow_state_reset:
+            raise RunnerValidationError("Replay state reset is disabled by configuration")
+        state_store.reset(request.case_id)
+    committed_state, committed_registry = state_store.load(request.case_id)
+    committed_registry = _clone_registry(committed_registry)
+    _validate_state_compatibility(
+        committed_state,
+        bundle,
+        config_hash=config_hash,
+        manifest_hash=manifest_hash,
+    )
+
+    started_at = _clock_now(dependencies.clock)
+    output_root = _configured_path(settings.outputs.root_dir, project_root)
+    run_id = _issue_run_id(
+        started_at,
+        output_root,
+        factory=run_id_factory,
+        clock=dependencies.clock,
+    )
+
+    cache_root = _runtime_cache_root(settings, project_root, cases_root)
+    _seed_runtime_cache(bundle, cache_root)
+    cache = ValidatedJsonCache(cache_root)
+    account_mapping = load_account_mapping(
+        Path(__file__).resolve().parents[2] / "references" / "account-mapping.yaml"
+    )
+
+    visible_ids = tuple(bundle.stage.visible_submission_ids)
+    processed_before = set(committed_state.processed_submission_ids)
+    new_ids = [
+        submission_id
+        for submission_id in visible_ids
+        if submission_id not in processed_before
+    ]
+    disclosure_by_id = {
+        disclosure.submission_id: disclosure for disclosure in bundle.disclosures
+    }
+    snapshot_by_id = {
+        snapshot.submission_id: snapshot for snapshot in bundle.cb_records
+    }
+    ordered_new_ids = sorted(
+        new_ids,
+        key=lambda submission_id: (
+            disclosure_by_id[submission_id].receipt_date,
+            submission_id,
+        ),
+    )
+
+    working_registry = _clone_registry(committed_registry)
+    successful_ids: set[str] = set()
+    failures: list[_Failure] = []
+    run_warnings: list[WarningCode] = []
+    partial_corps: set[str] = set()
+    events_processed = 0
+    document_fallback_count = 0
+
+    for submission_id in ordered_new_ids:
+        disclosure = disclosure_by_id[submission_id]
+        snapshot = snapshot_by_id[submission_id]
+        try:
+            outcome = _process_new_submission(
+                disclosure=disclosure,
+                snapshot=snapshot,
+                registry=working_registry,
+                bundle=bundle,
+                settings=settings,
+                dependencies=dependencies,
+                cache=cache,
+                run_id=run_id,
+                watchlist=watchlist,
+                account_mapping=account_mapping,
+            )
+        except Exception as exc:
+            if not settings.execution.continue_on_company_error:
+                detail = str(exc) or exc.__class__.__name__
+                raise RunnerExecutionError(detail) from exc
+            failures.append(
+                _Failure(
+                    submission_id=submission_id,
+                    corp_code=disclosure.corp_code,
+                    error=exc,
+                )
+            )
+            continue
+        working_registry = outcome.registry
+        if outcome.processed:
+            successful_ids.add(submission_id)
+        events_processed += int(outcome.event_processed)
+        document_fallback_count += outcome.document_ai_fallback_count
+        run_warnings.extend(outcome.warning_codes)
+        if WarningCode.UNMATCHED_CORRECTION in outcome.warning_codes:
+            partial_corps.add(disclosure.corp_code)
+
+    analyses: list[_EventAnalysis] = []
+    final_analysis_failures: list[_Failure] = []
+    for event in sorted(working_registry.events, key=lambda item: item.event_id):
+        disclosure = disclosure_by_id.get(event.latest_submission_id)
+        if disclosure is None:
+            final_analysis_failures.append(
+                _Failure(
+                    submission_id=event.latest_submission_id,
+                    corp_code=event.corp_code,
+                    error=RunnerExecutionError(
+                        "committed event is absent from stage-visible disclosures"
+                    ),
+                )
+            )
+            continue
+        try:
+            analyses.append(
+                _analyse_event(
+                    event=event,
+                    disclosure=disclosure,
+                    registry=working_registry,
+                    bundle=bundle,
+                    settings=settings,
+                    run_id=run_id,
+                    watchlist=watchlist,
+                    account_mapping=account_mapping,
+                )
+            )
+        except Exception as exc:
+            if not settings.execution.continue_on_company_error:
+                detail = str(exc) or exc.__class__.__name__
+                raise RunnerExecutionError(detail) from exc
+            final_analysis_failures.append(
+                _Failure(
+                    submission_id=event.latest_submission_id,
+                    corp_code=event.corp_code,
+                    error=exc,
+                )
+            )
+    failures.extend(final_analysis_failures)
+
+    results = [analysis.result for analysis in analyses]
+    evidence = [
+        record
+        for analysis in analyses
+        for record in analysis.evidence
+    ]
+    vectors = [
+        analysis.vector
+        for analysis in analyses
+        if analysis.vector is not None
+    ]
+    analyzed_events = [analysis.event for analysis in analyses]
+
+    query_end = bundle.stage.as_of_datetime.date()
+    lookback_days = max(1, settings.monitoring.recent_event_lookback_days)
+    query_start = query_end - timedelta(days=lookback_days - 1)
+    portfolio = aggregate_portfolio_findings(
+        analyzed_events,
+        results,
+        vectors,
+        PortfolioAggregationContext(
+            run_id=run_id,
+            scope=bundle.scope,
+            company_count=len(watchlist),
+            query_start_date=query_start,
+            query_end_date=query_end,
+        ),
+    )
+
+    narratives: list[NarrativeResult] = []
+    for analysis in analyses:
+        solar_request = _build_solar_request(analysis)
+        try:
+            narrative = generate_solar_with_cache(
+                solar_request,
+                dependencies.narrative_generator,
+                cache,
+                case_id=bundle.case_id,
+                mode=AiMode(settings.solar.mode),
+                prompt_version=settings.solar.prompt_version,
+            )
+        except Exception:
+            narrative = generate_solar_with_cache(
+                solar_request,
+                _DeterministicFallbackGenerator(),
+                cache,
+                case_id=bundle.case_id,
+                mode=AiMode.FAKE,
+                prompt_version=settings.solar.prompt_version,
+            )
+        narratives.append(narrative)
+        run_warnings.extend(narrative.warning_codes)
+
+    run_warnings.extend(
+        warning
+        for result in results
+        for warning in result.warning_codes
+    )
+    unique_warnings = sorted(set(run_warnings), key=str)
+    company_counts = _company_counts(
+        results,
+        failures,
+        partial_corps=partial_corps,
+    )
+    run_status = (
+        RunStatus.PARTIAL_SUCCESS
+        if failures
+        or company_counts[1]
+        or company_counts[2]
+        else RunStatus.SUCCESS
+    )
+    finished_at = _clock_now(dependencies.clock)
+    if finished_at < started_at:
+        raise RunnerValidationError("clock moved backwards during Replay run")
+    final_output_path = (output_root.resolve() / run_id).resolve()
+    run_log = RunLog(
+        run_id=run_id,
+        mode="replay",
+        case_id=bundle.case_id,
+        stage=bundle.stage.name,
+        started_at=started_at,
+        finished_at=finished_at,
+        run_status=run_status,
+        watchlist_count=len(watchlist),
+        new_submissions_found=len(new_ids),
+        events_processed=events_processed,
+        duplicate_submissions_skipped=len(visible_ids) - len(new_ids),
+        companies_succeeded=company_counts[0],
+        companies_partial=company_counts[1],
+        companies_failed=company_counts[2],
+        document_ai_fallback_count=document_fallback_count,
+        llm_fallback_count=sum(
+            narrative.llm_fallback_count_increment for narrative in narratives
+        ),
+        portfolio_metrics_generated=True,
+        analysis_findings_generated=True,
+        warnings=unique_warnings,
+        output_path=str(final_output_path),
+    )
+    reporting_bundle = ReportingBundle(
+        run_context=RunContext(
+            run_id=run_id,
+            as_of_datetime=bundle.stage.as_of_datetime,
+            case_id=bundle.case_id,
+            stage=bundle.stage.name,
+            scope=bundle.scope,
+            watchlist_count=len(watchlist),
+            new_submissions_found=len(new_ids),
+        ),
+        results=results,
+        portfolio_analyses=[portfolio],
+        evidence=evidence,
+        narratives=narratives,
+        run_log=run_log,
+    )
+
+    output_manifest = _publish_outputs(
+        dependencies.reporter,
+        reporting_bundle,
+        output_root,
+    )
+    if Path(output_manifest.root).resolve() != final_output_path:
+        raise RunnerExecutionError(
+            "reporter promoted outputs to an unexpected run directory"
+        )
+
+    next_state = ReplayState(
+        case_id=bundle.case_id,
+        last_completed_stage=bundle.stage.name,
+        last_successful_run_at=finished_at,
+        processed_submission_ids=sorted(
+            processed_before | successful_ids
+        ),
+        config_hash=config_hash,
+        manifest_hash=manifest_hash,
+        last_run_id=run_id,
+    )
+    state_store.commit(bundle.case_id, next_state, working_registry)
+    return run_log.model_copy(update={"output_path": output_manifest.root})
+
+
+def _revalidate_request(request: ReplayRunRequest) -> ReplayRunRequest:
+    if not isinstance(request, ReplayRunRequest):
+        raise RunnerValidationError("request must be a ReplayRunRequest")
+    try:
+        return ReplayRunRequest.model_validate(request.model_dump(mode="python"))
+    except (ValidationError, TypeError, ValueError) as exc:
+        raise RunnerValidationError(f"invalid Replay request: {exc}") from exc
+
+
+def _validate_case_id(case_id: str) -> None:
+    if (
+        not _CASE_ID_PATTERN.fullmatch(case_id)
+        or case_id.endswith((".", " "))
+        or case_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+    ):
+        raise RunnerValidationError(
+            "case_id must be one safe cross-platform path segment"
+        )
+
+
+def _read_config_bytes(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise RunnerValidationError("config path must be a regular file")
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise RunnerValidationError(f"could not read config: {exc}") from exc
+
+
+def _configuration_root(config_path: Path) -> Path:
+    resolved = config_path.resolve()
+    return resolved.parent.parent if resolved.parent.name == "config" else resolved.parent
+
+
+def _configured_path(raw: str, project_root: Path) -> Path:
+    path = Path(raw)
+    return path if path.is_absolute() else project_root / path
+
+
+def _load_bundle(
+    loader: Any,
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    if callable(loader):
+        loaded = loader(cases_root, case_id, stage)
+    elif callable(getattr(loader, "load_replay_case", None)):
+        loaded = loader.load_replay_case(cases_root, case_id, stage)
+    else:
+        raise RunnerValidationError("replay_loader is not callable")
+    if not isinstance(loaded, ReplayBundle):
+        raise RunnerValidationError("replay_loader did not return a ReplayBundle")
+    try:
+        return ReplayBundle.model_validate(loaded.model_dump(mode="python"))
+    except (ValidationError, TypeError, ValueError) as exc:
+        raise RunnerValidationError(f"invalid Replay bundle: {exc}") from exc
+
+
+def _validate_state_compatibility(
+    state: ReplayState,
+    bundle: ReplayBundle,
+    *,
+    config_hash: str,
+    manifest_hash: str,
+) -> None:
+    if state.last_completed_stage is None:
+        return
+    if state.config_hash != config_hash:
+        raise StateDriftError("committed state config hash does not match")
+    if state.manifest_hash != manifest_hash:
+        raise StateDriftError("committed state manifest hash does not match")
+    stage_names = [stage.name for stage in bundle.manifest.stages]
+    if state.last_completed_stage not in stage_names:
+        raise StateDriftError("committed state stage is absent from the manifest")
+    requested_index = stage_names.index(bundle.stage.name)
+    committed_index = stage_names.index(state.last_completed_stage)
+    if requested_index < committed_index:
+        raise StageOrderError(
+            "non-monotonic Replay stage requires an explicit validated reset"
+        )
+
+
+def _clock_now(clock: Any) -> datetime:
+    if callable(clock):
+        value = clock()
+    elif callable(getattr(clock, "now", None)):
+        value = clock.now()
+    else:
+        raise RunnerValidationError("clock must be callable or expose now()")
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise RunnerValidationError("clock must return a timezone-aware datetime")
+    return value
+
+
+def _issue_run_id(
+    now: datetime,
+    output_root: Path,
+    *,
+    factory: Callable[[datetime], str] | Callable[[], str] | None,
+    clock: Any,
+) -> str:
+    selected_factory = factory
+    if selected_factory is None and callable(getattr(clock, "new_run_id", None)):
+        selected_factory = clock.new_run_id
+    if selected_factory is None:
+        base = (
+            f"run-{now.astimezone().strftime('%Y%m%dT%H%M%S%f%z')}-"
+            f"{uuid.uuid4().hex[:12]}"
+        )
+    else:
+        try:
+            base = selected_factory(now)
+        except TypeError:
+            base = selected_factory()
+    validate_safe_run_id(base)
+    with _RUN_ID_LOCK:
+        sequence = _ISSUED_RUN_IDS.get(base, 0)
+        while True:
+            sequence += 1
+            candidate = base if sequence == 1 else f"{base}-{sequence}"
+            validate_safe_run_id(candidate)
+            if not (output_root / candidate).exists():
+                _ISSUED_RUN_IDS[base] = sequence
+                return candidate
+
+
+def _runtime_cache_root(
+    settings: AppSettings,
+    project_root: Path,
+    cases_root: Path,
+) -> Path:
+    state_root = _configured_path(settings.replay.state_root, project_root).resolve()
+    cache_root = (state_root.parent / "cache").resolve()
+    fixture_root = cases_root.resolve()
+    if _is_relative_to(cache_root, fixture_root) or _is_relative_to(
+        fixture_root, cache_root
+    ):
+        raise RunnerValidationError(
+            "writable runtime cache must be separate from Replay fixtures"
+        )
+    return cache_root
+
+
+def _seed_runtime_cache(bundle: ReplayBundle, cache_root: Path) -> None:
+    case_cache_root = (
+        cache_root / "replay" / "cases" / bundle.case_id
+    ).resolve()
+    ai_cache_root = (case_cache_root / "ai_cache").resolve()
+    for artifact in bundle.runtime_artifacts:
+        if artifact.role != "preseeded_ai_cache":
+            continue
+        data = bundle.artifact_bytes(artifact.relative_path)
+        destination = (
+            case_cache_root.joinpath(*PurePosixPath(artifact.relative_path).parts)
+        ).resolve()
+        if not _is_relative_to(destination, ai_cache_root):
+            raise RunnerValidationError("preseeded cache path escaped its case")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_symlink() or (
+            destination.exists() and not destination.is_file()
+        ):
+            raise RunnerValidationError(
+                "writable cache seed destination is not a regular file"
+            )
+        try:
+            descriptor = os.open(
+                destination,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+
+
+def _process_new_submission(
+    *,
+    disclosure: DisclosureSummary,
+    snapshot: CBSubmissionSnapshot,
+    registry: EventRegistry,
+    bundle: ReplayBundle,
+    settings: AppSettings,
+    dependencies: RunnerDependencies,
+    cache: ValidatedJsonCache,
+    run_id: str,
+    watchlist: Sequence[WatchlistEntry],
+    account_mapping: Mapping[str, Any],
+) -> _SubmissionOutcome:
+    candidate_registry = _clone_registry(registry)
+    match = match_or_create_event(disclosure, snapshot, candidate_registry)
+    if match.event is None:
+        return _SubmissionOutcome(
+            registry=candidate_registry,
+            processed=True,
+            event_processed=False,
+            warning_codes=tuple(match.warning_codes),
+        )
+
+    event = match.event
+    document_result = _extract_document(
+        disclosure=disclosure,
+        snapshot=snapshot,
+        bundle=bundle,
+        settings=settings,
+        dependencies=dependencies,
+        cache=cache,
+    )
+    if document_result.source != "not_required":
+        enriched = _apply_document_result(snapshot, document_result)
+        event = _event_with_latest_snapshot(event, enriched)
+
+    existing_event_ids = {item.event_id for item in candidate_registry.events}
+    if event.event_id in existing_event_ids:
+        if event != next(
+            item for item in candidate_registry.events if item.event_id == event.event_id
+        ):
+            candidate_registry = replace_event(candidate_registry, event)
+    else:
+        candidate_registry = EventRegistry(
+            events=[*candidate_registry.events, event]
+        )
+    _analyse_event(
+        event=event,
+        disclosure=disclosure,
+        registry=candidate_registry,
+        bundle=bundle,
+        settings=settings,
+        run_id=run_id,
+        watchlist=watchlist,
+        account_mapping=account_mapping,
+    )
+    return _SubmissionOutcome(
+        registry=candidate_registry,
+        processed=True,
+        event_processed=True,
+        warning_codes=tuple(document_result.warning_codes),
+        document_ai_fallback_count=int(document_result.source == "unavailable"),
+    )
+
+
+def _extract_document(
+    *,
+    disclosure: DisclosureSummary,
+    snapshot: CBSubmissionSnapshot,
+    bundle: ReplayBundle,
+    settings: AppSettings,
+    dependencies: RunnerDependencies,
+    cache: ValidatedJsonCache,
+) -> DocumentExtractionResult:
+    document_artifacts = [
+        artifact
+        for artifact in bundle.runtime_artifacts
+        if artifact.role == "document"
+        and PurePosixPath(artifact.relative_path).stem == disclosure.submission_id
+    ]
+    if len(document_artifacts) > 1:
+        raise RunnerExecutionError(
+            f"multiple documents match submission {disclosure.submission_id}"
+        )
+    call_required = disclosure.is_correction and bool(document_artifacts)
+    document_path: str | None = None
+    document_bytes: bytes | None = None
+    if document_artifacts:
+        document_path = document_artifacts[0].relative_path
+        document_bytes = bundle.artifact_bytes(document_path)
+    request = DocumentExtractionRequest(
+        case_id=bundle.case_id,
+        mode=AiMode(settings.document_ai.mode),
+        submission_id=disclosure.submission_id,
+        document_path=document_path,
+        document_bytes=document_bytes,
+        call_required=call_required,
+        structured_snapshot=snapshot,
+    )
+    return extract_document_with_cache(
+        request,
+        dependencies.document_extractor,
+        cache,
+        snapshot,
+        extraction_schema_version=settings.document_ai.extraction_schema_version,
+    )
+
+
+def _apply_document_result(
+    snapshot: CBSubmissionSnapshot,
+    result: DocumentExtractionResult,
+) -> CBSubmissionSnapshot:
+    payload = snapshot.model_dump(mode="python")
+    presence = dict(payload["field_presence"])
+    sources = dict(payload["sources"])
+    warnings = list(
+        dict.fromkeys([*snapshot.warning_codes, *result.warning_codes])
+    )
+
+    if result.usable_changes and result.extraction is not None:
+        for change in result.extraction.changed_fields:
+            if presence[change.field]:
+                continue
+            if not _set_snapshot_path(payload, change.field, change.after):
+                if WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE not in warnings:
+                    warnings.append(WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE)
+                continue
+            presence[change.field] = True
+            sources[change.field] = SourceLocation(
+                source_type="document_ai",
+                source_submission_id=snapshot.submission_id,
+                page=change.source_page,
+                section=change.source_section,
+            )
+
+    conflicts = {
+        conflict.field_path: conflict for conflict in snapshot.conflicts
+    }
+    conflicts.update(
+        {conflict.field_path: conflict for conflict in result.conflicts}
+    )
+    for field_path in result.conflicts:
+        path = field_path.field_path
+        _clear_conflicted_path(payload, path, presence, sources)
+        presence[path] = True
+        sources.pop(path, None)
+
+    payload["field_presence"] = presence
+    payload["sources"] = sources
+    payload["conflicts"] = list(conflicts.values())
+    payload["warning_codes"] = warnings
+    try:
+        return CBSubmissionSnapshot.model_validate(payload)
+    except ValidationError as exc:
+        raise RunnerExecutionError(
+            f"Document AI enrichment produced an invalid snapshot: {exc}"
+        ) from exc
+
+
+def _set_snapshot_path(payload: dict[str, Any], path: str, value: Any) -> bool:
+    parts = path.split(".")
+    if len(parts) == 1:
+        payload[path] = value
+        return True
+    root, leaf = parts
+    nested = payload.get(root)
+    if root == "use_of_proceeds":
+        assert isinstance(nested, dict)
+        nested[leaf] = value
+        return True
+    if root == "collateral":
+        if nested is None:
+            if leaf != "exists":
+                return False
+            nested = {
+                "exists": value,
+                "collateral_type": None,
+                "amount_krw": None,
+                "provider": None,
+                "beneficiary": None,
+                "release_condition": None,
+                "change_reason": None,
+            }
+            payload[root] = nested
+        assert isinstance(nested, dict)
+        nested[leaf] = value
+        return True
+    return False
+
+
+def _clear_conflicted_path(
+    payload: dict[str, Any],
+    path: str,
+    presence: dict[str, bool],
+    sources: dict[str, Any],
+) -> None:
+    parts = path.split(".")
+    if len(parts) == 1:
+        payload[path] = {} if path == "counterparty_metadata" else None
+        return
+    root, leaf = parts
+    nested = payload.get(root)
+    if root == "collateral" and leaf == "exists":
+        payload[root] = None
+        for candidate_path in tuple(presence):
+            if candidate_path.startswith("collateral."):
+                presence[candidate_path] = False
+                sources.pop(candidate_path, None)
+        return
+    if isinstance(nested, dict):
+        nested[leaf] = None
+
+
+def _event_with_latest_snapshot(
+    event: CBEvent,
+    snapshot: CBSubmissionSnapshot,
+) -> CBEvent:
+    history = [*event.snapshot_history[:-1], snapshot]
+    status = snapshot.status or event.status
+    try:
+        return CBEvent.model_validate(
+            event.model_copy(
+                update={
+                    "latest_snapshot": snapshot,
+                    "snapshot_history": history,
+                    "status": status,
+                }
+            ).model_dump(mode="python")
+        )
+    except ValidationError as exc:
+        raise RunnerExecutionError(
+            f"Document AI enrichment produced an invalid event: {exc}"
+        ) from exc
+
+
+def _analyse_event(
+    *,
+    event: CBEvent,
+    disclosure: DisclosureSummary,
+    registry: EventRegistry,
+    bundle: ReplayBundle,
+    settings: AppSettings,
+    run_id: str,
+    watchlist: Sequence[WatchlistEntry],
+    account_mapping: Mapping[str, Any],
+) -> _EventAnalysis:
+    selection = select_latest_financial_report(
+        bundle.financial_candidates,
+        disclosure,
+    )
+    financial_snapshot = None
+    if selection.candidate is not None:
+        rows = _financial_rows(
+            bundle.artifact_bytes(selection.candidate.raw_rows_path)
+        )
+        financial_snapshot = build_financial_snapshot(
+            rows,
+            selection,
+            disclosure,
+            account_mapping,
+        )
+    recent_events = _recent_events(
+        event=event,
+        registry=registry,
+        fixture_history=bundle.history_events,
+        lookback_days=settings.monitoring.recent_event_lookback_days,
+    )
+    corp_name = next(
+        (
+            item.corp_name
+            for item in watchlist
+            if item.corp_code == event.corp_code
+        ),
+        disclosure.corp_name,
+    )
+    warning_codes = list(selection.warnings)
+    provisional: CorrectionChangeVector | None = None
+    previous = None
+    if event.correction_count:
+        previous = event.snapshot_history[-2]
+        provisional = CorrectionChangeVector(
+            event_id=event.event_id,
+            from_submission_id=previous.submission_id,
+            to_submission_id=event.latest_submission_id,
+        )
+    context = AnalysisContext(
+        run_id=run_id,
+        scope=bundle.scope,
+        corp_name=corp_name,
+        event=event,
+        current_snapshot=event.latest_snapshot,
+        previous_snapshot=previous,
+        financial_snapshot=financial_snapshot,
+        recent_event_count=len(recent_events),
+        recent_events=recent_events,
+        f1_history_complete=True,
+        change_vector=provisional,
+        warning_codes=warning_codes,
+    )
+    evidence_builder = build_source_evidence_builder(context)
+    evidence_builder.add_source(
+        EvidenceDraft(
+            run_id=run_id,
+            corp_code=event.corp_code,
+            event_id=event.event_id,
+            submission_id=event.latest_submission_id,
+            claim_code="FILING_DATE",
+            source_type="event_registry",
+            source_submission_id=event.latest_submission_id,
+            field_or_account="latest_snapshot.receipt_date",
+            normalized_value=event.latest_snapshot.receipt_date,
+            unit="date",
+        )
+    )
+    vector = None
+    if previous is not None:
+        vector = build_change_vector(
+            event.event_id,
+            previous,
+            event.latest_snapshot,
+            evidence_builder,
+            settings.signals,
+        )
+        context = context.model_copy(update={"change_vector": vector})
+    result = evaluate_signals(context, evidence_builder, settings.signals)
+    # The report renders event identity, filing date, and visible result values
+    # in addition to signal conclusions. Its result-level provenance therefore
+    # needs the complete event evidence closure, not only signal calculation IDs.
+    result = result.model_copy(
+        update={
+            "evidence_ids": sorted(
+                record.evidence_id for record in evidence_builder.records
+            )
+        }
+    )
+    evidence = tuple(
+        record.model_copy(update={"stage": bundle.stage.name})
+        for record in evidence_builder.records
+    )
+    return _EventAnalysis(
+        event=event,
+        result=result,
+        evidence=evidence,
+        vector=vector,
+    )
+
+
+def _financial_rows(payload: bytes) -> list[Mapping[str, object]]:
+    try:
+        decoded = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RunnerExecutionError(f"invalid retained financial rows: {exc}") from exc
+    if isinstance(decoded, dict):
+        decoded = decoded.get("list")
+    if not isinstance(decoded, list) or any(
+        not isinstance(row, dict) for row in decoded
+    ):
+        raise RunnerExecutionError(
+            "retained financial rows must be a list or a list envelope"
+        )
+    return decoded
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise json.JSONDecodeError(f"duplicate key: {key}", key, 0)
+        result[key] = value
+    return result
+
+
+def _recent_events(
+    *,
+    event: CBEvent,
+    registry: EventRegistry,
+    fixture_history: Sequence[CBEvent],
+    lookback_days: int,
+) -> list[CBEvent]:
+    state_submission_ids = {
+        submission_id
+        for item in registry.events
+        for submission_id in item.submission_ids
+    }
+    combined: dict[str, CBEvent] = {
+        item.event_id: item
+        for item in fixture_history
+        if not state_submission_ids.intersection(item.submission_ids)
+    }
+    combined.update({item.event_id: item for item in registry.events})
+    earliest = event.latest_snapshot.receipt_date - timedelta(
+        days=max(1, lookback_days) - 1
+    )
+    return sorted(
+        (
+            item
+            for item in combined.values()
+            if item.corp_code == event.corp_code
+            and earliest
+            <= item.snapshot_history[0].receipt_date
+            <= event.latest_snapshot.receipt_date
+        ),
+        key=lambda item: item.event_id,
+    )
+
+
+def _build_solar_request(analysis: _EventAnalysis) -> SolarRequest:
+    signals = [
+        SolarSignal(
+            code=signal.code,
+            statement=_signal_statement(signal.code),
+            evidence_ids=signal.evidence_ids,
+        )
+        for signal in analysis.result.signals
+        if signal.evaluation_status == "triggered"
+    ]
+    return SolarRequest(
+        company=analysis.result.corp_name,
+        event_id=analysis.event.event_id,
+        review_priority=analysis.result.review_priority,
+        data_quality=analysis.result.data_quality,
+        signals=signals,
+        changes=list(analysis.vector.changes) if analysis.vector is not None else [],
+        warnings=analysis.result.warning_codes,
+        allowed_claims=[
+            "공개 공시와 검증된 계산에서 관찰된 사실만 설명합니다.",
+            f"검토 기준일은 {analysis.result.filing_date.isoformat()}입니다.",
+        ],
+        forbidden_claims=["투자 추천", "부도 예측", "원인 확정"],
+    )
+
+
+def _signal_statement(code: str) -> str:
+    return f"{code} 규칙이 충족되었습니다."
+
+
+def _company_counts(
+    results: Sequence[AnalysisResult],
+    failures: Sequence[_Failure],
+    *,
+    partial_corps: set[str],
+) -> tuple[int, int, int]:
+    result_by_corp: dict[str, list[AnalysisResult]] = {}
+    for result in results:
+        result_by_corp.setdefault(result.corp_code, []).append(result)
+    failed_corps = {failure.corp_code for failure in failures}
+    observed = set(result_by_corp) | failed_corps | partial_corps
+    succeeded = partial = failed = 0
+    for corp_code in observed:
+        corp_results = result_by_corp.get(corp_code, [])
+        if corp_code in partial_corps:
+            partial += 1
+        elif not corp_results:
+            failed += 1
+        elif corp_code in failed_corps or any(
+            result.data_quality is not DataQuality.COMPLETE
+            for result in corp_results
+        ):
+            partial += 1
+        else:
+            succeeded += 1
+    return succeeded, partial, failed
+
+
+def _publish_outputs(
+    reporter: Any,
+    bundle: ReportingBundle,
+    output_root: Path,
+) -> OutputManifest:
+    if callable(reporter):
+        result = reporter(bundle, output_root)
+    elif callable(getattr(reporter, "write_outputs", None)):
+        result = reporter.write_outputs(bundle, output_root)
+    else:
+        raise RunnerValidationError("reporter is not callable")
+    if not isinstance(result, OutputManifest):
+        try:
+            result = OutputManifest.model_validate(result)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise RunnerExecutionError(
+                f"reporter returned an invalid output manifest: {exc}"
+            ) from exc
+    return result
+
+
+def _clone_registry(registry: EventRegistry) -> EventRegistry:
+    if not isinstance(registry, EventRegistry):
+        raise RunnerValidationError("state store returned an invalid event registry")
+    try:
+        return EventRegistry.model_validate(registry.model_dump(mode="python"))
+    except (ValidationError, TypeError, ValueError) as exc:
+        raise RunnerValidationError(f"invalid committed event registry: {exc}") from exc
+
+
+def _model_hash(value: Any) -> str:
+    payload = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True

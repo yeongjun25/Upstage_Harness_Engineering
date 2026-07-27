@@ -1,0 +1,360 @@
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from signaldart.schemas import EventRegistry, ReplayState
+from signaldart.state_store import (
+    ReplayStateStore,
+    StateCommitError,
+    StateRecoveryError,
+    StateValidationError,
+)
+from tests.factories import event_factory
+
+
+CONFIG_HASH = "a" * 64
+MANIFEST_HASH = "b" * 64
+
+
+def _state(
+    case_id: str,
+    *,
+    stage: str = "T1",
+    processed_submission_ids: list[str] | None = None,
+    run_id: str = "run-001",
+) -> ReplayState:
+    return ReplayState(
+        case_id=case_id,
+        last_completed_stage=stage,
+        last_successful_run_at=datetime(2026, 7, 28, 1, 2, 3, tzinfo=UTC),
+        processed_submission_ids=processed_submission_ids
+        or ["20260710000001", "20260710000002"],
+        config_hash=CONFIG_HASH,
+        manifest_hash=MANIFEST_HASH,
+        last_run_id=run_id,
+    )
+
+
+def _registry(*, event_id: str = "evt-001", correction_count: int = 1) -> EventRegistry:
+    return EventRegistry(
+        events=[
+            event_factory(
+                event_id=event_id,
+                correction_count=correction_count,
+            )
+        ]
+    )
+
+
+def test_commit_and_load_bind_state_to_canonical_registry_bytes(tmp_path: Path) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+
+    committed = store.commit("case-a", _state("case-a"), _registry())
+    loaded_state, loaded_registry = store.load("case-a")
+
+    case_root = tmp_path / "state" / "replay" / "case-a"
+    assert sorted(path.name for path in case_root.iterdir()) == [
+        "agent_state.json",
+        "events.jsonl",
+    ]
+    assert committed == loaded_state
+    assert loaded_registry == _registry()
+    assert loaded_state.event_registry_path == "events.jsonl"
+    assert loaded_state.event_registry_sha256 is not None
+    assert len(loaded_state.event_registry_sha256) == 64
+    assert json.loads((case_root / "agent_state.json").read_text("utf-8"))[
+        "event_registry_sha256"
+    ] == loaded_state.event_registry_sha256
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "",
+        ".",
+        "..",
+        "nested/case",
+        r"nested\case",
+        " case",
+        "case ",
+        "case:one",
+        "CON",
+    ],
+)
+def test_case_id_must_be_one_safe_cross_platform_path_segment(
+    tmp_path: Path, case_id: str
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+
+    with pytest.raises(StateValidationError):
+        store.load(case_id)
+    with pytest.raises(StateValidationError):
+        store.reset(case_id)
+
+
+def test_cases_are_isolated_under_the_replay_state_root(tmp_path: Path) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    state_a = store.commit("case-a", _state("case-a"), _registry(event_id="evt-a"))
+    state_b = store.commit("case-b", _state("case-b"), _registry(event_id="evt-b"))
+
+    loaded_a, registry_a = store.load("case-a")
+    loaded_b, registry_b = store.load("case-b")
+
+    assert loaded_a == state_a
+    assert loaded_b == state_b
+    assert registry_a.events[0].event_id == "evt-a"
+    assert registry_b.events[0].event_id == "evt-b"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"case_id": "another-case"},
+        {"last_completed_stage": None},
+        {"last_successful_run_at": None},
+        {"last_successful_run_at": datetime(2026, 7, 28, 1, 2, 3)},
+        {"config_hash": None},
+        {"config_hash": "not-a-sha256"},
+        {"manifest_hash": None},
+        {"manifest_hash": "A" * 64},
+        {"last_run_id": None},
+        {"last_run_id": "  "},
+        {"event_registry_path": "../events.jsonl"},
+        {"event_registry_sha256": "c" * 64},
+    ],
+)
+def test_commit_rejects_incomplete_or_inconsistent_state(
+    tmp_path: Path, mutation: dict[str, object]
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    candidate = _state("case-a").model_copy(update=mutation)
+
+    with pytest.raises(StateValidationError):
+        store.commit("case-a", candidate, _registry())
+
+    assert not (tmp_path / "state" / "replay" / "case-a").exists()
+
+
+def test_commit_rejects_duplicate_processed_submission_ids(tmp_path: Path) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    candidate = _state(
+        "case-a",
+        processed_submission_ids=["20260710000001", "20260710000001"],
+    )
+
+    with pytest.raises(StateValidationError, match="duplicate"):
+        store.commit("case-a", candidate, _registry())
+
+
+def test_commit_canonicalizes_processed_ids_without_mutating_input(tmp_path: Path) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    candidate = _state(
+        "case-a",
+        processed_submission_ids=["20260710000002", "20260710000001"],
+    )
+
+    committed = store.commit("case-a", candidate, _registry())
+
+    assert committed.processed_submission_ids == [
+        "20260710000001",
+        "20260710000002",
+    ]
+    assert candidate.processed_submission_ids == [
+        "20260710000002",
+        "20260710000001",
+    ]
+
+
+def test_agent_state_is_replaced_only_after_registry_is_durable(tmp_path: Path) -> None:
+    observations: dict[str, str | None] = {}
+    state_path = tmp_path / "state" / "replay" / "case-a" / "agent_state.json"
+    registry_path = tmp_path / "state" / "replay" / "case-a" / "events.jsonl"
+
+    def observe(point: str) -> None:
+        if point == "before_state_replace":
+            observations["state"] = (
+                state_path.read_text("utf-8") if state_path.exists() else None
+            )
+            observations["registry"] = registry_path.read_text("utf-8")
+
+    store = ReplayStateStore(
+        tmp_path / "state" / "replay",
+        fault_injector=observe,
+    )
+    committed = store.commit("case-a", _state("case-a"), _registry())
+
+    assert observations["state"] is None
+    assert observations["registry"]
+    assert committed.event_registry_sha256 in state_path.read_text("utf-8")
+
+
+def test_synchronous_commit_failure_restores_old_authoritative_registry(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "state" / "replay"
+    initial_store = ReplayStateStore(root)
+    initial_state = initial_store.commit(
+        "case-a",
+        _state("case-a", stage="T1", run_id="run-001"),
+        _registry(correction_count=0),
+    )
+    initial_registry_bytes = (
+        root / "case-a" / "events.jsonl"
+    ).read_bytes()
+
+    def fail(point: str) -> None:
+        if point == "before_state_replace":
+            raise RuntimeError("simulated synchronous failure")
+
+    failing_store = ReplayStateStore(root, fault_injector=fail)
+    with pytest.raises(StateCommitError, match="simulated synchronous failure"):
+        failing_store.commit(
+            "case-a",
+            _state(
+                "case-a",
+                stage="T2",
+                run_id="run-002",
+                processed_submission_ids=[
+                    "20260710000001",
+                    "20260710000002",
+                    "20260710000003",
+                ],
+            ),
+            _registry(correction_count=2),
+        )
+
+    loaded_state, loaded_registry = ReplayStateStore(root).load("case-a")
+    assert loaded_state == initial_state
+    assert loaded_registry == _registry(correction_count=0)
+    assert (root / "case-a" / "events.jsonl").read_bytes() == initial_registry_bytes
+
+
+def test_load_recovers_previous_registry_after_process_crash(tmp_path: Path) -> None:
+    class SimulatedCrash(BaseException):
+        pass
+
+    root = tmp_path / "state" / "replay"
+    initial_store = ReplayStateStore(root)
+    initial_state = initial_store.commit(
+        "case-a",
+        _state("case-a", stage="T1", run_id="run-001"),
+        _registry(correction_count=0),
+    )
+
+    def crash(point: str) -> None:
+        if point == "before_state_replace":
+            raise SimulatedCrash
+
+    with pytest.raises(SimulatedCrash):
+        ReplayStateStore(root, fault_injector=crash).commit(
+            "case-a",
+            _state(
+                "case-a",
+                stage="T2",
+                run_id="run-002",
+                processed_submission_ids=[
+                    "20260710000001",
+                    "20260710000002",
+                    "20260710000003",
+                ],
+            ),
+            _registry(correction_count=2),
+        )
+
+    recovered_state, recovered_registry = ReplayStateStore(root).load("case-a")
+    assert recovered_state == initial_state
+    assert recovered_registry == _registry(correction_count=0)
+    assert sorted(
+        path.name for path in (root / "case-a").iterdir()
+    ) == ["agent_state.json", "events.jsonl"]
+
+
+def test_first_interrupted_commit_recovers_to_empty_state(tmp_path: Path) -> None:
+    class SimulatedCrash(BaseException):
+        pass
+
+    root = tmp_path / "state" / "replay"
+
+    def crash(point: str) -> None:
+        if point == "before_state_replace":
+            raise SimulatedCrash
+
+    with pytest.raises(SimulatedCrash):
+        ReplayStateStore(root, fault_injector=crash).commit(
+            "case-a",
+            _state("case-a"),
+            _registry(),
+        )
+
+    recovered_state, recovered_registry = ReplayStateStore(root).load("case-a")
+    assert recovered_state == ReplayState(case_id="case-a")
+    assert recovered_registry == EventRegistry()
+    case_root = root / "case-a"
+    assert not case_root.exists() or not list(case_root.iterdir())
+
+
+def test_load_hard_fails_when_no_registry_matches_committed_hash(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "state" / "replay"
+    ReplayStateStore(root).commit("case-a", _state("case-a"), _registry())
+    registry_path = root / "case-a" / "events.jsonl"
+    registry_path.write_text('{"corrupted":true}\n', encoding="utf-8")
+
+    with pytest.raises(StateRecoveryError, match="committed registry"):
+        ReplayStateStore(root).load("case-a")
+
+
+def test_load_rejects_duplicate_json_keys_in_state_marker(tmp_path: Path) -> None:
+    case_root = tmp_path / "state" / "replay" / "case-a"
+    case_root.mkdir(parents=True)
+    (case_root / "agent_state.json").write_text(
+        '{"schema_version":"1.0","schema_version":"1.0","case_id":"case-a"}',
+        encoding="utf-8",
+    )
+    (case_root / "events.jsonl").write_bytes(b"")
+
+    with pytest.raises(StateRecoveryError, match="agent_state"):
+        ReplayStateStore(tmp_path / "state" / "replay").load("case-a")
+
+
+def test_reset_deletes_only_validated_case_state_and_preserves_caches_and_fixtures(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+    store = ReplayStateStore(state_root)
+    store.commit("case-a", _state("case-a"), _registry())
+    store.commit("case-b", _state("case-b"), _registry(event_id="evt-b"))
+    writable_cache = tmp_path / "state" / "cache" / "seed.json"
+    writable_cache.parent.mkdir(parents=True)
+    writable_cache.write_text("cache", encoding="utf-8")
+    fixture = tmp_path / "replay" / "cases" / "case-a" / "ai_cache" / "seed.json"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text("fixture", encoding="utf-8")
+
+    store.reset("case-a")
+
+    empty_state, empty_registry = store.load("case-a")
+    assert empty_state == ReplayState(case_id="case-a")
+    assert empty_registry == EventRegistry()
+    assert (state_root / "case-b" / "agent_state.json").is_file()
+    assert writable_cache.read_text("utf-8") == "cache"
+    assert fixture.read_text("utf-8") == "fixture"
+
+
+def test_reset_preserves_unknown_files_inside_case_directory(tmp_path: Path) -> None:
+    state_root = tmp_path / "state" / "replay"
+    store = ReplayStateStore(state_root)
+    store.commit("case-a", _state("case-a"), _registry())
+    sentinel = state_root / "case-a" / "owned-by-user.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    store.reset("case-a")
+
+    assert sentinel.read_text("utf-8") == "keep"
+    assert not (state_root / "case-a" / "agent_state.json").exists()
+    assert not (state_root / "case-a" / "events.jsonl").exists()
