@@ -299,6 +299,31 @@ class ClaimLedger:
         self._claims.append(_RegisteredClaim(kind="static", display=text))
         return text
 
+    def ordinal(self, index: int, total: int) -> str:
+        """Register one position from a renderer-owned finite sequence."""
+
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or isinstance(total, bool)
+            or not isinstance(total, int)
+            or total < 1
+            or not 1 <= index <= total
+        ):
+            raise OutputValidationError(
+                "ordinal requires integer values satisfying 1 <= index <= total"
+            )
+        rendered = str(index)
+        self._claims.append(
+            _RegisteredClaim(
+                kind="ordinal",
+                display=rendered,
+                expected_key=_value_key(index),
+                source=(index, total),
+            )
+        )
+        return rendered
+
     def _direct_evidence(self, evidence_ids: Sequence[str]) -> list[EvidenceRecord]:
         if not evidence_ids:
             raise OutputValidationError("dynamic evidence claim has no evidence IDs")
@@ -572,6 +597,21 @@ class ClaimLedger:
                     )
             elif claim.kind == "evidence_ids":
                 self._known_evidence(claim.evidence_ids)
+            elif claim.kind == "ordinal":
+                index, total = claim.source
+                if (
+                    isinstance(index, bool)
+                    or not isinstance(index, int)
+                    or isinstance(total, bool)
+                    or not isinstance(total, int)
+                    or total < 1
+                    or not 1 <= index <= total
+                    or claim.display != str(index)
+                    or claim.expected_key != _value_key(index)
+                ):
+                    raise OutputValidationError(
+                        "ordinal claim changed before validation"
+                    )
 
     def validate_document(self, text: str) -> None:
         """Reject any numeric/date token not produced by a registered claim."""
@@ -957,12 +997,14 @@ def _render_daily_review(
     )
 
     narrative_lines: list[str] = []
+    narrative_count = len(narratives)
     for index, narrative in enumerate(narratives, start=1):
         rendered = ledger.evidence_text(
             narrative.rendered_text,
             narrative.response.evidence_ids,
         )
-        narrative_lines.append(f"- 보조 설명 {index}: {rendered}")
+        ordinal = ledger.ordinal(index, narrative_count)
+        narrative_lines.append(f"- 보조 설명 {ordinal}: {rendered}")
     if narrative_lines:
         event_sections += "\n\n### 검증된 보조 설명\n\n" + "\n".join(narrative_lines)
 

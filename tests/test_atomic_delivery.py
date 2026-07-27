@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from jsonschema import validate as validate_json_schema
 
+import signaldart.reporting as reporting
 from signaldart.output_contracts import (
     EVIDENCE_HEADERS,
     OUTPUT_FILENAMES,
@@ -17,7 +18,7 @@ from signaldart.output_contracts import (
     OutputValidationError,
 )
 from signaldart.reporting import validate_outputs, write_outputs
-from signaldart.schemas import RunLog
+from signaldart.schemas import NarrativeResult, RunLog, SolarResponse
 from tests.test_output_contracts import RUN_ID, reporting_bundle_factory
 
 
@@ -34,6 +35,35 @@ def staging_paths(output_root: Path) -> list[Path]:
     return list(output_root.glob(f".{RUN_ID}-*")) if output_root.exists() else []
 
 
+def bundle_with_narratives(count: int):
+    bundle = reporting_bundle_factory()
+    narratives = [
+        NarrativeResult(
+            response=SolarResponse(
+                headline=f"검토 보조 설명 {index}",
+                what_changed=["확인된 비율은 15.0%입니다."],
+                why_review=[],
+                next_checks=[],
+                limitations=[],
+                evidence_ids=["EV-F2-RATIO"],
+            ),
+            rendered_text="확인된 비율은 15.0%입니다.",
+            source="deterministic_template",
+            fallback_used=True,
+            llm_fallback_count_increment=1,
+        )
+        for index in range(1, count + 1)
+    ]
+    return bundle.model_copy(
+        update={
+            "narratives": narratives,
+            "run_log": bundle.run_log.model_copy(
+                update={"llm_fallback_count": count}
+            ),
+        }
+    )
+
+
 def test_output_bundle_contains_exact_six_immediate_regular_files(
     tmp_path: Path,
 ) -> None:
@@ -47,6 +77,70 @@ def test_output_bundle_contains_exact_six_immediate_regular_files(
     assert {path.name for path in final.iterdir()} == set(OUTPUT_FILENAMES)
     assert all(path.is_file() and not path.is_symlink() for path in final.iterdir())
     assert staging_paths(output_root) == []
+
+
+@pytest.mark.parametrize("narrative_count", [1, 2])
+def test_narrative_ordinals_are_traced_through_reopen_and_atomic_promotion(
+    tmp_path: Path,
+    narrative_count: int,
+) -> None:
+    output_root = tmp_path / "outputs"
+    bundle = bundle_with_narratives(narrative_count)
+
+    manifest = write_outputs(bundle, output_root)
+
+    daily = manifest.path("daily_review.md").read_text(encoding="utf-8")
+    assert all(
+        f"보조 설명 {index}:" in daily
+        for index in range(1, narrative_count + 1)
+    )
+    validate_outputs(manifest, bundle)
+    assert Path(manifest.root).is_dir()
+    assert staging_paths(output_root) == []
+
+
+def test_injected_unregistered_narrative_ordinal_blocks_promotion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_root = tmp_path / "outputs"
+    original = reporting._render_daily_review
+
+    def inject_unregistered_ordinal(*args, **kwargs):
+        rendered = original(*args, **kwargs)
+        return reporting.RenderedDocument(
+            text=rendered.text.replace("보조 설명 2:", "보조 설명 3:"),
+            ledger=rendered.ledger,
+            template_name=rendered.template_name,
+        )
+
+    monkeypatch.setattr(reporting, "_render_daily_review", inject_unregistered_ordinal)
+
+    with pytest.raises(OutputValidationError, match="3"):
+        write_outputs(bundle_with_narratives(2), output_root)
+
+    assert not (output_root / RUN_ID).exists()
+    assert staging_paths(output_root) == []
+
+
+@pytest.mark.parametrize(
+    ("index", "total"),
+    [
+        (True, 1),
+        (1, True),
+        (1.0, 1),
+        (1, 1.0),
+        (0, 1),
+        (2, 1),
+        (1, 0),
+    ],
+)
+def test_narrative_ordinal_requires_a_valid_integer_sequence_position(
+    index: object,
+    total: object,
+) -> None:
+    with pytest.raises(OutputValidationError, match="ordinal"):
+        reporting.ClaimLedger().ordinal(index, total)
 
 
 def test_csv_headers_preserve_exact_original_contract_and_additions(
