@@ -7,7 +7,7 @@ never accepted by these records.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Any, Literal
@@ -24,7 +24,7 @@ NonNegativeDecimal = Annotated[Decimal, Field(ge=0)]
 class StrictModel(BaseModel):
     """Base for all externally exchanged records."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     schema_version: Literal["1.0"] = "1.0"
 
 
@@ -110,6 +110,12 @@ class WarningCode(StrEnum):
     SOLAR_VALIDATION_FAILED = "SOLAR_VALIDATION_FAILED"
 
 
+class ConfidenceLevel(StrEnum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
 # D.1 collection records
 class WatchlistEntry(StrictModel):
     corp_code: CorpCode
@@ -127,7 +133,7 @@ class DisclosureSummary(StrictModel):
     corp_name: str
     receipt_date: date
     raw_report_name: str
-    normalized_type: str
+    normalized_type: Literal["convertible_bond_issuance_decision"]
     is_correction: bool
     correction_kind: CorrectionKind
 
@@ -161,6 +167,50 @@ class CollateralTerms(StrictModel):
     change_reason: str | None = None
 
 
+F5_CANONICAL_PATHS = frozenset(
+    {
+        "bond_round",
+        "bond_kind",
+        "board_decision_date",
+        "amount_krw",
+        "coupon_rate_pct",
+        "maturity_rate_pct",
+        "payment_date",
+        "maturity_date",
+        "conversion_start_date",
+        "conversion_end_date",
+        "conversion_price_krw",
+        "use_of_proceeds.facility_krw",
+        "use_of_proceeds.business_acquisition_krw",
+        "use_of_proceeds.operating_krw",
+        "use_of_proceeds.debt_repayment_krw",
+        "use_of_proceeds.other_securities_acquisition_krw",
+        "use_of_proceeds.other_krw",
+        "counterparty_entity",
+        "counterparty_metadata",
+        "repayment_method",
+        "put_option",
+        "call_option",
+        "collateral.exists",
+        "collateral.collateral_type",
+        "collateral.amount_krw",
+        "collateral.provider",
+        "collateral.beneficiary",
+        "collateral.release_condition",
+        "collateral.change_reason",
+    }
+)
+
+
+def _path_value(snapshot: "CBSubmissionSnapshot", path: str) -> Any:
+    value: Any = snapshot
+    for component in path.split("."):
+        if value is None:
+            return None
+        value = getattr(value, component)
+    return value
+
+
 class CBSubmissionSnapshot(StrictModel):
     submission_id: SubmissionId
     corp_code: CorpCode
@@ -180,13 +230,29 @@ class CBSubmissionSnapshot(StrictModel):
     counterparty_entity: str | None = None
     counterparty_metadata: dict[str, Any] = Field(default_factory=dict)
     repayment_method: str | None = None
-    put_option: bool | None = None
-    call_option: bool | None = None
+    put_option: str | None = None
+    call_option: str | None = None
     collateral: CollateralTerms | None = None
     status: EventStatus = EventStatus.ACTIVE
     raw_values: dict[str, Any] = Field(default_factory=dict)
-    field_presence: dict[str, bool] = Field(default_factory=dict)
-    sources: dict[str, SourceLocation] = Field(default_factory=dict)
+    field_presence: dict[str, bool]
+    sources: dict[str, SourceLocation]
+
+    @model_validator(mode="after")
+    def validate_presence_and_sources(self) -> "CBSubmissionSnapshot":
+        if set(self.field_presence) != F5_CANONICAL_PATHS:
+            raise ValueError("field_presence must contain exactly the canonical F5 paths")
+        for path, present in self.field_presence.items():
+            value = _path_value(self, path)
+            if not present and value not in (None, {}):
+                raise ValueError(f"absent field {path} must retain its empty default value")
+        present_paths = {path for path, present in self.field_presence.items() if present}
+        if set(self.sources) != present_paths:
+            raise ValueError("sources must contain exactly the present canonical F5 paths")
+        for path, source in self.sources.items():
+            if source.source_submission_id != self.submission_id:
+                raise ValueError("D2 source_submission_id must match snapshot submission_id")
+        return self
 
 
 class CBEvent(StrictModel):
@@ -217,6 +283,9 @@ class CBEvent(StrictModel):
             raise ValueError("submission_ids must match snapshot history")
         if self.correction_count != len(snapshots) - 1:
             raise ValueError("correction_count must equal snapshot_history versions minus one")
+        ordering = [(snapshot.receipt_date, snapshot.submission_id) for snapshot in self.snapshot_history]
+        if ordering != sorted(ordering) or len(ordering) != len(set(ordering)):
+            raise ValueError("snapshot_history must be strictly chronological by receipt_date and submission_id")
         return self
 
 
@@ -256,6 +325,7 @@ class FinancialLineage(StrictModel):
 class FinancialSnapshot(StrictModel):
     corp_code: CorpCode
     as_of_filing_date: date
+    financial_receipt_date: date
     financial_submission_id: SubmissionId
     business_year: int
     report_code: str
@@ -271,6 +341,12 @@ class FinancialSnapshot(StrictModel):
     cash_and_cash_equivalents: int | None = None
     lineage: list[FinancialLineage] = Field(default_factory=list)
     warnings: list[WarningCode] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def prevent_future_financial_data(self) -> "FinancialSnapshot":
+        if self.financial_receipt_date > self.as_of_filing_date:
+            raise ValueError("financial_receipt_date cannot be after as_of_filing_date")
+        return self
 
 
 # D.6 correction vector
@@ -317,11 +393,20 @@ class CorrectionChangeVector(StrictModel):
             return value
         changes = value.get("changes", [])
         dimensions = set()
+        metadata_changed = False
         for change in changes:
             if isinstance(change, FieldChange):
-                dimensions.add(change.dimension.value)
+                dimension, field = change.dimension.value, change.field
             elif isinstance(change, dict) and change.get("dimension") is not None:
-                dimensions.add(change["dimension"])
+                dimension, field = change["dimension"], change.get("field", "")
+            else:
+                continue
+            is_metadata = dimension == ChangeDimension.COUNTERPARTY.value and (
+                field == "counterparty_metadata" or field.startswith("counterparty_metadata.")
+            )
+            metadata_changed = metadata_changed or is_metadata
+            if not is_metadata:
+                dimensions.add(dimension)
         result = dict(value)
         if "dimension_flags" not in result:
             result["dimension_flags"] = {
@@ -329,21 +414,38 @@ class CorrectionChangeVector(StrictModel):
             }
         if "changed_dimension_count" not in result:
             result["changed_dimension_count"] = len(dimensions)
+        if "counterparty_metadata_changed" not in result:
+            result["counterparty_metadata_changed"] = metadata_changed
         return result
 
     @model_validator(mode="after")
     def validate_derived_flags(self) -> "CorrectionChangeVector":
-        dimensions = {change.dimension for change in self.changes}
+        metadata_changes = [
+            change
+            for change in self.changes
+            if change.dimension is ChangeDimension.COUNTERPARTY
+            and (change.field == "counterparty_metadata" or change.field.startswith("counterparty_metadata."))
+        ]
+        dimensions = {
+            change.dimension
+            for change in self.changes
+            if not (
+                change.dimension is ChangeDimension.COUNTERPARTY
+                and (change.field == "counterparty_metadata" or change.field.startswith("counterparty_metadata."))
+            )
+        }
         if self.dimension_flags.active_dimensions() != dimensions:
             raise ValueError("dimension_flags must be derived from changes")
         if self.changed_dimension_count != len(dimensions):
             raise ValueError("changed_dimension_count must equal active dimensions")
+        if self.counterparty_metadata_changed != bool(metadata_changes):
+            raise ValueError("counterparty_metadata_changed must match metadata-only changes")
         return self
 
 
 # D.5 analysis records
 class SignalEvaluation(StrictModel):
-    code: str
+    code: Literal["F1", "F2", "F3", "F4", "F5"]
     name: str | None = None
     evaluation_status: EvaluationStatus
     value: Any = None
@@ -400,7 +502,7 @@ class EvidenceRecord(StrictModel):
     formula: str | None = None
     result: Any = None
     source_location: SourceLocation | None = None
-    confidence: Decimal | None = None
+    confidence: ConfidenceLevel | None = None
     parent_evidence_ids: list[str] = Field(default_factory=list)
 
 
@@ -435,7 +537,7 @@ class PortfolioAnalysis(StrictModel):
 
 class RunLog(StrictModel):
     run_id: str
-    mode: AiMode
+    mode: Literal["replay"]
     case_id: str
     stage: str
     started_at: datetime
@@ -450,8 +552,8 @@ class RunLog(StrictModel):
     companies_failed: NonNegativeInt = 0
     document_ai_fallback_count: NonNegativeInt = 0
     llm_fallback_count: NonNegativeInt = 0
-    portfolio_metrics_generated: NonNegativeInt = 0
-    analysis_findings_generated: NonNegativeInt = 0
+    portfolio_metrics_generated: bool = False
+    analysis_findings_generated: bool = False
     warnings: list[WarningCode] = Field(default_factory=list)
     output_path: str | None = None
 
@@ -462,6 +564,7 @@ class AnalysisInputBundle(StrictModel):
     event: CBEvent
     financial_snapshot: FinancialSnapshot | None = None
     recent_events: list[CBEvent] = Field(default_factory=list)
+    f1_history_complete: bool
 
     @model_validator(mode="after")
     def validate_corporation_and_submission_identity(self) -> "AnalysisInputBundle":
@@ -472,8 +575,22 @@ class AnalysisInputBundle(StrictModel):
             raise ValueError("disclosure submission_id must match latest event submission")
         if self.financial_snapshot is not None and self.financial_snapshot.corp_code != corp_code:
             raise ValueError("financial_snapshot corp_code must match disclosure")
+        if self.financial_snapshot is not None and self.financial_snapshot.as_of_filing_date != self.disclosure.receipt_date:
+            raise ValueError("financial_snapshot as_of_filing_date must match disclosure receipt_date")
         if any(event.corp_code != corp_code for event in self.recent_events):
             raise ValueError("recent_events corp_code must match disclosure")
+        if self.f1_history_complete:
+            current_events = [event for event in self.recent_events if event.event_id == self.event.event_id]
+            event_ids = [event.event_id for event in self.recent_events]
+            if len(current_events) != 1 or current_events[0] != self.event or len(event_ids) != len(set(event_ids)):
+                raise ValueError("complete F1 history must include current event exactly once")
+            window_start = self.disclosure.receipt_date - timedelta(days=365)
+            if any(
+                event.latest_snapshot.receipt_date < window_start
+                or event.latest_snapshot.receipt_date > self.disclosure.receipt_date
+                for event in self.recent_events
+            ):
+                raise ValueError("complete F1 history must contain only in-window events")
         return self
 
 
@@ -526,7 +643,7 @@ class ReplayBundle(StrictModel):
 
 
 class NormalizedReportName(StrictModel):
-    normalized_type: str
+    normalized_type: Literal["convertible_bond_issuance_decision"]
     is_correction: bool
     correction_kind: CorrectionKind
 
@@ -557,7 +674,7 @@ class DocumentExtraction(StrictModel):
     collateral_change: bool | None = None
     put_option_change: bool | None = None
     call_option_change: bool | None = None
-    extraction_confidence: Decimal | None = None
+    extraction_confidence: ConfidenceLevel | None = None
 
 
 class DocumentExtractionResult(StrictModel):
@@ -595,7 +712,7 @@ class EvidenceDraft(StrictModel):
     formula: str | None = None
     result: Any = None
     source_location: SourceLocation | None = None
-    confidence: Decimal | None = None
+    confidence: ConfidenceLevel | None = None
 
 
 class SolarSignal(StrictModel):

@@ -73,3 +73,54 @@ Checked the field inventory against the task brief, confirmed legacy raw
 compatibility module has no duplicate definitions, and inspected the final
 diff for whitespace errors. No signal calculations, OpenDART calls, Document
 AI calls, Solar calls, reporting, or runner behavior were added.
+
+## Review fix round 1/5
+
+### RED verification
+
+Before production changes for this round:
+
+```text
+python -m pytest tests/test_models.py -q
+ERROR: cannot import name 'ConfidenceLevel' from 'signaldart.schemas'
+```
+
+The new regression suite was intentionally added first; collection failed
+because the new confidence contract did not yet exist.
+
+### Changes and decisions
+
+- `StrictModel` now enables Pydantic strict validation. Python coercions such
+  as `is_correction=1` are rejected, while JSON ISO dates and Decimal strings
+  still round-trip.
+- D2 defines the complete canonical F5 path set. `field_presence` is required
+  to contain exactly that set; `false` means absent and `true` plus `null`
+  means explicitly present-null. `sources` must contain exactly the present
+  paths and each source must identify the same D2 submission version.
+- D3 histories are strictly ordered by `(receipt_date, submission_id)` and
+  reject duplicates/reversals.
+- D6 keeps metadata-only counterparty changes out of material dimensions and
+  derives/validates the separate `counterparty_metadata_changed` flag.
+- F1 handoffs declare `f1_history_complete`. Complete history includes the
+  actual current event exactly once plus unique events in the trailing 365-day
+  window; incomplete history remains representable.
+- Added normalized-report and F1–F5 literals, lossless text option terms,
+  D4 financial receipt/as-of guards, replay-only run mode and boolean output
+  flags, and `ConfidenceLevel` for extraction/evidence confidence.
+- The fixture now supplies D2 path-level provenance/version metadata, a
+  current and prior F1 event, and a dated non-null D4 lineage.
+
+### GREEN verification
+
+```text
+python -m pytest tests/test_models.py -q
+31 passed in 0.30s
+
+python -m pytest -q
+31 passed in 0.43s
+```
+
+`git diff --check` and `python -m compileall -q src` both completed with exit
+code 0. A final self-review confirmed every open Important reviewer finding
+and all controller-confirmed contract gaps above have dedicated coverage; no
+signal or external-service behavior was added.

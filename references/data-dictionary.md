@@ -12,10 +12,18 @@ root (or install the project with `python -m pip install -e .` before importing
 the package in a separate script).
 
 For D2 CB terms, monetary fields are non-negative integers or `null`.
-`field_presence` records whether a dotted field path was supplied, so `0`,
-`null`, and an absent field remain distinct. Put provenance in `sources`, using
-the same canonical dotted paths (for example `use_of_proceeds.operating_krw`).
+`field_presence` must contain every supported F5 canonical dotted path and is
+authoritative: `false` means absent, while `true` plus `null` means explicitly
+present-but-null. `sources` must contain exactly the `true` paths and every
+source's `source_submission_id` must equal the snapshot's `submission_id`.
 Dates are ISO `YYYY-MM-DD` strings and decimals are JSON strings.
+
+`AnalysisInputBundle.f1_history_complete` makes F1 history availability
+explicit. When it is `true`, `recent_events` must include the current event
+exactly once and only unique event IDs whose latest filings are within the
+trailing 365-day window. Set it to `false` when the historical search is not
+complete so downstream analysis can emit `not_evaluated` rather than treating
+unavailable history as zero.
 
 ## Legacy/output name compatibility
 
