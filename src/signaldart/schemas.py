@@ -915,11 +915,14 @@ class SignalEvaluation(StrictModel):
 
 
 class AnalysisContext(StrictModel):
+    run_id: str
     event: CBEvent
     current_snapshot: CBSubmissionSnapshot
     previous_snapshot: CBSubmissionSnapshot | None = None
     financial_snapshot: FinancialSnapshot | None = None
     recent_event_count: NonNegativeInt = 0
+    recent_events: list[CBEvent] = Field(default_factory=list)
+    f1_history_complete: bool = False
     change_vector: CorrectionChangeVector | None = None
     warning_codes: list[WarningCode] = Field(default_factory=list)
 
@@ -927,6 +930,26 @@ class AnalysisContext(StrictModel):
     def validate_event_versions(self) -> "AnalysisContext":
         if self.current_snapshot != self.event.latest_snapshot:
             raise ValueError("current_snapshot must equal the event latest snapshot")
+        if any(event.corp_code != self.event.corp_code for event in self.recent_events):
+            raise ValueError("recent_events corp_code must match event")
+        if self.f1_history_complete:
+            current_events = [
+                event for event in self.recent_events if event.event_id == self.event.event_id
+            ]
+            if len(current_events) != 1 or current_events[0] != self.event:
+                raise ValueError("complete F1 history must include current event exactly once")
+            _validate_disjoint_event_membership(
+                self.recent_events, "complete F1 history"
+            )
+            window_start = self.current_snapshot.receipt_date - timedelta(days=364)
+            if any(
+                event.snapshot_history[0].receipt_date < window_start
+                or event.snapshot_history[0].receipt_date > self.current_snapshot.receipt_date
+                for event in self.recent_events
+            ):
+                raise ValueError("complete F1 history must contain only in-window events")
+            if self.recent_event_count != len(self.recent_events):
+                raise ValueError("complete F1 history count must match recent_events")
         if self.event.correction_count == 0:
             if self.previous_snapshot is not None or self.change_vector is not None:
                 raise ValueError("original filings cannot have previous snapshot or vector")
@@ -994,7 +1017,8 @@ class EvidenceRecord(StrictModel):
     event_id: str | None = None
     submission_id: SubmissionId | None = None
     claim_code: str
-    stage: str
+    stage: str | None = None
+    evidence_phase: Literal["source", "calculation"]
     source_type: str
     source_submission_id: SubmissionId | None = None
     field_or_account: str | None = None
@@ -1389,6 +1413,21 @@ class EvidenceDraft(StrictModel):
     result: ExchangeValue = None
     source_location: SourceLocation | None = None
     confidence: ConfidenceLevel | None = None
+
+    def canonical_key(self) -> EvidenceCanonicalKey:
+        """Return only the fact-bearing fields used for deterministic identity."""
+        return EvidenceCanonicalKey(
+            claim_code=self.claim_code,
+            event_id=self.event_id,
+            submission_id=self.submission_id,
+            source_type=self.source_type,
+            source_submission_id=self.source_submission_id,
+            field_or_account=self.field_or_account,
+            normalized_value=self.normalized_value,
+            unit=self.unit,
+            formula=self.formula,
+            result=self.result,
+        )
 
 
 class SolarSignal(StrictModel):

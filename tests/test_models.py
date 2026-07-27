@@ -1330,6 +1330,7 @@ def test_signal_and_evidence_reject_non_json_exchange_values_at_validation() -> 
             run_id="run-1",
             claim_code="F2",
             stage="T2",
+            evidence_phase="source",
             source_type="financial_api",
             raw_value={object()},
         )
@@ -1379,6 +1380,7 @@ def test_representative_exchange_models_dump_to_json() -> None:
         run_id="run-1",
         claim_code="F2",
         stage="T2",
+        evidence_phase="source",
         source_type="financial_api",
         raw_value="10.5",
         normalized_value=Decimal("10.5"),
