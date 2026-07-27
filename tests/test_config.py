@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+import pytest
+
+from signaldart.config import ConfigError, load_settings, load_watchlist
+
+
+def valid_watchlist_rows() -> list[dict[str, str]]:
+    return [
+        {
+            "corp_code": f"00{index:06d}",
+            "corp_name": f"Example {index}",
+            "stock_code": f"{index:06d}",
+            "market": "KOSPI",
+            "test_role": "fixture",
+            "active": "true",
+            "note": "synthetic",
+        }
+        for index in range(1, 9)
+    ]
+
+
+def write_rows(tmp_path: Path, rows: list[dict[str, str]]) -> Path:
+    path = tmp_path / "watchlist.csv"
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def write_watchlist(tmp_path: Path, active_count: int) -> Path:
+    rows = valid_watchlist_rows()
+    for row in rows[active_count:]:
+        row["active"] = "false"
+    return write_rows(tmp_path, rows)
+
+
+def write_config(tmp_path: Path, *, execution: dict[str, object]) -> Path:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "project:\n  name: SignalDART\n  timezone: Asia/Seoul\n  schema_version: '1.0'\n"
+        "execution:\n"
+        + "".join(f"  {key}: {str(value).lower() if isinstance(value, bool) else value}\n" for key, value in execution.items()),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_watchlist_requires_exactly_eight_active_rows(tmp_path: Path) -> None:
+    path = write_watchlist(tmp_path, active_count=7)
+    with pytest.raises(ConfigError, match="exactly 8 active companies"):
+        load_watchlist(path)
+
+
+def test_watchlist_preserves_eight_digit_corp_code(tmp_path: Path) -> None:
+    rows = valid_watchlist_rows()
+    rows[0]["corp_code"] = "1234567"
+    path = write_rows(tmp_path, rows)
+    with pytest.raises(ConfigError, match="8 digits"):
+        load_watchlist(path)
+
+
+def test_watchlist_rejects_duplicate_active_corp_codes(tmp_path: Path) -> None:
+    rows = valid_watchlist_rows()
+    rows[1]["corp_code"] = rows[0]["corp_code"]
+    with pytest.raises(ConfigError, match="duplicate corp_code"):
+        load_watchlist(write_rows(tmp_path, rows))
+
+
+def test_replay_settings_reject_live_mode(tmp_path: Path) -> None:
+    path = write_config(tmp_path, execution={"mode": "live"})
+    with pytest.raises(ConfigError, match="replay"):
+        load_settings(path)
+
+
+def test_settings_reject_unknown_keys(tmp_path: Path) -> None:
+    path = write_config(tmp_path, execution={"mode": "replay", "unexpected": "value"})
+    with pytest.raises(ConfigError, match="unexpected"):
+        load_settings(path)
+
+
+def test_approved_config_loads_as_replay_only_contract() -> None:
+    settings = load_settings(Path("config/config.yaml"))
+    assert settings.execution.mode == "replay"
+    assert settings.monitoring.required_active_company_count == 8
+    assert settings.signals.f5_amount_change_krw == 500000000

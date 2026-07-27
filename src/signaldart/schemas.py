@@ -1119,14 +1119,100 @@ class AnalysisInputBundle(StrictModel):
 
 
 # Task-local interface records.  They live here so every stage imports one contract.
-class AppSettings(StrictModel):
-    config_path: str | None = None
-    mode: AiMode = AiMode.PREFER_LIVE
+class ProjectSettings(StrictModel):
+    name: Literal["SignalDART"]
+    timezone: Literal["Asia/Seoul"]
+
+
+class ExecutionSettings(StrictModel):
+    mode: Literal["replay"]
+    continue_on_company_error: bool
+    save_state_only_after_output_validation: bool
+
+
+class MonitoringSettings(StrictModel):
+    watchlist_path: str
+    required_active_company_count: NonNegativeInt
+    target_filing_type: Literal["convertible_bond_issuance_decision"]
+    target_report_keyword: Literal["전환사채권발행결정"]
+    recent_event_lookback_days: NonNegativeInt
+    correction_candidate_lookback_days: NonNegativeInt
+
+
+class FinancialSettings(StrictModel):
+    prefer_consolidated: bool
+    allow_separate_fallback: bool
+    require_same_fs_div_for_comparison: bool
+    prevent_future_information_leakage: bool
 
 
 class SignalConfig(StrictModel):
-    scope: AnalysisScope
-    thresholds: dict[str, Decimal] = Field(default_factory=dict)
+    f1_repeated_cb_event_count: NonNegativeInt
+    f2_financing_to_assets_pct: float
+    f4_debt_ratio_increase_pp: float
+    f5_payment_date_abs_change_days: NonNegativeInt
+    f5_amount_change_pct: float
+    f5_amount_change_krw: NonNegativeInt
+    f5_purpose_reallocation_pct: float
+    f5_detect_maturity_change: bool
+    f5_detect_conversion_period_change: bool
+    f5_detect_option_change: bool
+    f5_detect_collateral_change: bool
+    f5_detect_counterparty_entity_change: bool
+    f5_detect_withdrawal_or_cancellation: bool
+
+
+class OpenDartSettings(StrictModel):
+    retry_count: NonNegativeInt
+    timeout_seconds: NonNegativeInt
+    save_raw_responses: bool
+
+
+class DocumentAiSettings(StrictModel):
+    mode: Literal["prefer_live", "offline", "fake"]
+    extraction_schema_version: Literal["1.0"]
+    adapter_version: Literal["upstage-document-parse-v1"]
+    require_source_location: bool
+    fail_open_with_warning: bool
+
+
+class SolarSettings(StrictModel):
+    mode: Literal["prefer_live", "offline", "fake"]
+    model: Literal["solar-open-2"]
+    prompt_version: Literal["1.0"]
+    adapter_version: Literal["harness-solar-open-2-v1"]
+    grounded_only: bool
+    fallback_to_deterministic_template: bool
+
+
+class AnalysisSettings(StrictModel):
+    keep_pilot_and_watchlist_scopes_separate: bool
+    zero_denominator_rate_as_null: bool
+
+
+class OutputSettings(StrictModel):
+    root_dir: str
+
+
+class ReplaySettings(StrictModel):
+    cases_root: str
+    state_root: str
+    allow_state_reset: bool
+
+
+class AppSettings(StrictModel):
+    project: ProjectSettings
+    execution: ExecutionSettings
+    monitoring: MonitoringSettings
+    financials: FinancialSettings
+    signals: SignalConfig
+    open_dart: OpenDartSettings
+    document_ai: DocumentAiSettings
+    solar: SolarSettings
+    analysis: AnalysisSettings
+    outputs: OutputSettings
+    replay: ReplaySettings
+    config_path: str | None = None
 
 
 class AccountMapping(StrictModel):

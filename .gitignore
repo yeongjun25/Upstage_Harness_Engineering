@@ -1,7 +1,13 @@
 .env
-outputs/
-state/
-__pycache__/
-*.pyc
 .venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+state/
+outputs/*
+!outputs/sample/
+!outputs/sample/**
+data/raw/*
+!data/raw/.gitkeep
 .worktrees/
+.superpowers/sdd/

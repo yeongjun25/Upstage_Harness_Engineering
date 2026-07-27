@@ -1,0 +1,9 @@
+corp_code,corp_name,stock_code,market,test_role,active,note
+00000001,Example One,000001,KOSPI,fixture,true,synthetic
+00000002,Example Two,000002,KOSPI,fixture,true,synthetic
+00000003,Example Three,000003,KOSPI,fixture,true,synthetic
+00000004,Example Four,000004,KOSPI,fixture,true,synthetic
+00000005,Example Five,000005,KOSPI,fixture,true,synthetic
+00000006,Example Six,000006,KOSPI,fixture,true,synthetic
+00000007,Example Seven,000007,KOSPI,fixture,true,synthetic
+00000008,Example Eight,000008,KOSPI,fixture,true,synthetic
