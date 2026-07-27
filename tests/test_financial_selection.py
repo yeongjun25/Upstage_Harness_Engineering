@@ -52,9 +52,11 @@ def test_cfs_wins_within_newest_report_group() -> None:
 
 
 def test_no_as_of_candidate_returns_none() -> None:
-    assert select_latest_financial_report(
+    selected = select_latest_financial_report(
         [candidate("future", date(2026, 7, 11), "CFS")], target()
-    ) is None
+    )
+    assert selected.candidate is None
+    assert selected.warnings == (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,)
 
 
 def test_duplicate_division_in_report_group_is_rejected() -> None:
@@ -69,4 +71,14 @@ def test_other_company_is_not_an_as_of_candidate() -> None:
     other = FinancialReportCandidate(corp_code="99999999", receipt_date=date(2026, 7, 1),
         financial_submission_id="other", business_year=2026, report_code="11013",
         fs_div="CFS", raw_rows_path="raw/other.json")
-    assert select_latest_financial_report([other], target()) is None
+    selected = select_latest_financial_report([other], target())
+    assert selected.candidate is None
+    assert selected.warnings == (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,)
+
+
+def test_same_date_same_report_with_distinct_submission_ids_is_ambiguous() -> None:
+    with pytest.raises(ValueError, match="ambiguous"):
+        select_latest_financial_report([
+            candidate("first", date(2026, 5, 15), "CFS"),
+            candidate("second", date(2026, 5, 15), "OFS"),
+        ], target())

@@ -34,7 +34,7 @@ def chosen(report_code: str = "11012"):
 
 
 def row(account_id: str, account_nm: str, **values: object) -> dict[str, object]:
-    return {"account_id": account_id, "account_nm": account_nm, "currency": "KRW", **values}
+    return {"account_id": account_id, "account_nm": account_nm, "currency": "KRW", "fs_div": "CFS", **values}
 
 
 def test_verified_account_id_beats_name_fallback(tmp_path: Path) -> None:
@@ -105,3 +105,57 @@ def test_mixed_statement_rows_are_rejected() -> None:
         build_financial_snapshot([
             row("asset", "자산총계", thstrm_amount="1", frmtrm_amount="1", fs_div="OFS"),
         ], chosen(), target(), load_account_mapping(ROOT / "references" / "account-mapping.yaml"))
+
+
+def test_row_without_statement_division_is_rejected() -> None:
+    with pytest.raises(ValueError, match="statement division"):
+        build_financial_snapshot([
+            {"account_id": "asset", "account_nm": "자산총계", "currency": "KRW", "thstrm_amount": "1"},
+        ], chosen(), target(), load_account_mapping(ROOT / "references" / "account-mapping.yaml"))
+
+
+@pytest.mark.parametrize("duplicate_key", ["verified_account_ids", "fallback_names"])
+def test_mapping_rejects_cross_concept_duplicates(tmp_path: Path, duplicate_key: str) -> None:
+    shared_id = "shared" if duplicate_key == "verified_account_ids" else ""
+    shared_name = "공유계정" if duplicate_key == "fallback_names" else ""
+    mapping_path = tmp_path / "mapping.yaml"
+    mapping_path.write_text(f"""assets:
+  verified_account_ids: [{shared_id}]
+  fallback_names: [{shared_name or '자산총계'}]
+liabilities:
+  verified_account_ids: [{shared_id}]
+  fallback_names: [{shared_name or '부채총계'}]
+equity:
+  verified_account_ids: []
+  fallback_names: [자본총계]
+operating_cash_flow:
+  verified_account_ids: []
+  fallback_names: [영업활동현금흐름]
+cash_and_cash_equivalents:
+  verified_account_ids: []
+  fallback_names: [현금및현금성자산]
+""", encoding="utf-8")
+    with pytest.raises(ValueError, match="reused across concepts"):
+        load_account_mapping(mapping_path)
+
+
+def test_no_candidate_builds_no_snapshot_and_preserves_boundary_warning() -> None:
+    selection = select_latest_financial_report([], target())
+    snapshot = build_financial_snapshot(
+        [], selection, target(), load_account_mapping(ROOT / "references" / "account-mapping.yaml")
+    )
+    assert snapshot is None
+    assert selection.warnings == (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,)
+
+
+def test_interim_balance_prior_is_year_end_while_prior_ocf_is_same_period() -> None:
+    snapshot = build_financial_snapshot([
+        row("liability", "부채총계", thstrm_amount="100", frmtrm_amount="90"),
+        row("ocf", "영업활동현금흐름", thstrm_add_amount="-10", frmtrm_add_amount="-9"),
+    ], chosen("11012"), target(), load_account_mapping(ROOT / "references" / "account-mapping.yaml"))
+    current_balance = next(item for item in snapshot.lineage if item.concept == "liabilities_current")
+    prior_balance = next(item for item in snapshot.lineage if item.concept == "liabilities_prior")
+    prior_ocf = next(item for item in snapshot.lineage if item.concept == "operating_cash_flow_prior_cumulative")
+    assert current_balance.period_end_date == date(2026, 6, 30)
+    assert prior_balance.period_end_date == date(2025, 12, 31)
+    assert (prior_ocf.period_start_date, prior_ocf.period_end_date) == (date(2025, 1, 1), date(2025, 6, 30))

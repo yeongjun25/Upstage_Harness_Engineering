@@ -31,11 +31,13 @@ secrets in this file or in fixture data.
 
 ## Financial-calendar assumption
 
-Schema validation currently assumes standard calendar fiscal-year report ends:
-`11013` = March 31, `11012` = June 30, `11014` = September 30, and `11011` =
-December 31. Current-period lineage uses `business_year`; prior-period lineage
-uses `business_year - 1` with the corresponding month/day. Confirm each
-company's actual fiscal calendar before accepting fixture or production data;
+Schema validation currently assumes a standard calendar fiscal year. Current
+instant balances use `11013` = March 31, `11012` = June 30, `11014` = September
+30, and `11011` = December 31. Prior `frmtrm_amount` balances use the preceding
+fiscal year-end (December 31), while prior cumulative cash flow uses January 1
+through the same report end in `business_year - 1`. Confirm each company's
+actual fiscal calendar and saved statement period labels before accepting
+fixture or production data;
 companies with non-calendar fiscal years require an explicitly reviewed
 contract change rather than silently changing dates.
 

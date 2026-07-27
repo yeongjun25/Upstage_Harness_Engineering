@@ -513,14 +513,20 @@ class FinancialLineage(StrictModel):
         else:
             if self.period_start_date is not None:
                 raise ValueError("instant lineage cannot carry period_start_date")
-            expected_month_day = {
-                "11013": (3, 31),
-                "11012": (6, 30),
-                "11014": (9, 30),
-                "11011": (12, 31),
-            }[self.report_code]
+            expected_month_day = (
+                (12, 31)
+                if prior
+                else {
+                    "11013": (3, 31),
+                    "11012": (6, 30),
+                    "11014": (9, 30),
+                    "11011": (12, 31),
+                }[self.report_code]
+            )
             if (self.period_end_date.month, self.period_end_date.day) != expected_month_day:
-                raise ValueError("instant period end must match the report_code calendar date")
+                raise ValueError(
+                    "instant period end must match current report end or prior fiscal year-end"
+                )
 
         if cumulative:
             current_field = (

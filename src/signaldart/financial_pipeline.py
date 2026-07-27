@@ -38,13 +38,20 @@ _REPORT_MONTH_DAY = {
 class FinancialSelection:
     """Private selector result; warnings cannot be attached to canonical input."""
 
-    candidate: FinancialReportCandidate
+    candidate: FinancialReportCandidate | None
     warnings: tuple[WarningCode, ...] = ()
+
+    def __post_init__(self) -> None:
+        missing_warning = (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,)
+        if self.candidate is None and self.warnings != missing_warning:
+            raise ValueError("missing financial candidate requires exactly AS_OF_FINANCIAL_NOT_FOUND")
+        if self.candidate is not None and WarningCode.AS_OF_FINANCIAL_NOT_FOUND in self.warnings:
+            raise ValueError("selected financial candidate cannot be marked as not found")
 
 
 def select_latest_financial_report(
     candidates: Sequence[FinancialReportCandidate], target: DisclosureSummary
-) -> FinancialSelection | None:
+) -> FinancialSelection:
     """Choose the newest cutoff-safe report and CFS only inside that report group."""
     eligible = [
         candidate for candidate in candidates
@@ -52,20 +59,22 @@ def select_latest_financial_report(
         and candidate.receipt_date <= target.receipt_date
     ]
     if not eligible:
-        return None
+        return FinancialSelection(None, (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,))
 
-    groups: dict[tuple[date, int, str, str], list[FinancialReportCandidate]] = {}
+    groups: dict[tuple[date, int, str], list[FinancialReportCandidate]] = {}
     for candidate in eligible:
         key = (
             candidate.receipt_date,
             candidate.business_year,
             candidate.report_code,
-            candidate.financial_submission_id,
         )
         groups.setdefault(key, []).append(candidate)
+    for group in groups.values():
+        if len({item.financial_submission_id for item in group}) != 1:
+            raise ValueError("ambiguous financial submissions share a date and report")
     newest_key = max(
         groups,
-        key=lambda key: (key[0], key[1], _REPORT_RANK[key[2]], key[3]),
+        key=lambda key: (key[0], key[1], _REPORT_RANK[key[2]]),
     )
     group = groups[newest_key]
     by_division: dict[str, FinancialReportCandidate] = {}
@@ -89,6 +98,8 @@ def load_account_mapping(path: Path) -> dict[str, AccountMapping]:
     if not isinstance(payload, dict) or set(payload) != _MAPPING_CONCEPTS:
         raise ValueError("account mapping must contain exactly the required concepts")
     mappings: dict[str, AccountMapping] = {}
+    seen_ids: set[str] = set()
+    seen_names: set[str] = set()
     for concept, definition in payload.items():
         if not isinstance(definition, dict) or set(definition) != {
             "verified_account_ids", "fallback_names"
@@ -104,6 +115,10 @@ def load_account_mapping(path: Path) -> dict[str, AccountMapping]:
             or len(names) != len(set(names))
         ):
             raise ValueError(f"account mapping {concept} has invalid or duplicate values")
+        if seen_ids.intersection(ids) or seen_names.intersection(names):
+            raise ValueError("account identifier or name is reused across concepts")
+        seen_ids.update(ids)
+        seen_names.update(names)
         mappings[concept] = AccountMapping(
             concept=concept, account_ids=ids, account_names=names
         )
@@ -115,9 +130,13 @@ def build_financial_snapshot(
     selection: FinancialSelection,
     target: DisclosureSummary,
     mapping: Mapping[str, AccountMapping],
-) -> FinancialSnapshot:
+) -> FinancialSnapshot | None:
     """Map exactly selected KRW rows into a partial, fully traceable snapshot."""
     candidate = selection.candidate
+    if candidate is None:
+        if selection.warnings != (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,):
+            raise ValueError("missing financial selection has invalid warning provenance")
+        return None
     if candidate.corp_code != target.corp_code:
         raise ValueError("financial candidate corporation must match target")
     if candidate.receipt_date > target.receipt_date:
@@ -127,8 +146,12 @@ def build_financial_snapshot(
 
     normalized_rows = [dict(row) for row in rows]
     for row in normalized_rows:
-        explicit_division = row.get("fs_div", row.get("fs_division"))
-        if explicit_division is not None and explicit_division != candidate.fs_div:
+        markers = [row[key] for key in ("fs_div", "fs_division") if key in row]
+        if not markers:
+            raise ValueError("every financial row requires an explicit statement division")
+        if any(marker not in {"CFS", "OFS"} for marker in markers):
+            raise ValueError("financial row has an invalid statement division")
+        if len(set(markers)) != 1 or markers[0] != candidate.fs_div:
             raise ValueError("financial rows mix CFS and OFS divisions")
 
     values: dict[str, int | None] = {
@@ -241,7 +264,11 @@ def _lineage_for(
     prior = concept in {"liabilities_prior", "equity_prior", "operating_cash_flow_prior_cumulative"}
     cumulative = concept.startswith("operating_cash_flow_")
     year = candidate.business_year - 1 if prior else candidate.business_year
-    month, day = _REPORT_MONTH_DAY[candidate.report_code]
+    month, day = (
+        (12, 31)
+        if prior and not cumulative
+        else _REPORT_MONTH_DAY[candidate.report_code]
+    )
     end = date(year, month, day)
     return FinancialLineage(
         concept=concept,

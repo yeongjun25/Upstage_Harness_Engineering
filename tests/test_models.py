@@ -70,10 +70,13 @@ def _financial_lineage_payload(
     if period_start_date is None and cumulative:
         period_start_date = date(2025 if prior else 2026, 1, 1)
     if period_end_date is None:
+        end_month_day = (
+            (12, 31) if prior and not cumulative else report_end_month_day
+        )
         period_end_date = date(
             2025 if prior else 2026,
-            report_end_month_day[0],
-            report_end_month_day[1],
+            end_month_day[0],
+            end_month_day[1],
         )
     if amount_field is None:
         if cumulative:
@@ -810,7 +813,7 @@ def test_financial_lineage_period_duration_matches_report_code(
         ("11011", (12, 31), (9, 30)),
     ],
 )
-def test_instant_lineage_uses_standard_calendar_report_end_for_current_and_prior_roles(
+def test_instant_lineage_uses_report_end_for_current_and_year_end_for_prior_balance(
     report_code: str,
     expected_month_day: tuple[int, int],
     wrong_month_day: tuple[int, int],
@@ -826,7 +829,10 @@ def test_instant_lineage_uses_standard_calendar_report_end_for_current_and_prior
     for lineage in payload["lineage"]:
         lineage["report_code"] = report_code
         year = 2025 if lineage["period_role"] == "prior" else 2026
-        lineage["period_end_date"] = date(year, *expected_month_day)
+        lineage["period_end_date"] = date(
+            year,
+            *((12, 31) if lineage["period_role"] == "prior" and lineage["period_type"] == "instant" else expected_month_day),
+        )
         if lineage["concept"].startswith("operating_cash_flow_"):
             if report_code == "11011":
                 lineage["amount_field"] = (
@@ -844,7 +850,10 @@ def test_instant_lineage_uses_standard_calendar_report_end_for_current_and_prior
         FinancialSnapshot.model_validate(payload)
 
     payload["lineage"][0]["period_end_date"] = date(2026, *expected_month_day)
-    payload["lineage"][-1]["period_end_date"] = date(2025, *wrong_month_day)
+    invalid_prior_month_day = (
+        wrong_month_day if report_code == "11011" else expected_month_day
+    )
+    payload["lineage"][-1]["period_end_date"] = date(2025, *invalid_prior_month_day)
     with pytest.raises(ValidationError):
         FinancialSnapshot.model_validate(payload)
 
