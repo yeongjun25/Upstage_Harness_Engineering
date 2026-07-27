@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from .ai_cache import ValidatedJsonCache, canonical_json_bytes
 from .schemas import (
     AiMode,
+    FieldChange,
     NarrativeResult,
     SolarRequest,
     SolarResponse,
@@ -36,46 +37,52 @@ _SOLAR_NAMESPACE = "solar"
 _SOLAR_MODEL = "solar-open-2"
 _DEFAULT_SCHEMA_VERSION = "1.0"
 _DEFAULT_PROMPT_VERSION = "1.0"
-_DATE_TOKEN = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+_DATE_TOKENS = (
+    re.compile(
+        r"(?<!\d)(?P<year>\d{4})(?P<separator>[-/.])"
+        r"(?P<month>\d{1,2})(?P=separator)(?P<day>\d{1,2})(?!\d)"
+    ),
+    re.compile(
+        r"(?<!\d)(?P<year>\d{4})\s*년\s*"
+        r"(?P<month>\d{1,2})\s*월\s*(?P<day>\d{1,2})\s*일(?!\d)"
+    ),
+    re.compile(
+        r"(?<!\d)(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})(?!\d)"
+    ),
+)
 _NUMBER_TOKEN = re.compile(
     r"(?<![A-Za-z0-9_])"
-    r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:%|％)?"
+    r"[+\-−﹣]?"
+    r"(?:"
+    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?"
+    r"|\.\d+"
+    r")"
+    r"(?:[eE][+\-−﹣]?\d+)?"
+    r"(?:%|％)?"
     r"(?![A-Za-z0-9_])"
 )
-_BASE_FORBIDDEN = (
-    "투자",
-    "매수",
-    "매도",
-    "거래",
-    "부도",
-    "파산",
-    "디폴트",
-    "신용등급",
-    "법률위반",
-    "법위반",
-    "법률판단",
-    "불법",
-    "위법",
-    "원인은",
-    "원인확정",
-    "때문에",
-    "자금난",
-    "invest",
-    "investment",
-    "buy",
-    "sell",
-    "trade",
-    "trading",
-    "default",
-    "bankruptcy",
-    "creditrating",
-    "legalviolation",
-    "legaljudgment",
-    "illegal",
-    "unlawful",
-    "because",
-    "causedby",
-    "dueto",
+_EVIDENCE_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_])EV-[A-Za-z0-9][A-Za-z0-9_-]*",
+    re.IGNORECASE,
+)
+_RESIDUAL_DIGIT_TOKEN = re.compile(r"\S*\d\S*")
+_BASE_FORBIDDEN_PATTERNS = (
+    re.compile(
+        r"(?:투자|매수|매도|거래|"
+        r"주식(?:을|를)?(?:사(?:야|야만|야할|는|기)|"
+        r"팔(?:아야|아야만|아야할|는|기)))"
+    ),
+    re.compile(r"(?:채무불이행|부도|파산|디폴트)"),
+    re.compile(r"(?:신용등급)"),
+    re.compile(
+        r"(?:법적(?:인)?위반|법률위반|법위반|법률판단|불법|위법)"
+    ),
+    re.compile(r"(?:원인|때문|인해|자금난|자금부족)"),
+    re.compile(
+        r"(?:invest(?:ment|ing)?|buy|sell|trad(?:e|ing)|default|"
+        r"bankrupt(?:cy)?|creditrating|legal(?:violation|judgment)|"
+        r"illegal|unlawful|because|causedby|dueto)"
+    ),
 )
 _FIXED_NEXT_CHECKS = (
     "공시 원문과 구조화 필드의 일치 여부 확인",
@@ -84,10 +91,15 @@ _FIXED_NEXT_CHECKS = (
 _FIXED_DISCLAIMER = (
     "공개 공시와 사전 정의 규칙에 따른 검토 후보이며 투자·부도·법률 판단이 아닙니다."
 )
+_STATIC_ALLOWED_CLAIMS = frozenset({"공개 공시에서 관찰된 사실 설명"})
 
 
 class SolarGenerationError(ValueError):
     """A Solar provider or response cannot cross the grounded boundary."""
+
+
+class SolarModelError(SolarGenerationError):
+    """The provider did not attest the required Solar Open 2 model."""
 
 
 class SolarGenerator(Protocol):
@@ -233,6 +245,7 @@ def _response_prose(response: SolarResponse) -> tuple[str, ...]:
 def _numeric_token(value: str) -> tuple[str, str]:
     percent = value.endswith(("%", "％"))
     raw = value[:-1] if percent else value
+    raw = raw.replace("−", "-").replace("﹣", "-")
     try:
         parsed = Decimal(raw.replace(",", ""))
     except InvalidOperation as error:
@@ -242,66 +255,73 @@ def _numeric_token(value: str) -> tuple[str, str]:
     if parsed == 0:
         canonical = "0"
     else:
-        canonical = format(parsed.normalize(), "f")
+        canonical = str(parsed.normalize()).upper()
     return canonical, "%" if percent else ""
 
 
-def _tokens_in_text(value: str) -> tuple[set[str], set[tuple[str, str]]]:
-    dates = set(_DATE_TOKEN.findall(value))
-    without_dates = _DATE_TOKEN.sub(" ", value)
+def _mask_span(characters: list[str], start: int, end: int) -> None:
+    characters[start:end] = " " * (end - start)
+
+
+def _evidence_tokens_in_text(value: str) -> set[str]:
+    normalized = unicodedata.normalize("NFKC", value)
+    return {match.group(0) for match in _EVIDENCE_TOKEN.finditer(normalized)}
+
+
+def _tokens_in_text(
+    value: str,
+) -> tuple[set[str], set[tuple[str, str]], set[str]]:
+    normalized = unicodedata.normalize("NFKC", value)
+    masked = list(normalized)
+    for match in _EVIDENCE_TOKEN.finditer(normalized):
+        _mask_span(masked, match.start(), match.end())
+
+    dates: set[str] = set()
+    for pattern in _DATE_TOKENS:
+        current = "".join(masked)
+        for match in pattern.finditer(current):
+            try:
+                canonical = date(
+                    int(match.group("year")),
+                    int(match.group("month")),
+                    int(match.group("day")),
+                ).isoformat()
+            except ValueError:
+                continue
+            dates.add(canonical)
+            _mask_span(masked, match.start(), match.end())
+
+    without_dates = "".join(masked)
     numbers = {
         _numeric_token(match.group(0))
         for match in _NUMBER_TOKEN.finditer(without_dates)
     }
-    return dates, numbers
-
-
-def _collect_change_claim_texts(value: Any, *, key: str | None = None) -> list[str]:
-    if key in {"schema_version", "evidence_ids"}:
-        return []
-    if value is None or isinstance(value, bool):
-        return []
-    if isinstance(value, date):
-        return [value.isoformat()]
-    if isinstance(value, Decimal):
-        return [format(value, "f")]
-    if isinstance(value, (int, float, str)):
-        return [str(value)]
-    if isinstance(value, Mapping):
-        collected: list[str] = []
-        for nested_key, nested_value in value.items():
-            collected.extend(
-                _collect_change_claim_texts(
-                    nested_value,
-                    key=str(nested_key),
-                )
-            )
-        return collected
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        collected = []
-        for item in value:
-            collected.extend(_collect_change_claim_texts(item))
-        return collected
-    return []
+    for match in _NUMBER_TOKEN.finditer(without_dates):
+        _mask_span(masked, match.start(), match.end())
+    residual_digit_tokens = set(
+        _RESIDUAL_DIGIT_TOKEN.findall("".join(masked))
+    )
+    return dates, numbers, residual_digit_tokens
 
 
 def _allowed_grounding_tokens(
     request: SolarRequest,
-) -> tuple[set[str], set[tuple[str, str]]]:
+) -> tuple[set[str], set[tuple[str, str]], set[str]]:
     texts = [
-        request.company,
-        *(signal.statement for signal in request.signals),
-        *request.allowed_claims,
+        _fixed_headline(request),
+        *_FIXED_NEXT_CHECKS,
+        _FIXED_DISCLAIMER,
+        *_grounded_fact_claims(request),
     ]
-    for change in request.changes:
-        texts.extend(_collect_change_claim_texts(change.model_dump(mode="json")))
     allowed_dates: set[str] = set()
     allowed_numbers: set[tuple[str, str]] = set()
+    allowed_residual_tokens: set[str] = set()
     for text in texts:
-        dates, numbers = _tokens_in_text(text)
+        dates, numbers, residual_tokens = _tokens_in_text(text)
         allowed_dates.update(dates)
         allowed_numbers.update(numbers)
-    return allowed_dates, allowed_numbers
+        allowed_residual_tokens.update(residual_tokens)
+    return allowed_dates, allowed_numbers, allowed_residual_tokens
 
 
 def _evidence_universe(request: SolarRequest) -> set[str]:
@@ -310,6 +330,43 @@ def _evidence_universe(request: SolarRequest) -> set[str]:
         for item in (*request.signals, *request.changes)
         for evidence_id in item.evidence_ids
     }
+
+
+def _fixed_headline(request: SolarRequest) -> str:
+    return f"{request.company} CB 공시 추가 확인 권장"
+
+
+def _grounded_fact_claims(request: SolarRequest) -> set[str]:
+    return set(_grounded_fact_evidence(request))
+
+
+def _grounded_fact_evidence(
+    request: SolarRequest,
+) -> dict[str, set[str]]:
+    claims: dict[str, set[str]] = {}
+
+    def register(claim: str, evidence_ids: Sequence[str]) -> None:
+        claims.setdefault(claim, set()).update(evidence_ids)
+
+    for signal in request.signals:
+        if signal.evidence_ids:
+            register(signal.statement, signal.evidence_ids)
+            register(
+                f"{signal.statement}{_id_suffix(signal.evidence_ids)}",
+                signal.evidence_ids,
+            )
+    for change in request.changes:
+        if change.evidence_ids:
+            register(_canonical_change_claim(change), change.evidence_ids)
+    return claims
+
+
+def _allowed_claims_are_grounded(request: SolarRequest) -> bool:
+    grounded_facts = _grounded_fact_claims(request)
+    return all(
+        claim in _STATIC_ALLOWED_CLAIMS or claim in grounded_facts
+        for claim in request.allowed_claims
+    )
 
 
 def validate_solar_response(
@@ -323,26 +380,70 @@ def validate_solar_response(
         return SolarValidationResult(False, reasons=("contract",))
 
     response_ids = set(normalized.evidence_ids)
-    if not response_ids.issubset(_evidence_universe(request)):
+    evidence_universe = _evidence_universe(request)
+    prose_evidence_ids = {
+        evidence_id
+        for text in _response_prose(normalized)
+        for evidence_id in _evidence_tokens_in_text(text)
+    }
+    if (
+        not response_ids.issubset(evidence_universe)
+        or not prose_evidence_ids.issubset(evidence_universe)
+    ):
         return SolarValidationResult(False, reasons=("evidence",))
 
-    allowed_dates, allowed_numbers = _allowed_grounding_tokens(request)
+    fact_evidence = _grounded_fact_evidence(request)
+    grounded_facts = set(fact_evidence)
+    if not _allowed_claims_are_grounded(request):
+        return SolarValidationResult(False, reasons=("grounding",))
+
+    (
+        allowed_dates,
+        allowed_numbers,
+        allowed_residual_tokens,
+    ) = _allowed_grounding_tokens(request)
     for text in _response_prose(normalized):
-        dates, numbers = _tokens_in_text(text)
-        if not dates.issubset(allowed_dates) or not numbers.issubset(allowed_numbers):
+        dates, numbers, residual_tokens = _tokens_in_text(text)
+        if (
+            not dates.issubset(allowed_dates)
+            or not numbers.issubset(allowed_numbers)
+            or not residual_tokens.issubset(allowed_residual_tokens)
+        ):
             return SolarValidationResult(False, reasons=("grounding",))
 
-    forbidden = {
+    request_forbidden = {
         normalized_phrase
-        for phrase in (*_BASE_FORBIDDEN, *request.forbidden_claims)
+        for phrase in request.forbidden_claims
         if (normalized_phrase := _normalise_forbidden_text(phrase))
     }
     for text in _response_prose(normalized):
         if text == _FIXED_DISCLAIMER:
             continue
         candidate = _normalise_forbidden_text(text)
-        if any(phrase in candidate for phrase in forbidden):
+        if any(
+            pattern.search(candidate)
+            for pattern in _BASE_FORBIDDEN_PATTERNS
+        ) or any(phrase in candidate for phrase in request_forbidden):
             return SolarValidationResult(False, reasons=("forbidden_claim",))
+
+    if (
+        normalized.headline != _fixed_headline(request)
+        or tuple(normalized.next_checks) != _FIXED_NEXT_CHECKS
+        or normalized.limitations != [_FIXED_DISCLAIMER]
+        or any(
+            claim not in grounded_facts
+            for claim in (*normalized.what_changed, *normalized.why_review)
+        )
+    ):
+        return SolarValidationResult(False, reasons=("grounding",))
+
+    required_fact_evidence = {
+        evidence_id
+        for claim in (*normalized.what_changed, *normalized.why_review)
+        for evidence_id in fact_evidence[claim]
+    }
+    if not required_fact_evidence.issubset(response_ids):
+        return SolarValidationResult(False, reasons=("evidence",))
 
     return SolarValidationResult(True, response=normalized)
 
@@ -370,9 +471,17 @@ def _id_suffix(evidence_ids: Sequence[str]) -> str:
     return f" [{'|'.join(ordered)}]" if ordered else ""
 
 
+def _canonical_change_claim(change: FieldChange) -> str:
+    return (
+        f"{change.field}: {_format_change_value(change.before)}"
+        f" → {_format_change_value(change.after)}"
+        f"{_id_suffix(change.evidence_ids)}"
+    )
+
+
 def _fallback_response(request: SolarRequest) -> SolarResponse:
     ordered_signals = sorted(
-        request.signals,
+        (signal for signal in request.signals if signal.evidence_ids),
         key=lambda item: (
             item.code,
             item.statement,
@@ -380,20 +489,13 @@ def _fallback_response(request: SolarRequest) -> SolarResponse:
         ),
     )
     ordered_changes = sorted(
-        request.changes,
+        (change for change in request.changes if change.evidence_ids),
         key=lambda item: (
             item.field,
             canonical_json_bytes(item.model_dump(mode="json")),
         ),
     )
-    what_changed = [
-        (
-            f"{change.field}: {_format_change_value(change.before)}"
-            f" → {_format_change_value(change.after)}"
-            f"{_id_suffix(change.evidence_ids)}"
-        )
-        for change in ordered_changes
-    ]
+    what_changed = [_canonical_change_claim(change) for change in ordered_changes]
     why_review = [
         f"{signal.statement}{_id_suffix(signal.evidence_ids)}"
         for signal in ordered_signals
@@ -406,7 +508,7 @@ def _fallback_response(request: SolarRequest) -> SolarResponse:
         }
     )
     return SolarResponse(
-        headline=f"{request.company} CB 공시 추가 확인 권장",
+        headline=_fixed_headline(request),
         what_changed=what_changed,
         why_review=why_review,
         next_checks=list(_FIXED_NEXT_CHECKS),
@@ -516,6 +618,8 @@ def generate_with_cache(
     adapter_version = getattr(generator, "adapter_version", None)
     if not isinstance(adapter_version, str) or not adapter_version:
         return _fallback(request, (WarningCode.SOLAR_VALIDATION_FAILED,))
+    if not _allowed_claims_are_grounded(request):
+        return _fallback(request, (WarningCode.SOLAR_VALIDATION_FAILED,))
 
     key = solar_cache_key(request, prompt_version, adapter_version)
     schema = _solar_schema()
@@ -577,7 +681,7 @@ def generate_with_cache(
             provider_warnings.append(WarningCode.AI_CACHE_INVALID)
         return _narrative(
             response,
-            source="live",
+            source="fake" if mode is AiMode.FAKE else "live",
             warnings=provider_warnings,
         )
     except (
@@ -609,8 +713,8 @@ def parse_upstage_solar_response(payload: Mapping[str, Any]) -> SolarResponse:
         if not isinstance(payload, Mapping):
             raise SolarGenerationError("Solar provider response must be an object")
         reported_model = payload.get("model")
-        if reported_model is not None and reported_model != _SOLAR_MODEL:
-            raise SolarGenerationError(
+        if reported_model != _SOLAR_MODEL:
+            raise SolarModelError(
                 "Solar provider model must be exactly solar-open-2"
             )
         choices = payload.get("choices")
@@ -695,6 +799,7 @@ class UpstageSolarGenerator:
                 },
             ],
         }
+        model_error: SolarModelError | None = None
         for _ in range(self.max_attempts):
             try:
                 response = self.session.post(
@@ -713,6 +818,9 @@ class UpstageSolarGenerator:
                         "Solar provider response must be an object"
                     )
                 return parse_upstage_solar_response(provider_payload)
+            except SolarModelError as error:
+                model_error = error
+                continue
             except (
                 requests.RequestException,
                 SolarGenerationError,
@@ -721,4 +829,6 @@ class UpstageSolarGenerator:
                 ValueError,
             ):
                 continue
+        if model_error is not None:
+            raise SolarGenerationError(str(model_error)) from None
         raise SolarGenerationError("Solar request failed") from None

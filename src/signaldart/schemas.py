@@ -1776,7 +1776,7 @@ class SolarResponse(StrictModel):
 class NarrativeResult(StrictModel):
     response: SolarResponse
     rendered_text: str
-    source: Literal["live", "cache", "deterministic_template"]
+    source: Literal["fake", "live", "cache", "deterministic_template"]
     fallback_used: bool
     warning_codes: list[WarningCode] = Field(default_factory=list)
     llm_fallback_count_increment: Literal[0, 1] = 0

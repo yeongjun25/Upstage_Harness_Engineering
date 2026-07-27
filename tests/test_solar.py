@@ -86,10 +86,7 @@ def request_factory() -> SolarRequest:
             )
         ],
         warnings=[WarningCode.REQUIRED_ACCOUNT_NOT_FOUND],
-        allowed_claims=[
-            "공개 공시에서 관찰된 사실 설명",
-            "검토 기준일은 2026-09-15입니다.",
-        ],
+        allowed_claims=["공개 공시에서 관찰된 사실 설명"],
         forbidden_claims=["투자 추천", "부도 예측", "원인 확정"],
     )
 
@@ -99,8 +96,14 @@ def response_factory(**updates: Any) -> SolarResponse:
         "headline": "A기업 CB 공시 추가 확인 권장",
         "what_changed": ["납입일이 45일 변경됐습니다."],
         "why_review": ["조달액은 총자산의 15.0%입니다."],
-        "next_checks": ["납입일 변경 사유 확인"],
-        "limitations": ["공개 공시 범위만 확인"],
+        "next_checks": [
+            "공시 원문과 구조화 필드의 일치 여부 확인",
+            "변경 사유와 후속 공시 확인",
+        ],
+        "limitations": [
+            "공개 공시와 사전 정의 규칙에 따른 검토 후보이며 "
+            "투자·부도·법률 판단이 아닙니다."
+        ],
         "evidence_ids": ["EV-001", "EV-002", "EV-003", "EV-004"],
     }
     payload.update(updates)
@@ -328,20 +331,259 @@ def test_solar_validation_rejects_unknown_tokens_or_evidence(
     assert validation.response is None
 
 
-def test_solar_validation_accepts_tokens_from_signals_changes_and_allowed_facts() -> (
-    None
-):
-    response = response_factory(
-        what_changed=[
-            "납입일은 2026-08-01에서 2026-09-15로 변경됐고 차이는 45일입니다."
-        ],
-        why_review=["조달액은 총자산의 15%이며 검토 기준일은 2026-09-15입니다."],
+@pytest.mark.parametrize(
+    "unsupported_fact",
+    [
+        "근거 없는 값은 9e99입니다.",
+        "근거 없는 값은 9E+99입니다.",
+        "근거 없는 값은 +99.9입니다.",
+        "근거 없는 값은 .999입니다.",
+        "근거 없는 값은 99.입니다.",
+        "검토 기준일은 2027/01/01입니다.",
+        "검토 기준일은 2027.01.01입니다.",
+        "검토 기준일은 2027년 1월 1일입니다.",
+    ],
+)
+def test_solar_validation_rejects_unseen_numeric_and_date_syntax(
+    unsupported_fact: str,
+) -> None:
+    validation = validate_solar_response(
+        response_factory(why_review=[unsupported_fact]),
+        request_factory(),
     )
 
-    validation = validate_solar_response(response, request_factory())
+    assert validation.valid is False
+    assert validation.response is None
+    assert validation.reasons == ("grounding",)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("headline", "A기업 CB 공시 추가 확인 권장 EV-UNKNOWN"),
+        ("what_changed", ["납입일이 45일 변경됐습니다. EV-UNKNOWN"]),
+        ("why_review", ["조달액은 총자산의 15.0%입니다. EV-UNKNOWN"]),
+        (
+            "next_checks",
+            ["공시 원문과 구조화 필드의 일치 여부 확인 EV-UNKNOWN"],
+        ),
+        (
+            "limitations",
+            [
+                "공개 공시와 사전 정의 규칙에 따른 검토 후보이며 "
+                "투자·부도·법률 판단이 아닙니다. EV-UNKNOWN"
+            ],
+        ),
+    ],
+)
+def test_solar_validation_rejects_unknown_evidence_ids_in_all_prose_fields(
+    field: str,
+    value: object,
+) -> None:
+    validation = validate_solar_response(
+        response_factory(**{field: value}),
+        request_factory(),
+    )
+
+    assert validation.valid is False
+    assert validation.response is None
+    assert validation.reasons == ("evidence",)
+
+
+@pytest.mark.parametrize(
+    "unsupported_fact",
+    [
+        "근거 없는 비율은 99.9%입니다.",
+        "검토 기준일은 2027-01-01입니다.",
+        "The chief executive resigned.",
+    ],
+)
+def test_allowed_claims_cannot_launder_unsupported_facts(
+    unsupported_fact: str,
+) -> None:
+    request = request_factory().model_copy(
+        update={"allowed_claims": [unsupported_fact]}
+    )
+
+    validation = validate_solar_response(
+        response_factory(why_review=[unsupported_fact]),
+        request,
+    )
+
+    assert validation.valid is False
+    assert validation.response is None
+
+
+def test_allowed_claims_may_repeat_an_evidence_linked_exact_fact() -> None:
+    request = request_factory()
+    request = request.model_copy(
+        update={"allowed_claims": [request.signals[0].statement]}
+    )
+
+    validation = validate_solar_response(response_factory(), request)
+
+    assert validation.valid is True
+    assert validation.response == response_factory()
+
+
+def test_unsafe_allowed_claims_fail_before_generator_or_cache_write(
+    tmp_path: Path,
+) -> None:
+    request = request_factory().model_copy(
+        update={"allowed_claims": ["근거 없는 비율은 99.9%입니다."]}
+    )
+    generator = FakeGenerator(response_factory())
+
+    result = generate_with_cache(
+        request,
+        generator,
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
+    assert result.source == "deterministic_template"
+    assert result.warning_codes == [WarningCode.SOLAR_VALIDATION_FAILED]
+    assert generator.call_count == 0
+    assert list(tmp_path.rglob("*.json")) == []
+
+
+def test_fact_bearing_prose_must_exactly_match_evidence_linked_inputs() -> None:
+    request = request_factory()
+
+    unsupported = validate_solar_response(
+        response_factory(
+            what_changed=["대표이사가 사임했습니다."],
+            why_review=["담보가 충분합니다."],
+        ),
+        request,
+    )
+    paraphrase = validate_solar_response(
+        response_factory(
+            what_changed=["납입일이 크게 변경됐습니다."],
+            why_review=["조달 규모가 중요합니다."],
+        ),
+        request,
+    )
+
+    assert unsupported.valid is False
+    assert unsupported.response is None
+    assert unsupported.reasons == ("grounding",)
+    assert paraphrase.valid is False
+    assert paraphrase.response is None
+    assert paraphrase.reasons == ("grounding",)
+
+
+def test_grounding_facts_require_source_evidence_ids() -> None:
+    request = request_factory()
+    ungrounded_signal = request.signals[0].model_copy(update={"evidence_ids": []})
+    ungrounded_change = request.changes[0].model_copy(update={"evidence_ids": []})
+    request = request.model_copy(
+        update={
+            "signals": [ungrounded_signal, *request.signals[1:]],
+            "changes": [ungrounded_change],
+        }
+    )
+
+    signal_validation = validate_solar_response(
+        response_factory(
+            why_review=[ungrounded_signal.statement],
+            evidence_ids=["EV-003", "EV-004"],
+        ),
+        request,
+    )
+    change_validation = validate_solar_response(
+        response_factory(
+            what_changed=["payment_date: 2026-08-01 → 2026-09-15"],
+            evidence_ids=["EV-001", "EV-002", "EV-003", "EV-004"],
+        ),
+        request_factory().model_copy(update={"changes": [ungrounded_change]}),
+    )
+
+    assert signal_validation.valid is False
+    assert signal_validation.reasons == ("grounding",)
+    assert change_validation.valid is False
+    assert change_validation.reasons == ("grounding",)
+
+
+def test_grounded_fact_claims_require_response_evidence_attribution() -> None:
+    validation = validate_solar_response(
+        response_factory(evidence_ids=[]),
+        request_factory(),
+    )
+
+    assert validation.valid is False
+    assert validation.response is None
+    assert validation.reasons == ("evidence",)
+
+
+def test_nested_evidence_linked_change_claim_is_valid() -> None:
+    nested_change = FieldChange(
+        dimension=ChangeDimension.MATURITY_AND_OPTIONS,
+        field="call_option",
+        before={
+            "exercise_price": 1000,
+            "start_date": "2026-08-01",
+        },
+        after={
+            "exercise_price": 1500,
+            "start_date": "2026-09-15",
+        },
+        direction="changed",
+        material=True,
+        evidence_ids=["EV-011", "EV-010"],
+    )
+    request = request_factory().model_copy(
+        update={"changes": [*request_factory().changes, nested_change]}
+    )
+    response = response_factory(
+        what_changed=[
+            "call_option: "
+            '{"exercise_price":1000,"start_date":"2026-08-01"}'
+            " → "
+            '{"exercise_price":1500,"start_date":"2026-09-15"}'
+            " [EV-010|EV-011]"
+        ],
+        evidence_ids=[
+            "EV-001",
+            "EV-002",
+            "EV-003",
+            "EV-004",
+            "EV-010",
+            "EV-011",
+        ],
+    )
+
+    validation = validate_solar_response(response, request)
 
     assert validation.valid is True
     assert validation.response == response
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("headline", "A기업 CB 공시 추가 확인 권장 — 추가 해석"),
+        ("next_checks", ["변경 사유와 후속 공시 확인이 필요합니다."]),
+        (
+            "limitations",
+            [
+                "주의: 공개 공시와 사전 정의 규칙에 따른 검토 후보이며 "
+                "투자·부도·법률 판단이 아닙니다."
+            ],
+        ),
+    ],
+)
+def test_fixed_prose_fields_accept_only_exact_deterministic_templates(
+    field: str,
+    value: object,
+) -> None:
+    validation = validate_solar_response(
+        response_factory(**{field: value}),
+        request_factory(),
+    )
+
+    assert validation.valid is False
+    assert validation.response is None
 
 
 @pytest.mark.parametrize(
@@ -356,13 +598,25 @@ def test_solar_validation_accepts_tokens_from_signals_changes_and_allowed_facts(
         "디 폴 트 가능",
         "신용 등급 하락",
         "법률 위반 확정",
+        "법적 위반이 확인됩니다.",
         "불 법 행위",
         "정정 원인은 자금난임",
+        "정정 원인이 자금 부족으로 확인됩니다.",
         "변경 때문에 문제가 발생",
+        "자금 조달 문제로 인해 정정됐습니다.",
+        "채무불이행 가능성이 높습니다.",
+        "투자를 권고합니다.",
+        "주식을 사야 합니다.",
+        "주식을 팔아야 합니다.",
+        "주식 거래를 해야 합니다.",
         "buy now",
         "sell recommendation",
+        "default risk is elevated",
         "bank-ruptcy expected",
+        "credit rating will fall",
+        "legal violation confirmed",
         "caused by liquidity",
+        "due to a funding shortage",
     ],
 )
 def test_solar_validation_rejects_normalized_forbidden_language(
@@ -373,6 +627,7 @@ def test_solar_validation_rejects_normalized_forbidden_language(
     )
 
     assert validation.valid is False
+    assert validation.reasons == ("forbidden_claim",)
 
 
 def test_solar_validation_applies_request_specific_forbidden_claims() -> None:
@@ -399,6 +654,19 @@ def test_fixed_fallback_disclaimer_is_the_only_forbidden_language_exception() ->
 
     assert validation.valid is True
 
+    surrounding_sentence = response_factory(
+        limitations=[
+            "주의: 공개 공시와 사전 정의 규칙에 따른 검토 후보이며 "
+            "투자·부도·법률 판단이 아닙니다."
+        ]
+    )
+    rejected = validate_solar_response(
+        surrounding_sentence,
+        request_factory(),
+    )
+    assert rejected.valid is False
+    assert rejected.reasons == ("forbidden_claim",)
+
 
 def test_solar_validation_rejects_malformed_or_status_changing_provider_objects() -> (
     None
@@ -423,7 +691,7 @@ def test_fake_valid_response_is_validated_cached_and_returned(
 
     assert isinstance(result, NarrativeResult)
     assert result.response == response_factory()
-    assert result.source == "live"
+    assert result.source == "fake"
     assert result.fallback_used is False
     assert result.llm_fallback_count_increment == 0
     assert result.warning_codes == []
@@ -478,7 +746,7 @@ def test_offline_mode_never_calls_generator_and_uses_valid_cache(
         cache,
         mode=AiMode.FAKE,
     )
-    assert seeded.source == "live"
+    assert seeded.source == "fake"
     network = NetworkSpy()
 
     result = generate_with_cache(request, network, cache, mode=AiMode.OFFLINE)
@@ -630,9 +898,44 @@ def test_deterministic_fallback_uses_only_request_facts_and_sorted_ids(
     ]
 
 
+def test_deterministic_fallback_omits_facts_without_source_evidence(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    request = request.model_copy(
+        update={
+            "signals": [
+                signal.model_copy(update={"evidence_ids": []})
+                for signal in request.signals
+            ],
+            "changes": [
+                change.model_copy(update={"evidence_ids": []})
+                for change in request.changes
+            ],
+        }
+    )
+
+    result = generate_with_cache(
+        request,
+        FakeGenerator(SolarGenerationError("no provider")),
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
+    assert result.source == "deterministic_template"
+    assert result.response.what_changed == []
+    assert result.response.why_review == []
+    assert result.response.evidence_ids == []
+    assert "조달액은 총자산의 15.0%입니다." not in result.rendered_text
+    assert "납입일이 45일 변경됐습니다." not in result.rendered_text
+    assert "2026-08-01" not in result.rendered_text
+    assert "2026-09-15" not in result.rendered_text
+
+
 def test_strict_provider_parser_accepts_only_plain_json_message_content() -> None:
     response = response_factory()
     payload = {
+        "model": "solar-open-2",
         "choices": [
             {
                 "message": {
@@ -647,6 +950,7 @@ def test_strict_provider_parser_accepts_only_plain_json_message_content() -> Non
     assert parse_upstage_solar_response(payload) == response
 
     fenced = {
+        "model": "solar-open-2",
         "choices": [
             {
                 "message": {
@@ -675,7 +979,10 @@ def test_provider_parser_rejects_duplicate_response_keys() -> None:
 
     with pytest.raises(SolarGenerationError):
         parse_upstage_solar_response(
-            {"choices": [{"message": {"content": duplicated}}]}
+            {
+                "model": "solar-open-2",
+                "choices": [{"message": {"content": duplicated}}],
+            }
         )
 
 
@@ -699,15 +1006,45 @@ def test_provider_parser_rejects_reported_model_substitution() -> None:
         parse_upstage_solar_response(payload)
 
 
+def test_provider_parser_requires_explicit_solar_open_2_model_before_content() -> None:
+    with pytest.raises(SolarGenerationError, match="model.*solar-open-2"):
+        parse_upstage_solar_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                response_factory().model_dump(mode="json"),
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            }
+        )
+
+    with pytest.raises(SolarGenerationError, match="model.*solar-open-2"):
+        parse_upstage_solar_response({"choices": []})
+
+
 @pytest.mark.parametrize(
     "payload",
     [
-        {},
-        {"choices": []},
-        {"choices": [{"message": {}}]},
-        {"choices": [{"message": {"content": []}}]},
-        {"choices": [{"message": {"content": "[]"}}]},
-        {"choices": [{"message": {"content": '{"headline":"partial"}'}}]},
+        {"model": "solar-open-2"},
+        {"model": "solar-open-2", "choices": []},
+        {"model": "solar-open-2", "choices": [{"message": {}}]},
+        {
+            "model": "solar-open-2",
+            "choices": [{"message": {"content": []}}],
+        },
+        {
+            "model": "solar-open-2",
+            "choices": [{"message": {"content": "[]"}}],
+        },
+        {
+            "model": "solar-open-2",
+            "choices": [{"message": {"content": '{"headline":"partial"}'}}],
+        },
     ],
 )
 def test_provider_parser_rejects_malformed_envelopes(payload: dict[str, Any]) -> None:
@@ -743,6 +1080,7 @@ def test_upstage_generator_uses_exact_injected_model_endpoint_and_token() -> Non
     session = CapturingSession(
         FakeHttpResponse(
             {
+                "model": "solar-open-2",
                 "choices": [
                     {
                         "message": {
@@ -776,6 +1114,38 @@ def test_upstage_generator_uses_exact_injected_model_endpoint_and_token() -> Non
     assert '"what_changed"' in system_prompt
     assert '"why_review"' in system_prompt
     assert "secret-token" not in json.dumps(call["json"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("reported_model", [None, "solar-pro"])
+def test_upstage_generator_preserves_explicit_provider_model_error(
+    reported_model: str | None,
+) -> None:
+    payload: dict[str, Any] = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        response_factory().model_dump(mode="json"),
+                        ensure_ascii=False,
+                    )
+                }
+            }
+        ]
+    }
+    if reported_model is not None:
+        payload["model"] = reported_model
+    session = CapturingSession(FakeHttpResponse(payload))
+    generator = UpstageSolarGenerator(
+        endpoint="https://harness.invalid/v1/chat/completions",
+        api_key="secret-token",
+        model="solar-open-2",
+        session=session,
+    )
+
+    with pytest.raises(SolarGenerationError, match="model.*solar-open-2"):
+        generator.generate(request_factory())
+
+    assert len(session.calls) == 3
 
 
 def test_upstage_generator_rejects_model_substitution() -> None:
