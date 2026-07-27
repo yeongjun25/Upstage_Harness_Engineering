@@ -76,9 +76,24 @@ def test_other_company_is_not_an_as_of_candidate() -> None:
     assert selected.warnings == (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,)
 
 
-def test_same_date_same_report_with_distinct_submission_ids_is_ambiguous() -> None:
+def test_newest_same_date_same_report_with_distinct_submission_ids_is_ambiguous() -> None:
     with pytest.raises(ValueError, match="ambiguous"):
         select_latest_financial_report([
             candidate("first", date(2026, 5, 15), "CFS"),
             candidate("second", date(2026, 5, 15), "OFS"),
         ], target())
+
+
+def test_older_ambiguous_group_does_not_block_newer_clean_report() -> None:
+    selected = select_latest_financial_report([
+        candidate("older-first", date(2026, 5, 15), "CFS"),
+        candidate("older-second", date(2026, 5, 15), "OFS"),
+        candidate(
+            "newer-clean",
+            date(2026, 7, 1),
+            "CFS",
+            report_code="11012",
+        ),
+    ], target())
+    assert selected.candidate is not None
+    assert selected.candidate.financial_submission_id == "newer-clean"

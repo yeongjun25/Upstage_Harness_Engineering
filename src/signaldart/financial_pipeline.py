@@ -69,14 +69,13 @@ def select_latest_financial_report(
             candidate.report_code,
         )
         groups.setdefault(key, []).append(candidate)
-    for group in groups.values():
-        if len({item.financial_submission_id for item in group}) != 1:
-            raise ValueError("ambiguous financial submissions share a date and report")
     newest_key = max(
         groups,
         key=lambda key: (key[0], key[1], _REPORT_RANK[key[2]]),
     )
     group = groups[newest_key]
+    if len({item.financial_submission_id for item in group}) != 1:
+        raise ValueError("ambiguous financial submissions share a date and report")
     by_division: dict[str, FinancialReportCandidate] = {}
     for candidate in group:
         if candidate.fs_div in by_division:
