@@ -634,6 +634,64 @@ def test_structured_document_conflict_is_quarantined_without_adopted_value() -> 
     assert restored.model_dump(mode="json")["conflicts"][0]["status"] == "unresolved"
 
 
+# Requirements: ORIGINAL:13 · DESIGN:6.3,6.10
+def test_unresolved_status_conflict_crosses_event_and_analysis_handoff() -> None:
+    prior = snapshot_factory("20260701000001", receipt_date=date(2026, 7, 1))
+    payload = snapshot_factory().model_dump()
+    payload["status"] = None
+    payload["sources"].pop("status")
+    payload["conflicts"] = [
+        {
+            "field_path": "status",
+            "structured_candidate": {
+                "value": EventStatus.ACTIVE,
+                "source": {
+                    "source_type": "cb_api",
+                    "source_submission_id": "20260710000002",
+                    "source_path": "cb.status",
+                },
+            },
+            "document_candidate": {
+                "value": EventStatus.WITHDRAWN,
+                "source": {
+                    "source_type": "document",
+                    "source_submission_id": "20260710000002",
+                    "page": 3,
+                    "section": "정정사항",
+                },
+            },
+            "status": "unresolved",
+        }
+    ]
+    payload["warning_codes"] = [WarningCode.STRUCTURED_DOCUMENT_CONFLICT]
+    conflicted_latest = CBSubmissionSnapshot.model_validate(payload)
+    event = CBEvent(
+        event_id="evt-status-conflict",
+        corp_code="00126380",
+        original_submission_id=prior.submission_id,
+        latest_submission_id=conflicted_latest.submission_id,
+        submission_ids=[prior.submission_id, conflicted_latest.submission_id],
+        correction_count=1,
+        status=EventStatus.ACTIVE,
+        latest_snapshot=conflicted_latest,
+        snapshot_history=[prior, conflicted_latest],
+    )
+
+    bundle = AnalysisInputBundle(
+        disclosure=DisclosureSummary.model_validate(disclosure_payload()),
+        event=event,
+        recent_events=[event],
+        f1_history_complete=False,
+    )
+
+    assert bundle.event.status is EventStatus.ACTIVE
+    assert bundle.event.latest_snapshot.status is None
+    assert "status" not in bundle.event.latest_snapshot.sources
+    assert bundle.event.latest_snapshot.warning_codes == [
+        WarningCode.STRUCTURED_DOCUMENT_CONFLICT
+    ]
+
+
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -743,6 +801,72 @@ def test_financial_lineage_period_duration_matches_report_code(
 
 
 @pytest.mark.parametrize(
+    ("report_code", "expected_month_day", "wrong_month_day"),
+    [
+        ("11013", (3, 31), (6, 30)),
+        ("11012", (6, 30), (3, 31)),
+        ("11014", (9, 30), (6, 30)),
+        ("11011", (12, 31), (9, 30)),
+    ],
+)
+def test_instant_lineage_uses_standard_calendar_report_end_for_current_and_prior_roles(
+    report_code: str,
+    expected_month_day: tuple[int, int],
+    wrong_month_day: tuple[int, int],
+) -> None:
+    payload = _financial_snapshot_payload()
+    payload["report_code"] = report_code
+    payload["financial_receipt_date"] = date(2027, 1, 1)
+    payload["as_of_filing_date"] = date(2027, 1, 1)
+    payload["lineage"].append(
+        _financial_lineage_payload("liabilities_prior", 50, report_code=report_code)
+    )
+    payload["liabilities_prior"] = 50
+    for lineage in payload["lineage"]:
+        lineage["report_code"] = report_code
+        year = 2025 if lineage["period_role"] == "prior" else 2026
+        lineage["period_end_date"] = date(year, *expected_month_day)
+        if lineage["concept"].startswith("operating_cash_flow_"):
+            if report_code == "11011":
+                lineage["amount_field"] = (
+                    "frmtrm_amount"
+                    if lineage["period_role"] == "prior"
+                    else "thstrm_amount"
+                )
+
+    assert FinancialSnapshot.model_validate(payload).lineage[0].period_end_date == date(
+        2026, *expected_month_day
+    )
+
+    payload["lineage"][0]["period_end_date"] = date(2026, *wrong_month_day)
+    with pytest.raises(ValidationError):
+        FinancialSnapshot.model_validate(payload)
+
+    payload["lineage"][0]["period_end_date"] = date(2026, *expected_month_day)
+    payload["lineage"][-1]["period_end_date"] = date(2025, *wrong_month_day)
+    with pytest.raises(ValidationError):
+        FinancialSnapshot.model_validate(payload)
+
+
+@pytest.mark.parametrize("future_lineage_type", ["instant", "cumulative"])
+def test_financial_lineage_period_end_cannot_follow_financial_receipt_date(
+    future_lineage_type: str,
+) -> None:
+    payload = _financial_snapshot_payload()
+    payload["financial_receipt_date"] = date(2026, 3, 31)
+    if future_lineage_type == "instant":
+        payload["lineage"][0]["period_end_date"] = date(2026, 4, 1)
+    else:
+        payload["lineage"][1]["period_start_date"] = date(2026, 4, 1)
+        payload["lineage"][1]["period_end_date"] = date(2026, 6, 30)
+        payload["lineage"][2]["period_start_date"] = date(2025, 4, 1)
+        payload["lineage"][2]["period_end_date"] = date(2025, 6, 30)
+
+    with pytest.raises(ValidationError):
+        FinancialSnapshot.model_validate(payload)
+
+
+@pytest.mark.parametrize(
     ("target", "value"),
     [
         ("snapshot_fs_div", "CONSOLIDATED"),
@@ -776,6 +900,8 @@ def test_financial_lineage_rejects_division_report_currency_and_location_conflic
 def test_annual_ocf_uses_non_additive_amount_fields() -> None:
     payload = _financial_snapshot_payload()
     payload["report_code"] = "11011"
+    payload["financial_receipt_date"] = date(2027, 1, 1)
+    payload["as_of_filing_date"] = date(2027, 1, 1)
     for lineage in payload["lineage"]:
         lineage["report_code"] = "11011"
         lineage["period_end_date"] = date(

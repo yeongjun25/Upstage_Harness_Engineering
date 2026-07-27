@@ -402,7 +402,7 @@ class CBEvent(StrictModel):
         if ordering != sorted(ordering) or len(ordering) != len(set(ordering)):
             raise ValueError("snapshot_history must be strictly chronological by receipt_date and submission_id")
         if (
-            self.latest_snapshot.field_presence["status"]
+            "status" in self.latest_snapshot.sources
             and self.latest_snapshot.status is not self.status
         ):
             raise ValueError("explicit latest snapshot status must match event status")
@@ -507,8 +507,17 @@ class FinancialLineage(StrictModel):
                 raise ValueError(
                     "cumulative period duration must match the report_code"
                 )
-        elif self.period_start_date is not None:
-            raise ValueError("instant lineage cannot carry period_start_date")
+        else:
+            if self.period_start_date is not None:
+                raise ValueError("instant lineage cannot carry period_start_date")
+            expected_month_day = {
+                "11013": (3, 31),
+                "11012": (6, 30),
+                "11014": (9, 30),
+                "11011": (12, 31),
+            }[self.report_code]
+            if (self.period_end_date.month, self.period_end_date.day) != expected_month_day:
+                raise ValueError("instant period end must match the report_code calendar date")
 
         if cumulative:
             current_field = (
@@ -570,6 +579,10 @@ class FinancialSnapshot(StrictModel):
                 raise ValueError("financial lineage report_code and fs_div must match snapshot")
             if lineage.currency != self.currency:
                 raise ValueError("financial lineage currency must match snapshot")
+            if lineage.period_end_date > self.financial_receipt_date:
+                raise ValueError(
+                    "financial lineage period_end_date cannot be after financial_receipt_date"
+                )
             expected_year = (
                 self.business_year - 1
                 if lineage.period_role == "prior"

@@ -1,0 +1,63 @@
+# Human review required
+
+This repository contains schema contracts and synthetic test fixtures. It does
+not claim that any live OpenDART, Document AI, or Solar result has been
+collected or manually verified. Do not place API keys, credentials, or other
+secrets in this file or in fixture data.
+
+## Required inputs and confirmations
+
+- Confirm the actual eight target companies and their unique eight-digit
+  `corp_code` values before creating the fixed watchlist. The current examples
+  are not a verified eight-company list.
+- Obtain `OPENDART_API_KEY` through the approved secret/environment mechanism
+  for fixture collection only. Replay must continue to run from stored fixtures
+  without requiring that key.
+- For every correction case, manually identify and preserve the prior original
+  filing `submission_id`/OpenDART `rcept_no`; do not infer an original ID from
+  a later correction.
+- Confirm the XBRL `account_id` values for assets, liabilities, equity, and
+  operating cash flow for each company/report. Account-name fallback must not
+  become an unreviewed mapping.
+- Manually compare each preserved raw OpenDART response/document with its
+  `expected.yaml` result, including receipt date, report code, statement
+  division, selected amount field, source location, and expected signal
+  evidence. Record the reviewer and date outside source control or in an
+  approved review record.
+- Before a live demonstration, run Document AI and Solar preflight with the
+  approved credentials: validate access, model/adapter versions, cache write
+  permissions, response-schema validation, and deterministic cache/template
+  fallback. This repository has not performed that preflight.
+
+## Financial-calendar assumption
+
+Schema validation currently assumes standard calendar fiscal-year report ends:
+`11013` = March 31, `11012` = June 30, `11014` = September 30, and `11011` =
+December 31. Current-period lineage uses `business_year`; prior-period lineage
+uses `business_year - 1` with the corresponding month/day. Confirm each
+company's actual fiscal calendar before accepting fixture or production data;
+companies with non-calendar fiscal years require an explicitly reviewed
+contract change rather than silently changing dates.
+
+## Defaults requiring approval
+
+- `prefer_live` is the demonstration default so that approved services are
+  attempted first; a validated cache is used only after a live failure.
+- `offline` uses validated cache only, and `fake` is the automated-test
+  default, to keep regressions deterministic and prevent accidental service
+  spend.
+- Missing or unverified raw data remains `null`/not evaluated or is marked as
+  a structured-document conflict. No default may invent financial values,
+  original IDs, account IDs, companies, or AI conclusions.
+
+## Return checks
+
+Run these commands from the repository root before returning the work for
+review:
+
+```powershell
+python -m pytest tests/test_models.py -q
+python -m pytest -q
+python -m compileall -q src
+git diff --check
+```
