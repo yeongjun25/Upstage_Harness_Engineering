@@ -194,7 +194,18 @@
         "raw_value": "100000000000",
         "normalized_value": 100000000000,
         "currency": "KRW",
-        "source_submission_id": "20260630000001"
+        "source_submission_id": "20260630000001",
+        "source_location": {
+          "source_type": "financial_api",
+          "source_submission_id": "20260630000001",
+          "source_path": "rows.assets_current"
+        },
+        "report_code": "11013",
+        "fs_div": "CFS",
+        "period_role": "current",
+        "period_type": "instant",
+        "period_start_date": null,
+        "period_end_date": "2026-03-31"
       }
     ]
   },

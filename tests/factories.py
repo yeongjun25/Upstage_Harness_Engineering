@@ -114,10 +114,16 @@ def event_factory(
     *,
     event_id: str = "evt-001",
     receipt_date: date = date(2026, 7, 10),
+    submission_prefix: str = "202607100000",
 ) -> CBEvent:
-    snapshots = [snapshot_factory("20260710000001", receipt_date=receipt_date)]
+    snapshots = [snapshot_factory(f"{submission_prefix}01", receipt_date=receipt_date)]
     for number in range(correction_count):
-        snapshots.append(snapshot_factory(f"202607100000{number + 2:02d}", receipt_date=receipt_date))
+        snapshots.append(
+            snapshot_factory(
+                f"{submission_prefix}{number + 2:02d}",
+                receipt_date=receipt_date,
+            )
+        )
     return CBEvent(
         event_id=event_id,
         corp_code="00126380",

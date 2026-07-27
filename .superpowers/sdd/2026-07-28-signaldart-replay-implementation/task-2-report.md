@@ -169,3 +169,96 @@ python -m pytest -q
 `git diff --check` and `python -m compileall -q src` both completed with exit
 code 0. Self-review confirmed the fixture has explicit status provenance and
 one matching lineage for its populated `assets_current` fact.
+
+## Final schema-contract fix wave
+
+### RED verification
+
+The complete adversarial regression wave was added before production edits:
+
+```text
+python -m pytest tests/test_models.py -q
+28 failed, 59 passed
+```
+
+The failures exercised the missing D1/D2 cutoff identity, conflict transport,
+financial lineage detail, D6/context binding, correction/F5 consistency,
+event-history disjointness, replay visibility, portfolio isolation, and
+JSON-safety boundaries. Two implementation-time edge cases also received their
+own RED runs before fixes: mismatched OCF duration semantics and wrong
+date/Decimal direction after JSON serialization each failed one focused test.
+
+### Changes and decisions
+
+- Bound D1 receipt date and correction metadata to the latest D2 snapshot and
+  D3 history before accepting the D4 handoff. Withdrawal disclosures now
+  require an explicitly sourced `WITHDRAWN` latest/event status.
+- Added per-field unresolved structured/document conflicts with two distinct
+  JSON-safe candidates and current-submission source locations. Conflicted
+  paths remain present but have no adopted value/source, and the conflict
+  warning is present exactly when conflicts exist.
+- Constrained OpenDART report codes and CFS/OFS divisions. Financial lineage
+  now records report/division, canonical concept and amount field, currency,
+  current/prior role, instant/cumulative period boundaries, and precise source
+  location. Snapshot validation enforces canonical amount fields and
+  same-boundary/same-duration OCF comparisons.
+- Added one canonical D2 path-to-dimension map. Noncanonical, mislabelled,
+  unchanged, and `bond_round` changes are rejected; metadata-only counterparty
+  changes remain non-material. Numeric/date directions are checked for Python
+  values and their JSON representations.
+- Bound `AnalysisContext` to the event's latest and immediately previous
+  snapshots and to matching change-vector IDs. Original filings cannot carry a
+  previous snapshot/vector.
+- Enforced correction-kind pairing, unique signal codes, and original versus
+  corrected F5 applicability.
+- Enforced unique event IDs and disjoint submission histories in registries and
+  complete F1 handoffs.
+- Added the approved replay `watchlist_path`, ordered timezone-aware cumulative
+  stages, manifest/bundle context identity, stage-visible CB records, and
+  stage-date-bounded financial candidates.
+- Isolated D7/D8 metrics by parent run/scope, date order, canonical dimension,
+  and unique metric identity.
+- Replaced exchange-facing `Any` values with recursive JSON values plus
+  serializable domain scalars where required, and rejected non-finite numbers
+  before they can be serialized as JSON `null`. Runtime-only dependency
+  objects remain explicitly outside the exchange contract.
+- Corrected the data dictionary to describe assignment freezing accurately and
+  to use original filing dates in the exact inclusive
+  `[as_of_date - 364 days, as_of_date]` F1 interval.
+
+`src/signaldart/schemas.py` remains the sole definition surface and
+`src/signaldart/models.py` remains an unchanged compatibility re-export. No
+signal calculations, external services, reporting, state, or runner behavior
+were added.
+
+### GREEN verification
+
+```text
+python -m pytest tests/test_models.py -q
+105 passed
+
+python -m pytest -q
+105 passed
+
+python -m compileall -q src
+exit 0
+
+git diff --check
+exit 0
+```
+
+### Final self-review
+
+Reviewed the full `main`-to-working-tree contract against the Critical, all
+eight Important, and both Minor findings. Confirmed every class definition
+remains in `schemas.py`, the approved JSON fixture validates with full D4
+lineage, and schema generation plus `models.py` re-export identity succeed for
+the changed public records. No out-of-scope implementation was found.
+
+An independent pre-completion review found four additional edge cases. A
+focused RED run produced `14 failed, 88 passed`; the follow-up validators now
+enforce report-code-specific cumulative durations, reject whitespace-only
+source locators and non-finite exchange numbers, and require
+`appeared`/`disappeared` for one-sided numeric/date changes. A final one-test
+RED check also caught non-finite numeric strings in canonical numeric changes;
+parsed `Decimal` endpoints must now be finite.
