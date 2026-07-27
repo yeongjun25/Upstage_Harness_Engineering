@@ -1,0 +1,24 @@
+schema_version: "1.0"
+case_id: replay_loader_case
+timezone: Asia/Seoul
+scope: watchlist_8_companies
+watchlist_path: config/watchlist.csv
+stages:
+  - name: T1
+    as_of_datetime: "2026-07-01T18:00:00+09:00"
+    visible_submission_ids:
+      - "20260701000001"
+  - name: T2
+    as_of_datetime: "2026-07-10T18:00:00+09:00"
+    visible_submission_ids:
+      - "20260701000001"
+      - "20260710000002"
+files:
+  - path: disclosures.json
+    sha256: "7a881902eaadc4e85f0b0ad3a41363d700727140d3b2aa22b4d03d6232295913"
+  - path: cb_snapshots.json
+    sha256: "ee0c439a2cbec2fb89eae5628a6cccc300ed73dbab5d2cffc0c9f8aa81384adc"
+  - path: financials.json
+    sha256: "486e73bdb8222915ec7c43b49d68a5cec5a0d0450a1c5707cff1dd2de8bd6bfe"
+  - path: history_events.json
+    sha256: "1b7fb5d0e23be47440de257672945000d59f124a08aaaebc3d728f32bbcecab2"

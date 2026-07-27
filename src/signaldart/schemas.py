@@ -1360,14 +1360,43 @@ class ReplayBundle(StrictModel):
         ):
             raise ValueError("ReplayBundle stage must exactly match a manifest stage")
         visible = set(self.stage.visible_submission_ids)
-        record_ids = {
+        disclosure_ids = [
             disclosure.submission_id for disclosure in self.disclosures
-        } | {snapshot.submission_id for snapshot in self.cb_records}
-        for event in self.history_events:
-            record_ids.update(event.submission_ids)
-        if not record_ids.issubset(visible):
-            raise ValueError("Replay CB records must be visible at the selected stage")
+        ]
+        snapshot_ids = [snapshot.submission_id for snapshot in self.cb_records]
+        if (
+            len(disclosure_ids) != len(set(disclosure_ids))
+            or set(disclosure_ids) != visible
+        ):
+            raise ValueError(
+                "Replay disclosures must exactly match stage-visible submissions"
+            )
+        if (
+            len(snapshot_ids) != len(set(snapshot_ids))
+            or set(snapshot_ids) != visible
+        ):
+            raise ValueError(
+                "Replay CB records must exactly match stage-visible submissions"
+            )
+        disclosure_by_id = {
+            disclosure.submission_id: disclosure for disclosure in self.disclosures
+        }
+        for snapshot in self.cb_records:
+            disclosure = disclosure_by_id[snapshot.submission_id]
+            if (
+                snapshot.corp_code != disclosure.corp_code
+                or snapshot.receipt_date != disclosure.receipt_date
+            ):
+                raise ValueError(
+                    "Replay CB records must be version-bound to their disclosures"
+                )
         stage_date = self.stage.as_of_datetime.date()
+        if any(
+            snapshot.receipt_date > stage_date
+            for event in self.history_events
+            for snapshot in event.snapshot_history
+        ):
+            raise ValueError("Replay history events cannot contain future snapshots")
         if any(
             candidate.receipt_date > stage_date
             for candidate in self.financial_candidates

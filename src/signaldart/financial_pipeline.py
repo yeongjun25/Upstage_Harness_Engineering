@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 import yaml
+from pydantic import ValidationError
 
+from .disclosure_pipeline import NormalizationError, parse_date
 from .schemas import (
     AccountMapping,
     DisclosureSummary,
@@ -32,6 +34,61 @@ _REPORT_RANK = {"11013": 1, "11012": 2, "11014": 3, "11011": 4}
 _REPORT_MONTH_DAY = {
     "11013": (3, 31), "11012": (6, 30), "11014": (9, 30), "11011": (12, 31)
 }
+
+
+class FinancialNormalizationError(ValueError):
+    """Raw financial metadata cannot be promoted to the canonical contract."""
+
+
+def build_financial_report_candidate(
+    raw: Mapping[str, object],
+) -> FinancialReportCandidate:
+    """Promote one saved OpenDART report descriptor to canonical D.4 metadata."""
+    try:
+        receipt_date = parse_date(_required_raw(raw, "rcept_dt"))
+        if receipt_date is None:
+            raise FinancialNormalizationError("rcept_dt cannot be blank")
+        raw_year = _required_raw(raw, "bsns_year")
+        if isinstance(raw_year, bool):
+            raise FinancialNormalizationError("bsns_year must be a four-digit year")
+        if isinstance(raw_year, int):
+            business_year = raw_year
+        elif isinstance(raw_year, str) and raw_year.strip().isdigit():
+            business_year = int(raw_year.strip())
+        else:
+            raise FinancialNormalizationError("bsns_year must be a four-digit year")
+        if not 1000 <= business_year <= 9999:
+            raise FinancialNormalizationError("bsns_year must be a four-digit year")
+        return FinancialReportCandidate(
+            corp_code=_required_raw_text(raw, "corp_code"),
+            receipt_date=receipt_date,
+            financial_submission_id=_required_raw_text(raw, "rcept_no"),
+            business_year=business_year,
+            report_code=_required_raw_text(raw, "reprt_code"),
+            fs_div=_required_raw_text(raw, "fs_div"),
+            raw_rows_path=_required_raw_text(raw, "raw_rows_path"),
+        )
+    except FinancialNormalizationError:
+        raise
+    except (NormalizationError, ValidationError) as error:
+        raise FinancialNormalizationError(
+            f"invalid raw financial candidate: {error}"
+        ) from error
+
+
+def _required_raw(raw: Mapping[str, object], key: str) -> object:
+    if key not in raw:
+        raise FinancialNormalizationError(f"missing raw financial field: {key}")
+    return raw[key]
+
+
+def _required_raw_text(raw: Mapping[str, object], key: str) -> str:
+    value = _required_raw(raw, key)
+    if not isinstance(value, str) or not value.strip():
+        raise FinancialNormalizationError(
+            f"raw financial field must be non-blank text: {key}"
+        )
+    return value.strip()
 
 
 @dataclass(frozen=True)

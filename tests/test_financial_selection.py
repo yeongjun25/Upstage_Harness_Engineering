@@ -2,7 +2,11 @@ from datetime import date
 
 import pytest
 
-from signaldart.financial_pipeline import select_latest_financial_report
+from signaldart.financial_pipeline import (
+    FinancialNormalizationError,
+    build_financial_report_candidate,
+    select_latest_financial_report,
+)
 from signaldart.schemas import CorrectionKind, DisclosureSummary, FinancialReportCandidate, WarningCode
 
 
@@ -97,3 +101,52 @@ def test_older_ambiguous_group_does_not_block_newer_clean_report() -> None:
     ], target())
     assert selected.candidate is not None
     assert selected.candidate.financial_submission_id == "newer-clean"
+
+
+def test_raw_financial_candidate_is_promoted_to_canonical_identifiers() -> None:
+    normalized = build_financial_report_candidate(
+        {
+            "corp_code": "00126380",
+            "rcept_dt": "20260515",
+            "rcept_no": "20260515000003",
+            "bsns_year": "2026",
+            "reprt_code": "11013",
+            "fs_div": "CFS",
+            "raw_rows_path": "financial_rows/20260515000003-CFS.json",
+        }
+    )
+
+    assert normalized.receipt_date == date(2026, 5, 15)
+    assert normalized.financial_submission_id == "20260515000003"
+    assert normalized.business_year == 2026
+    assert not hasattr(normalized, "rcept_no")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("corp_code", "123"),
+        ("rcept_dt", "2026-15-01"),
+        ("rcept_no", ""),
+        ("bsns_year", True),
+        ("reprt_code", "11099"),
+        ("fs_div", "BOTH"),
+        ("raw_rows_path", ""),
+    ],
+)
+def test_raw_financial_candidate_rejects_invalid_contract_values(
+    field: str, value: object
+) -> None:
+    raw: dict[str, object] = {
+        "corp_code": "00126380",
+        "rcept_dt": "20260515",
+        "rcept_no": "20260515000003",
+        "bsns_year": "2026",
+        "reprt_code": "11013",
+        "fs_div": "CFS",
+        "raw_rows_path": "financial_rows/20260515000003-CFS.json",
+    }
+    raw[field] = value
+
+    with pytest.raises(FinancialNormalizationError):
+        build_financial_report_candidate(raw)

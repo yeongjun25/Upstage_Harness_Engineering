@@ -166,13 +166,31 @@ def _valid_replay_payload() -> dict[str, object]:
             dict(stage),
         ],
     }
+    original_disclosure = disclosure_payload() | {
+        "submission_id": "20260710000001",
+        "receipt_date": date(2026, 7, 1),
+        "raw_report_name": "전환사채권발행결정",
+        "is_correction": False,
+        "correction_kind": CorrectionKind.NONE,
+    }
+    current_disclosure = disclosure_payload()
+    original_snapshot = snapshot_factory(
+        "20260710000001", receipt_date=date(2026, 7, 1)
+    )
+    current_snapshot = snapshot_factory()
     return {
         "case_id": "correction_demo",
         "scope": AnalysisScope.WATCHLIST,
         "manifest": manifest,
         "stage": stage,
-        "disclosures": [DisclosureSummary.model_validate(disclosure_payload()).model_dump()],
-        "cb_records": [snapshot_factory().model_dump()],
+        "disclosures": [
+            DisclosureSummary.model_validate(original_disclosure).model_dump(),
+            DisclosureSummary.model_validate(current_disclosure).model_dump(),
+        ],
+        "cb_records": [
+            original_snapshot.model_dump(),
+            current_snapshot.model_dump(),
+        ],
         "financial_candidates": [
             {
                 "corp_code": "00126380",
@@ -1294,7 +1312,7 @@ def test_replay_manifest_rejects_duplicate_nonmonotonic_or_shrinking_stages() ->
         "stage",
         "invisible_disclosure",
         "invisible_snapshot",
-        "invisible_history",
+        "future_history",
         "future_financial",
     ],
 )
@@ -1314,10 +1332,11 @@ def test_replay_bundle_rejects_context_mismatch_and_future_or_invisible_records(
         payload["cb_records"][0]["submission_id"] = "20990101000002"
         for source in payload["cb_records"][0]["sources"].values():
             source["source_submission_id"] = "20990101000002"
-    elif mutation == "invisible_history":
+    elif mutation == "future_history":
         payload["history_events"] = [
             event_factory(
                 event_id="future",
+                receipt_date=date(2026, 7, 11),
                 submission_prefix="209901010000",
             ).model_dump()
         ]

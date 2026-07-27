@@ -1,0 +1,22 @@
+{
+  "list": [
+    {
+      "corp_code": "00126380",
+      "rcept_dt": "20260515",
+      "rcept_no": "20260515000003",
+      "bsns_year": "2026",
+      "reprt_code": "11013",
+      "fs_div": "CFS",
+      "raw_rows_path": "financial_rows/20260515000003-CFS.json"
+    },
+    {
+      "corp_code": "00126380",
+      "rcept_dt": "20260705",
+      "rcept_no": "20260705000004",
+      "bsns_year": "2026",
+      "reprt_code": "11012",
+      "fs_div": "CFS",
+      "raw_rows_path": "financial_rows/20260705000004-CFS.json"
+    }
+  ]
+}
