@@ -1,0 +1,805 @@
+from __future__ import annotations
+
+from datetime import date
+import json
+from pathlib import Path
+from typing import Any
+
+from jsonschema import ValidationError as JsonSchemaValidationError
+from jsonschema import validate as validate_json_schema
+from pydantic import ValidationError
+import pytest
+import requests
+
+from signaldart.ai_cache import ValidatedJsonCache, payload_sha256
+from signaldart.schemas import (
+    AiMode,
+    ChangeDimension,
+    DataQuality,
+    FieldChange,
+    NarrativeResult,
+    ReviewPriority,
+    SolarRequest,
+    SolarResponse,
+    SolarSignal,
+    WarningCode,
+)
+from signaldart.solar import (
+    SolarGenerationError,
+    UpstageSolarGenerator,
+    canonicalize_solar_request,
+    generate_with_cache as generate_solar_with_cache,
+    parse_upstage_solar_response,
+    solar_cache_key,
+    validate_solar_response,
+)
+
+
+ASSET_ROOT = Path(__file__).parents[1] / "assets"
+CASE_ID = "solar-narrative"
+
+
+def generate_with_cache(
+    request: SolarRequest,
+    generator: Any,
+    cache: ValidatedJsonCache,
+    *,
+    mode: AiMode,
+) -> NarrativeResult:
+    return generate_solar_with_cache(
+        request,
+        generator,
+        cache,
+        case_id=CASE_ID,
+        mode=mode,
+    )
+
+
+def request_factory() -> SolarRequest:
+    return SolarRequest(
+        company="A기업",
+        event_id="CB-00126380-20260701-3",
+        review_priority=ReviewPriority.PRIORITY_REVIEW,
+        data_quality=DataQuality.COMPLETE,
+        signals=[
+            SolarSignal(
+                code="F2",
+                statement="조달액은 총자산의 15.0%입니다.",
+                evidence_ids=["EV-002", "EV-001"],
+            ),
+            SolarSignal(
+                code="F5",
+                statement="납입일이 45일 변경됐습니다.",
+                evidence_ids=["EV-004", "EV-003"],
+            ),
+        ],
+        changes=[
+            FieldChange(
+                dimension=ChangeDimension.SCHEDULE,
+                field="payment_date",
+                before=date(2026, 8, 1),
+                after=date(2026, 9, 15),
+                direction="delayed",
+                delta_days=45,
+                material=True,
+                evidence_ids=["EV-004", "EV-003"],
+            )
+        ],
+        warnings=[WarningCode.REQUIRED_ACCOUNT_NOT_FOUND],
+        allowed_claims=[
+            "공개 공시에서 관찰된 사실 설명",
+            "검토 기준일은 2026-09-15입니다.",
+        ],
+        forbidden_claims=["투자 추천", "부도 예측", "원인 확정"],
+    )
+
+
+def response_factory(**updates: Any) -> SolarResponse:
+    payload: dict[str, Any] = {
+        "headline": "A기업 CB 공시 추가 확인 권장",
+        "what_changed": ["납입일이 45일 변경됐습니다."],
+        "why_review": ["조달액은 총자산의 15.0%입니다."],
+        "next_checks": ["납입일 변경 사유 확인"],
+        "limitations": ["공개 공시 범위만 확인"],
+        "evidence_ids": ["EV-001", "EV-002", "EV-003", "EV-004"],
+    }
+    payload.update(updates)
+    return SolarResponse.model_validate(payload)
+
+
+class FakeGenerator:
+    adapter_version = "harness-solar-open-2-v1"
+    network_capable = False
+
+    def __init__(self, response: SolarResponse | dict[str, Any] | str | Exception):
+        self.response = response
+        self.call_count = 0
+
+    def generate(self, request: SolarRequest) -> SolarResponse | dict[str, Any] | str:
+        self.call_count += 1
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response
+
+
+class NetworkSpy:
+    adapter_version = "harness-solar-open-2-v1"
+    network_capable = True
+
+    def __init__(self) -> None:
+        self.call_count = 0
+
+    def generate(self, request: SolarRequest) -> SolarResponse:
+        self.call_count += 1
+        raise AssertionError("network-capable generator must not run")
+
+
+def test_solar_response_requires_strict_list_contract() -> None:
+    response = response_factory()
+
+    assert response.what_changed == ["납입일이 45일 변경됐습니다."]
+    assert response.why_review == ["조달액은 총자산의 15.0%입니다."]
+
+    payload = response.model_dump(mode="json")
+    payload["what_changed"] = "납입일이 45일 변경됐습니다."
+    with pytest.raises(ValidationError):
+        SolarResponse.model_validate_json(json.dumps(payload, ensure_ascii=False))
+
+    payload = response.model_dump(mode="json")
+    payload["why_review"] = "조달액은 총자산의 15.0%입니다."
+    with pytest.raises(ValidationError):
+        SolarResponse.model_validate_json(json.dumps(payload, ensure_ascii=False))
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("headline", ""),
+        ("headline", " \t\r\n"),
+        ("what_changed", [""]),
+        ("why_review", ["   "]),
+        ("next_checks", ["\n"]),
+        ("limitations", ["\t"]),
+        ("evidence_ids", [""]),
+    ],
+)
+def test_solar_response_rejects_blank_contract_strings(
+    field: str, bad_value: object
+) -> None:
+    payload = response_factory().model_dump(mode="json")
+    payload[field] = bad_value
+
+    with pytest.raises(ValidationError):
+        SolarResponse.model_validate_json(json.dumps(payload, ensure_ascii=False))
+
+
+def test_solar_response_json_schema_matches_pydantic_and_forbids_status_fields() -> (
+    None
+):
+    schema = json.loads(
+        (ASSET_ROOT / "solar-summary-schema.json").read_text(encoding="utf-8")
+    )
+    payload = response_factory().model_dump(mode="json")
+    validate_json_schema(payload, schema)
+
+    for field, bad_value in (
+        ("what_changed", "not-a-list"),
+        ("why_review", "not-a-list"),
+        ("headline", " "),
+    ):
+        invalid = dict(payload)
+        invalid[field] = bad_value
+        with pytest.raises(JsonSchemaValidationError):
+            validate_json_schema(invalid, schema)
+        with pytest.raises(ValidationError):
+            SolarResponse.model_validate_json(json.dumps(invalid, ensure_ascii=False))
+
+    for required_field in (
+        "headline",
+        "what_changed",
+        "why_review",
+        "next_checks",
+        "limitations",
+        "evidence_ids",
+    ):
+        invalid = dict(payload)
+        invalid.pop(required_field)
+        with pytest.raises(JsonSchemaValidationError):
+            validate_json_schema(invalid, schema)
+        with pytest.raises(ValidationError):
+            SolarResponse.model_validate_json(json.dumps(invalid, ensure_ascii=False))
+
+    for forbidden_field in (
+        "review_priority",
+        "data_quality",
+        "signals",
+        "evaluation_status",
+    ):
+        invalid = dict(payload)
+        invalid[forbidden_field] = "changed"
+        with pytest.raises(JsonSchemaValidationError):
+            validate_json_schema(invalid, schema)
+        with pytest.raises(ValidationError):
+            SolarResponse.model_validate_json(json.dumps(invalid, ensure_ascii=False))
+
+
+def test_solar_cache_key_canonicalizes_every_set_like_collection() -> None:
+    left = request_factory()
+    right = left.model_copy(
+        update={
+            "signals": [
+                signal.model_copy(
+                    update={"evidence_ids": list(reversed(signal.evidence_ids))}
+                )
+                for signal in reversed(left.signals)
+            ],
+            "changes": [
+                change.model_copy(
+                    update={"evidence_ids": list(reversed(change.evidence_ids))}
+                )
+                for change in reversed(left.changes)
+            ],
+            "warnings": list(reversed(left.warnings)),
+            "allowed_claims": list(reversed(left.allowed_claims)),
+            "forbidden_claims": list(reversed(left.forbidden_claims)),
+        }
+    )
+
+    assert canonicalize_solar_request(left) == canonicalize_solar_request(right)
+    assert solar_cache_key(left, "1.0", "harness-solar-open-2-v1") == (
+        solar_cache_key(right, "1.0", "harness-solar-open-2-v1")
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["statement", "evidence_id", "value", "prompt_version", "adapter_version"],
+)
+def test_solar_cache_key_changes_for_grounding_or_version_changes(
+    mutation: str,
+) -> None:
+    request = request_factory()
+    prompt_version = "1.0"
+    adapter_version = "harness-solar-open-2-v1"
+    changed = request
+    if mutation == "statement":
+        changed = request.model_copy(
+            update={
+                "signals": [
+                    request.signals[0].model_copy(
+                        update={"statement": "문구 자체가 달라졌습니다."}
+                    ),
+                    *request.signals[1:],
+                ]
+            }
+        )
+    elif mutation == "evidence_id":
+        changed = request.model_copy(
+            update={
+                "signals": [
+                    request.signals[0].model_copy(update={"evidence_ids": ["EV-999"]}),
+                    *request.signals[1:],
+                ]
+            }
+        )
+    elif mutation == "value":
+        changed = request.model_copy(
+            update={
+                "changes": [
+                    request.changes[0].model_copy(
+                        update={"after": date(2026, 9, 16), "delta_days": 46}
+                    )
+                ]
+            }
+        )
+    elif mutation == "prompt_version":
+        prompt_version = "2.0"
+    else:
+        adapter_version = "harness-solar-open-2-v2"
+
+    assert solar_cache_key(
+        request, "1.0", "harness-solar-open-2-v1"
+    ) != solar_cache_key(changed, prompt_version, adapter_version)
+
+
+def test_solar_cache_canonicalization_preserves_prose_bytes() -> None:
+    request = request_factory()
+    canonical = canonicalize_solar_request(request)
+
+    assert canonical["signals"][0]["statement"] == request.signals[0].statement
+    assert canonical["allowed_claims"] == sorted(request.allowed_claims)
+    assert "  " not in request.signals[0].statement
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        lambda: response_factory(why_review=["근거에 없는 99.9%"]),
+        lambda: response_factory(what_changed=["2027-01-01 변경"]),
+        lambda: response_factory(evidence_ids=["EV-unknown"]),
+    ],
+)
+def test_solar_validation_rejects_unknown_tokens_or_evidence(
+    response: Any,
+) -> None:
+    validation = validate_solar_response(response(), request_factory())
+
+    assert validation.valid is False
+    assert validation.response is None
+
+
+def test_solar_validation_accepts_tokens_from_signals_changes_and_allowed_facts() -> (
+    None
+):
+    response = response_factory(
+        what_changed=[
+            "납입일은 2026-08-01에서 2026-09-15로 변경됐고 차이는 45일입니다."
+        ],
+        why_review=["조달액은 총자산의 15%이며 검토 기준일은 2026-09-15입니다."],
+    )
+
+    validation = validate_solar_response(response, request_factory())
+
+    assert validation.valid is True
+    assert validation.response == response
+
+
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "즉시 투 자 추천",
+        "매-수 권장",
+        "매 도 필요",
+        "거.래 권고",
+        "부-도 가능",
+        "파 산 예상",
+        "디 폴 트 가능",
+        "신용 등급 하락",
+        "법률 위반 확정",
+        "불 법 행위",
+        "정정 원인은 자금난임",
+        "변경 때문에 문제가 발생",
+        "buy now",
+        "sell recommendation",
+        "bank-ruptcy expected",
+        "caused by liquidity",
+    ],
+)
+def test_solar_validation_rejects_normalized_forbidden_language(
+    headline: str,
+) -> None:
+    validation = validate_solar_response(
+        response_factory(headline=headline), request_factory()
+    )
+
+    assert validation.valid is False
+
+
+def test_solar_validation_applies_request_specific_forbidden_claims() -> None:
+    request = request_factory().model_copy(
+        update={"forbidden_claims": ["시장 전체 일반화"]}
+    )
+
+    validation = validate_solar_response(
+        response_factory(headline="시장-전체 일반화"), request
+    )
+
+    assert validation.valid is False
+
+
+def test_fixed_fallback_disclaimer_is_the_only_forbidden_language_exception() -> None:
+    response = response_factory(
+        limitations=[
+            "공개 공시와 사전 정의 규칙에 따른 검토 후보이며 "
+            "투자·부도·법률 판단이 아닙니다."
+        ]
+    )
+
+    validation = validate_solar_response(response, request_factory())
+
+    assert validation.valid is True
+
+
+def test_solar_validation_rejects_malformed_or_status_changing_provider_objects() -> (
+    None
+):
+    payload = response_factory().model_dump(mode="json")
+    payload["review_priority"] = "INFO"
+
+    validation = validate_solar_response(payload, request_factory())
+
+    assert validation.valid is False
+    assert validation.response is None
+
+
+def test_fake_valid_response_is_validated_cached_and_returned(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    generator = FakeGenerator(response_factory())
+    cache = ValidatedJsonCache(tmp_path)
+
+    result = generate_with_cache(request, generator, cache, mode=AiMode.FAKE)
+
+    assert isinstance(result, NarrativeResult)
+    assert result.response == response_factory()
+    assert result.source == "live"
+    assert result.fallback_used is False
+    assert result.llm_fallback_count_increment == 0
+    assert result.warning_codes == []
+    assert generator.call_count == 1
+    cache_path = cache.cache_path(
+        "solar-narrative",
+        "solar",
+        solar_cache_key(request, "1.0", generator.adapter_version),
+    )
+    assert cache_path.is_file()
+
+
+def test_fake_mode_rejects_network_capable_or_unspecified_adapters(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    network = NetworkSpy()
+
+    result = generate_with_cache(
+        request, network, ValidatedJsonCache(tmp_path), mode=AiMode.FAKE
+    )
+
+    assert result.source == "deterministic_template"
+    assert result.fallback_used is True
+    assert result.llm_fallback_count_increment == 1
+    assert result.warning_codes == [WarningCode.SOLAR_VALIDATION_FAILED]
+    assert network.call_count == 0
+
+    class UnknownGenerator:
+        adapter_version = "harness-solar-open-2-v1"
+
+        def generate(self, request: SolarRequest) -> SolarResponse:
+            raise AssertionError("unknown adapter must not run")
+
+    unknown = generate_with_cache(
+        request,
+        UnknownGenerator(),
+        ValidatedJsonCache(tmp_path / "unknown"),
+        mode=AiMode.FAKE,
+    )
+    assert unknown.source == "deterministic_template"
+
+
+def test_offline_mode_never_calls_generator_and_uses_valid_cache(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    cache = ValidatedJsonCache(tmp_path)
+    seeded = generate_with_cache(
+        request,
+        FakeGenerator(response_factory()),
+        cache,
+        mode=AiMode.FAKE,
+    )
+    assert seeded.source == "live"
+    network = NetworkSpy()
+
+    result = generate_with_cache(request, network, cache, mode=AiMode.OFFLINE)
+
+    assert result.source == "cache"
+    assert result.fallback_used is False
+    assert result.llm_fallback_count_increment == 0
+    assert network.call_count == 0
+
+
+def test_offline_cache_miss_uses_template_without_lowering_quality(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    network = NetworkSpy()
+
+    result = generate_with_cache(
+        request, network, ValidatedJsonCache(tmp_path), mode=AiMode.OFFLINE
+    )
+
+    assert request.data_quality is DataQuality.COMPLETE
+    assert not hasattr(result, "data_quality")
+    assert result.source == "deterministic_template"
+    assert result.fallback_used is True
+    assert result.llm_fallback_count_increment == 1
+    assert network.call_count == 0
+
+
+def test_invalid_live_response_is_not_cached_and_falls_back(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    generator = FakeGenerator(response_factory(why_review=["근거에 없는 99.9%"]))
+    cache = ValidatedJsonCache(tmp_path)
+
+    result = generate_with_cache(request, generator, cache, mode=AiMode.PREFER_LIVE)
+
+    assert result.source == "deterministic_template"
+    assert result.warning_codes == [WarningCode.SOLAR_VALIDATION_FAILED]
+    assert list(tmp_path.rglob("*.json")) == []
+
+
+def test_prefer_live_failure_uses_same_key_valid_cache(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    cache = ValidatedJsonCache(tmp_path)
+    generate_with_cache(
+        request,
+        FakeGenerator(response_factory()),
+        cache,
+        mode=AiMode.FAKE,
+    )
+    failed = FakeGenerator(SolarGenerationError("provider unavailable"))
+
+    result = generate_with_cache(request, failed, cache, mode=AiMode.PREFER_LIVE)
+
+    assert result.source == "cache"
+    assert result.fallback_used is False
+    assert WarningCode.SOLAR_VALIDATION_FAILED in result.warning_codes
+
+
+def test_corrupt_cache_is_a_warning_and_template_miss(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    cache = ValidatedJsonCache(tmp_path)
+    generator = FakeGenerator(response_factory())
+    generate_with_cache(request, generator, cache, mode=AiMode.FAKE)
+    key = solar_cache_key(request, "1.0", generator.adapter_version)
+    path = cache.cache_path("solar-narrative", "solar", key)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["payload"]["headline"] = "bytes changed without digest"
+    path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+
+    result = generate_with_cache(request, NetworkSpy(), cache, mode=AiMode.OFFLINE)
+
+    assert result.source == "deterministic_template"
+    assert result.warning_codes == [WarningCode.AI_CACHE_INVALID]
+
+
+def test_cache_payload_is_grounded_again_after_generic_cache_validation(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    cache = ValidatedJsonCache(tmp_path)
+    generator = FakeGenerator(response_factory())
+    generate_with_cache(request, generator, cache, mode=AiMode.FAKE)
+    key = solar_cache_key(request, "1.0", generator.adapter_version)
+    path = cache.cache_path("solar-narrative", "solar", key)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["payload"]["evidence_ids"] = ["EV-unknown"]
+    record["payload_sha256"] = payload_sha256(record["payload"])
+    path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+
+    result = generate_with_cache(request, NetworkSpy(), cache, mode=AiMode.OFFLINE)
+
+    assert result.source == "deterministic_template"
+    assert result.warning_codes == [WarningCode.AI_CACHE_INVALID]
+
+
+def test_valid_live_result_survives_rejected_corrupt_cache_write(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    cache = ValidatedJsonCache(tmp_path)
+    generator = FakeGenerator(response_factory())
+    key = solar_cache_key(request, "1.0", generator.adapter_version)
+    path = cache.cache_path("solar-narrative", "solar", key)
+    path.parent.mkdir(parents=True)
+    path.write_text("{", encoding="utf-8")
+
+    result = generate_with_cache(request, generator, cache, mode=AiMode.PREFER_LIVE)
+
+    assert result.source == "live"
+    assert result.fallback_used is False
+    assert result.warning_codes == [WarningCode.AI_CACHE_INVALID]
+    assert path.read_text(encoding="utf-8") == "{"
+
+
+def test_deterministic_fallback_uses_only_request_facts_and_sorted_ids(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+
+    result = generate_with_cache(
+        request,
+        FakeGenerator(SolarGenerationError("no provider")),
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
+    assert result.source == "deterministic_template"
+    assert result.fallback_used is True
+    assert result.llm_fallback_count_increment == 1
+    assert "조달액은 총자산의 15.0%입니다." in result.rendered_text
+    assert "납입일이 45일 변경됐습니다." in result.rendered_text
+    assert "2026-08-01" in result.rendered_text
+    assert "2026-09-15" in result.rendered_text
+    assert "EV-001|EV-002" in result.rendered_text
+    assert "EV-003|EV-004" in result.rendered_text
+    assert "투자·부도·법률 판단이 아닙니다." in result.rendered_text
+    assert "99.9" not in result.rendered_text
+    assert result.response.evidence_ids == [
+        "EV-001",
+        "EV-002",
+        "EV-003",
+        "EV-004",
+    ]
+
+
+def test_strict_provider_parser_accepts_only_plain_json_message_content() -> None:
+    response = response_factory()
+    payload = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        response.model_dump(mode="json"), ensure_ascii=False
+                    )
+                }
+            }
+        ]
+    }
+
+    assert parse_upstage_solar_response(payload) == response
+
+    fenced = {
+        "choices": [
+            {
+                "message": {
+                    "content": "```json\n"
+                    + json.dumps(response.model_dump(mode="json"))
+                    + "\n```"
+                }
+            }
+        ]
+    }
+    with pytest.raises(SolarGenerationError):
+        parse_upstage_solar_response(fenced)
+
+
+def test_provider_parser_rejects_duplicate_response_keys() -> None:
+    content = json.dumps(
+        response_factory().model_dump(mode="json"),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    duplicated = content.replace(
+        '"headline":',
+        '"headline":"duplicate","headline":',
+        1,
+    )
+
+    with pytest.raises(SolarGenerationError):
+        parse_upstage_solar_response(
+            {"choices": [{"message": {"content": duplicated}}]}
+        )
+
+
+def test_provider_parser_rejects_reported_model_substitution() -> None:
+    response = response_factory()
+    payload = {
+        "model": "solar-pro",
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        response.model_dump(mode="json"),
+                        ensure_ascii=False,
+                    )
+                }
+            }
+        ],
+    }
+
+    with pytest.raises(SolarGenerationError, match="solar-open-2"):
+        parse_upstage_solar_response(payload)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"choices": []},
+        {"choices": [{"message": {}}]},
+        {"choices": [{"message": {"content": []}}]},
+        {"choices": [{"message": {"content": "[]"}}]},
+        {"choices": [{"message": {"content": '{"headline":"partial"}'}}]},
+    ],
+)
+def test_provider_parser_rejects_malformed_envelopes(payload: dict[str, Any]) -> None:
+    with pytest.raises(SolarGenerationError):
+        parse_upstage_solar_response(payload)
+
+
+class FakeHttpResponse:
+    def __init__(self, payload: dict[str, Any]):
+        self.payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict[str, Any]:
+        return self.payload
+
+
+class CapturingSession:
+    def __init__(self, response: FakeHttpResponse | Exception):
+        self.response = response
+        self.calls: list[dict[str, Any]] = []
+
+    def post(self, endpoint: str, **kwargs: Any) -> FakeHttpResponse:
+        self.calls.append({"endpoint": endpoint, **kwargs})
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response
+
+
+def test_upstage_generator_uses_exact_injected_model_endpoint_and_token() -> None:
+    response = response_factory()
+    session = CapturingSession(
+        FakeHttpResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                response.model_dump(mode="json"),
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    generator = UpstageSolarGenerator(
+        endpoint="https://harness.invalid/v1/chat/completions",
+        api_key="secret-token",
+        model="solar-open-2",
+        session=session,
+    )
+
+    assert generator.generate(request_factory()) == response
+    assert len(session.calls) == 1
+    call = session.calls[0]
+    assert call["endpoint"] == "https://harness.invalid/v1/chat/completions"
+    assert call["headers"]["Authorization"] == "Bearer secret-token"
+    assert call["json"]["model"] == "solar-open-2"
+    assert call["json"]["temperature"] == 0
+    assert call["json"]["response_format"] == {"type": "json_object"}
+    system_prompt = call["json"]["messages"][0]["content"]
+    assert '"schema_version"' in system_prompt
+    assert '"what_changed"' in system_prompt
+    assert '"why_review"' in system_prompt
+    assert "secret-token" not in json.dumps(call["json"], ensure_ascii=False)
+
+
+def test_upstage_generator_rejects_model_substitution() -> None:
+    with pytest.raises(SolarGenerationError, match="solar-open-2"):
+        UpstageSolarGenerator(
+            endpoint="https://harness.invalid",
+            api_key="secret",
+            model="solar-pro",
+        )
+
+
+def test_upstage_generator_bounds_attempts_and_never_leaks_token() -> None:
+    session = CapturingSession(requests.ConnectionError("provider body secret"))
+    generator = UpstageSolarGenerator(
+        endpoint="https://harness.invalid",
+        api_key="do-not-leak",
+        model="solar-open-2",
+        session=session,
+        max_attempts=99,
+    )
+
+    with pytest.raises(SolarGenerationError) as captured:
+        generator.generate(request_factory())
+
+    assert len(session.calls) == 3
+    assert "do-not-leak" not in str(captured.value)
+    assert "provider body secret" not in str(captured.value)

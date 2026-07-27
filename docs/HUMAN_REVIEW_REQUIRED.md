@@ -62,6 +62,16 @@ the Document AI preflight should opt in explicitly:
 python -m pytest -q -m integration tests/integration/test_upstage_document_ai.py
 ```
 
+The Solar preflight additionally requires `UPSTAGE_SOLAR_URL`,
+`UPSTAGE_API_KEY`, `UPSTAGE_SOLAR_MODEL=solar-open-2`, and
+`UPSTAGE_SOLAR_REQUEST_PATH` pointing to a manually reviewed canonical request.
+The Harness endpoint must actually expose that exact model; do not substitute
+another Solar model. Run it only as an explicit human network check:
+
+```powershell
+python -m pytest -q -m integration tests/integration/test_upstage_solar.py
+```
+
 Run these commands from the repository root before returning the work for
 review:
 

@@ -1551,19 +1551,36 @@ class SolarRequest(StrictModel):
 
 
 class SolarResponse(StrictModel):
-    headline: str
-    what_changed: str
-    why_review: str
-    next_checks: list[str] = Field(default_factory=list)
-    limitations: list[str] = Field(default_factory=list)
-    evidence_ids: list[str] = Field(default_factory=list)
+    headline: NonBlankString
+    what_changed: list[NonBlankString]
+    why_review: list[NonBlankString]
+    next_checks: list[NonBlankString]
+    limitations: list[NonBlankString]
+    evidence_ids: list[NonBlankString]
 
 
 class NarrativeResult(StrictModel):
     response: SolarResponse
     rendered_text: str
-    source: str
+    source: Literal["live", "cache", "deterministic_template"]
     fallback_used: bool
+    warning_codes: list[WarningCode] = Field(default_factory=list)
+    llm_fallback_count_increment: Literal[0, 1] = 0
+
+    @model_validator(mode="after")
+    def validate_narrative_provenance(self) -> "NarrativeResult":
+        expected_fallback = self.source == "deterministic_template"
+        if self.fallback_used != expected_fallback:
+            raise ValueError(
+                "fallback_used must identify deterministic_template output"
+            )
+        if self.llm_fallback_count_increment != int(expected_fallback):
+            raise ValueError(
+                "llm_fallback_count_increment must be one exactly for fallback"
+            )
+        if len(self.warning_codes) != len(set(self.warning_codes)):
+            raise ValueError("narrative warning_codes cannot contain duplicates")
+        return self
 
 
 class RunContext(StrictModel):
