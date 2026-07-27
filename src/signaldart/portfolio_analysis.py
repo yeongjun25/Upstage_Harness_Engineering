@@ -106,14 +106,45 @@ class _ValidatedInputs:
     vectors_by_event: dict[str, tuple[CorrectionChangeVector, ...]]
 
 
+def _revalidate_model(record: Any, model_type: type[Any], label: str) -> Any:
+    if not isinstance(record, model_type):
+        raise ScopeMixError(f"{label} has an invalid record type")
+    try:
+        return model_type.model_validate(record.model_dump(mode="python"))
+    except (TypeError, ValueError) as error:
+        raise ScopeMixError(f"{label} record is invalid: {error}") from error
+
+
+def _revalidate_context(context: Any) -> PortfolioAggregationContext:
+    if not isinstance(context, PortfolioAggregationContext):
+        raise ScopeMixError(
+            "an explicit PortfolioAggregationContext is required"
+        )
+    try:
+        return PortfolioAggregationContext(
+            run_id=context.run_id,
+            scope=context.scope,
+            company_count=context.company_count,
+            query_start_date=context.query_start_date,
+            query_end_date=context.query_end_date,
+        )
+    except (AttributeError, ScopeMixError, TypeError) as error:
+        raise ScopeMixError("aggregation context is invalid") from error
+
+
 def _validate_inputs(
     events: tuple[CBEvent, ...],
     results: tuple[AnalysisResult, ...],
     vectors: tuple[CorrectionChangeVector, ...],
     context: PortfolioAggregationContext,
 ) -> _ValidatedInputs:
-    if any(not isinstance(event, CBEvent) for event in events):
-        raise ScopeMixError("events must contain only CBEvent records")
+    events = tuple(
+        _revalidate_model(event, CBEvent, "event") for event in events
+    )
+    if len({event.corp_code for event in events}) > context.company_count:
+        raise ScopeMixError(
+            "company_count cannot be smaller than observed corporations"
+        )
     event_ids = [event.event_id for event in events]
     if len(event_ids) != len(set(event_ids)):
         raise ScopeMixError("duplicate event_id values are not allowed")
@@ -142,8 +173,10 @@ def _validate_inputs(
                 f"event {event.event_id} filing_date is outside query bounds"
             )
 
-    if any(not isinstance(result, AnalysisResult) for result in results):
-        raise ScopeMixError("results must contain only AnalysisResult records")
+    results = tuple(
+        _revalidate_model(result, AnalysisResult, "result")
+        for result in results
+    )
     result_ids = [result.event_id for result in results]
     if len(result_ids) != len(set(result_ids)):
         raise ScopeMixError("duplicate result event_id values are not allowed")
@@ -154,6 +187,14 @@ def _validate_inputs(
     results_by_event = {result.event_id: result for result in results}
     for event_id, event in events_by_id.items():
         result = results_by_event[event_id]
+        signal_codes = [signal.code for signal in result.signals]
+        if (
+            len(signal_codes) != len(_SIGNAL_CODES)
+            or set(signal_codes) != set(_SIGNAL_CODES)
+        ):
+            raise ScopeMixError(
+                f"result {event_id} must contain exactly one F1 through F5 evaluation"
+            )
         if (
             result.scope is not context.scope
             or result.corp_code != event.corp_code
@@ -165,13 +206,10 @@ def _validate_inputs(
                 f"result {event_id} does not match its event and scope"
             )
 
-    if any(
-        not isinstance(vector, CorrectionChangeVector)
+    vectors = tuple(
+        _revalidate_model(vector, CorrectionChangeVector, "vector")
         for vector in vectors
-    ):
-        raise ScopeMixError(
-            "vectors must contain only CorrectionChangeVector records"
-        )
+    )
     seen_pairs: set[tuple[str, str, str]] = set()
     grouped: dict[str, list[CorrectionChangeVector]] = defaultdict(list)
     for vector in vectors:
@@ -179,6 +217,18 @@ def _validate_inputs(
         if event is None:
             raise ScopeMixError(
                 f"vector targets unknown event {vector.event_id}"
+            )
+        canonical_evidence_ids = sorted(
+            {
+                evidence_id
+                for change in vector.changes
+                for evidence_id in change.evidence_ids
+            }
+        )
+        if vector.evidence_ids != canonical_evidence_ids:
+            raise ScopeMixError(
+                f"vector {vector.event_id} evidence must equal "
+                "the change evidence union"
             )
         pair = (
             vector.event_id,
@@ -272,7 +322,7 @@ def _signal_evidence(
     signal_codes: Iterable[str],
 ) -> set[str]:
     event_ids = tuple(event_ids)
-    evidence_ids = _result_evidence(event_ids, results_by_event)
+    evidence_ids: set[str] = set()
     for event_id in event_ids:
         result = results_by_event[event_id]
         for code in signal_codes:
@@ -341,10 +391,7 @@ def aggregate_portfolio_findings(
     vectors: Iterable[CorrectionChangeVector],
     context: PortfolioAggregationContext,
 ) -> PortfolioAnalysis:
-    if not isinstance(context, PortfolioAggregationContext):
-        raise ScopeMixError(
-            "an explicit PortfolioAggregationContext is required"
-        )
+    context = _revalidate_context(context)
     validated = _validate_inputs(
         tuple(events), tuple(results), tuple(vectors), context
     )
@@ -428,9 +475,7 @@ def aggregate_portfolio_findings(
         event_ids = sorted(
             {vector.event_id for vector in matching_vectors}
         )
-        evidence_ids = _result_evidence(
-            event_ids, results_by_event
-        )
+        evidence_ids: set[str] = set()
         evidence_ids.update(
             evidence_id
             for vector in matching_vectors
@@ -456,9 +501,7 @@ def aggregate_portfolio_findings(
     compound_event_ids = sorted(
         {vector.event_id for vector in compound_vectors}
     )
-    compound_evidence = _result_evidence(
-        compound_event_ids, results_by_event
-    )
+    compound_evidence: set[str] = set()
     compound_evidence.update(
         evidence_id
         for vector in compound_vectors

@@ -6,6 +6,10 @@ from decimal import Decimal
 
 import pytest
 
+from signaldart.evidence import (
+    EvidenceBuilder,
+    validate_portfolio_metric_evidence_coverage,
+)
 from signaldart.portfolio_analysis import (
     METRIC_CODES,
     PortfolioAggregationContext,
@@ -20,12 +24,14 @@ from signaldart.schemas import (
     ChangeDimension,
     CorrectionChangeVector,
     DataQuality,
+    EvidenceDraft,
     EvaluationStatus,
     FieldChange,
     PortfolioAnalysis,
     PortfolioMetric,
     ReviewPriority,
     SignalEvaluation,
+    WarningCode,
 )
 from tests.factories import event_factory
 
@@ -216,20 +222,25 @@ def vector_for(
     *dimensions: ChangeDimension,
     metadata_only: bool = False,
 ) -> CorrectionChangeVector:
+    evidence_ids = [
+        f"EV-vector-{event.event_id}-{pair_index}-b",
+        f"EV-vector-{event.event_id}-{pair_index}-a",
+    ]
     changes = (
         [field_change(ChangeDimension.COUNTERPARTY, metadata_only=True)]
         if metadata_only
         else [field_change(dimension) for dimension in dimensions]
     )
+    changes = [
+        change.model_copy(update={"evidence_ids": evidence_ids})
+        for change in changes
+    ]
     return CorrectionChangeVector(
         event_id=event.event_id,
         from_submission_id=event.submission_ids[pair_index],
         to_submission_id=event.submission_ids[pair_index + 1],
         changes=changes,
-        evidence_ids=[
-            f"EV-vector-{event.event_id}-{pair_index}-b",
-            f"EV-vector-{event.event_id}-{pair_index}-a",
-        ],
+        evidence_ids=sorted(evidence_ids),
     )
 
 
@@ -239,6 +250,52 @@ def metric(analysis: PortfolioAnalysis, code: str) -> PortfolioMetric:
 
 def signal_evidence(result: AnalysisResult, code: str) -> set[str]:
     return set(next(item for item in result.signals if item.code == code).evidence_ids)
+
+
+def unrelated_f3_evidence(event: CBEvent) -> tuple[EvidenceBuilder, str]:
+    builder = EvidenceBuilder(run_id="run-portfolio")
+    current = builder.add_source(
+        EvidenceDraft(
+            run_id=builder.run_id,
+            corp_code=event.corp_code,
+            event_id=event.event_id,
+            submission_id=event.latest_submission_id,
+            claim_code="F3_CURRENT",
+            source_type="financial_api",
+            source_submission_id=event.latest_submission_id,
+            field_or_account="operating_cash_flow",
+            normalized_value=-1,
+        )
+    )
+    prior = builder.add_source(
+        EvidenceDraft(
+            run_id=builder.run_id,
+            corp_code=event.corp_code,
+            event_id=event.event_id,
+            submission_id=event.latest_submission_id,
+            claim_code="F3_PRIOR",
+            source_type="financial_api",
+            source_submission_id=event.latest_submission_id,
+            field_or_account="operating_cash_flow",
+            normalized_value=-1,
+        )
+    )
+    calculation = builder.add_calculation(
+        EvidenceDraft(
+            run_id=builder.run_id,
+            corp_code=event.corp_code,
+            event_id=event.event_id,
+            submission_id=event.latest_submission_id,
+            claim_code="F3_RESULT",
+            source_type="deterministic_rule",
+            source_submission_id=event.latest_submission_id,
+            field_or_account="operating_cash_flow",
+            formula="current_ocf < 0 and prior_ocf < 0",
+            result=True,
+        ),
+        (current.evidence_id, prior.evidence_id),
+    )
+    return builder, calculation.evidence_id
 
 
 def test_aggregation_context_is_frozen_and_rejects_invented_defaults() -> None:
@@ -255,6 +312,14 @@ def test_aggregation_context_is_frozen_and_rejects_invented_defaults() -> None:
             query_start_date=date(2026, 7, 11),
             query_end_date=date(2026, 7, 10),
         )
+
+
+def test_public_boundary_revalidates_a_mutated_context() -> None:
+    context = aggregation_context()
+    object.__setattr__(context, "company_count", -1)
+
+    with pytest.raises(ScopeMixError, match="context"):
+        aggregate_portfolio_findings((), (), (), context)
 
 
 def test_empty_scope_emits_all_metrics_zero_rows_and_explicit_limitations() -> None:
@@ -279,6 +344,28 @@ def test_empty_scope_emits_all_metrics_zero_rows_and_explicit_limitations() -> N
     assert "submission versions" in limitations.lower()
     assert "events" in limitations.lower()
     assert "market-wide" in limitations.lower()
+
+
+def test_empty_scope_allows_zero_company_count() -> None:
+    analysis = aggregate_portfolio_findings(
+        (), (), (), aggregation_context(company_count=0)
+    )
+
+    assert analysis.company_count == 0
+    assert all(item.count == 0 for item in analysis.metrics)
+
+
+def test_company_count_cannot_be_smaller_than_observed_corporations() -> None:
+    first = portfolio_event("evt-company-bound-a", corp_code="00126380")
+    second = portfolio_event("evt-company-bound-b", corp_code="99999999")
+
+    with pytest.raises(ScopeMixError, match="company_count"):
+        aggregate_portfolio_findings(
+            (first, second),
+            (result_for(first), result_for(second)),
+            (),
+            aggregation_context(company_count=1),
+        )
 
 
 def test_three_submissions_are_one_event_with_decimal_overcount_rate() -> None:
@@ -369,6 +456,25 @@ def test_result_identity_must_match_its_event(updates: dict[str, object]) -> Non
         )
 
 
+@pytest.mark.parametrize("missing_code", ["F1", "F5"])
+def test_each_result_requires_the_exact_f1_through_f5_set(
+    missing_code: str,
+) -> None:
+    event = portfolio_event(f"evt-missing-{missing_code.lower()}")
+    payload = result_for(event).model_dump()
+    payload["signals"] = [
+        signal
+        for signal in payload["signals"]
+        if signal["code"] != missing_code
+    ]
+    incomplete = AnalysisResult.model_validate(payload)
+
+    with pytest.raises(ScopeMixError, match="F1.*F5"):
+        aggregate_portfolio_findings(
+            (event,), (incomplete,), (), aggregation_context()
+        )
+
+
 def test_event_submission_membership_must_be_disjoint() -> None:
     event_a = portfolio_event("evt-overlap-a", correction_count=1)
     event_b = portfolio_event("evt-overlap-b", correction_count=1)
@@ -387,6 +493,34 @@ def test_event_submission_membership_must_be_disjoint() -> None:
             (result_for(event_a), result_for(overlapping)),
             (),
             aggregation_context(),
+        )
+
+
+def test_public_boundary_revalidates_copied_event_history_before_counting() -> None:
+    event = portfolio_event("evt-invalid-history", correction_count=2)
+    invalid = event.model_copy(
+        update={"submission_ids": [event.submission_ids[0]]}
+    )
+
+    with pytest.raises(ScopeMixError, match="event"):
+        aggregate_portfolio_findings(
+            (invalid,),
+            (result_for(invalid),),
+            (),
+            aggregation_context(),
+        )
+
+
+def test_public_boundary_revalidates_copied_analysis_result() -> None:
+    event = portfolio_event("evt-invalid-result")
+    result = result_for(event)
+    invalid = result.model_copy(
+        update={"signals": [*result.signals, result.signals[0]]}
+    )
+
+    with pytest.raises(ScopeMixError, match="result"):
+        aggregate_portfolio_findings(
+            (event,), (invalid,), (), aggregation_context()
         )
 
 
@@ -413,6 +547,27 @@ def test_vectors_must_target_known_adjacent_unique_version_pairs() -> None:
     with pytest.raises(ScopeMixError, match="duplicate vector"):
         aggregate_portfolio_findings(
             (event,), (result,), (valid, valid), aggregation_context()
+        )
+
+
+def test_vector_evidence_must_equal_its_change_evidence_union() -> None:
+    event = portfolio_event("evt-vector-evidence", correction_count=1)
+    valid = vector_for(event, 0, ChangeDimension.SCHEDULE)
+    vector = valid.model_copy(
+        update={
+            "evidence_ids": [
+                *valid.evidence_ids,
+                "EV-unrelated-vector",
+            ]
+        }
+    )
+
+    with pytest.raises(ScopeMixError, match="vector.*evidence"):
+        aggregate_portfolio_findings(
+            (event,),
+            (result_for(event),),
+            (vector,),
+            aggregation_context(),
         )
 
 
@@ -602,23 +757,102 @@ def test_metric_evidence_is_relevant_sorted_and_never_fabricated() -> None:
     assert set(metric(analysis, "submission_count").evidence_ids) == result_ids
     assert set(
         metric(analysis, "dimension_count_schedule").evidence_ids
-    ) == result_ids | set(vector.evidence_ids)
-    assert set(metric(analysis, "signal_count_F5").evidence_ids) == (
-        result_ids | signal_evidence(result, "F5")
+    ) == set(vector.evidence_ids)
+    assert set(metric(analysis, "signal_count_F5").evidence_ids) == signal_evidence(
+        result, "F5"
     )
     assert set(
         metric(analysis, "cross_dimension_priority_count").evidence_ids
-    ) == (
-        result_ids
-        | signal_evidence(result, "F3")
-        | signal_evidence(result, "F5")
-    )
+    ) == signal_evidence(result, "F3") | signal_evidence(result, "F5")
     assert set(metric(analysis, "data_complete_count").evidence_ids) == result_ids
     assert metric(analysis, "dimension_count_amount").evidence_ids == []
     for item in analysis.metrics:
         assert item.event_ids == sorted(set(item.event_ids))
         assert item.evidence_ids == sorted(set(item.evidence_ids))
         assert set(item.evidence_ids) <= input_ids
+
+
+def test_dimension_and_compound_metrics_do_not_borrow_result_evidence() -> None:
+    event = portfolio_event("evt-vector-no-evidence", correction_count=1)
+    builder, unrelated_id = unrelated_f3_evidence(event)
+    result = result_for(event, result_evidence_ids=[unrelated_id])
+    with_evidence = vector_for(
+        event,
+        0,
+        ChangeDimension.SCHEDULE,
+        ChangeDimension.PURPOSE,
+    )
+    vector = with_evidence.model_copy(
+        update={
+            "changes": [
+                change.model_copy(update={"evidence_ids": []})
+                for change in with_evidence.changes
+            ],
+            "evidence_ids": [],
+        }
+    )
+
+    analysis = aggregate_portfolio_findings(
+        (event,), (result,), (vector,), aggregation_context()
+    )
+
+    for code in (
+        "dimension_count_schedule",
+        "dimension_count_purpose",
+        "compound_change_event_count",
+    ):
+        item = metric(analysis, code)
+        assert item.evidence_ids == []
+        assert validate_portfolio_metric_evidence_coverage(
+            item, list(builder.records)
+        ) == [WarningCode.EVIDENCE_COVERAGE_MISSING]
+
+
+def test_signal_and_cross_metrics_use_only_qualifying_signal_evidence() -> None:
+    event = portfolio_event("evt-signal-evidence", correction_count=1)
+    result = result_for(
+        event,
+        triggered=("F3", "F5"),
+        result_evidence_ids=["EV-unrelated-result"],
+    )
+
+    analysis = aggregate_portfolio_findings(
+        (event,), (result,), (), aggregation_context()
+    )
+
+    assert set(metric(analysis, "signal_count_F3").evidence_ids) == (
+        signal_evidence(result, "F3")
+    )
+    assert set(metric(analysis, "signal_count_F5").evidence_ids) == (
+        signal_evidence(result, "F5")
+    )
+    assert set(
+        metric(analysis, "cross_dimension_priority_count").evidence_ids
+    ) == signal_evidence(result, "F3") | signal_evidence(result, "F5")
+
+
+def test_unrelated_result_evidence_cannot_cover_evidence_free_f5() -> None:
+    event = portfolio_event("evt-f5-no-evidence", correction_count=1)
+    builder, unrelated_id = unrelated_f3_evidence(event)
+    payload = result_for(
+        event,
+        triggered=("F5",),
+        result_evidence_ids=[unrelated_id],
+    ).model_dump()
+    for signal in payload["signals"]:
+        if signal["code"] == "F5":
+            signal["evidence_ids"] = []
+    result = AnalysisResult.model_validate(payload)
+
+    analysis = aggregate_portfolio_findings(
+        (event,), (result,), (), aggregation_context()
+    )
+    f5 = metric(analysis, "signal_count_F5")
+
+    assert f5.evidence_ids == []
+    assert validate_portfolio_metric_evidence_coverage(
+        f5, list(builder.records)
+    ) == [WarningCode.EVIDENCE_COVERAGE_MISSING]
 
 
 def test_shuffled_inputs_produce_identical_stable_analysis() -> None:
