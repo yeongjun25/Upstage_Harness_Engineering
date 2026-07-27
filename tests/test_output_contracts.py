@@ -1,0 +1,630 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from signaldart.output_contracts import (
+    EVIDENCE_HEADERS,
+    OUTPUT_FILENAMES,
+    PORTFOLIO_HEADERS,
+    SIGNAL_HEADERS,
+    OutputManifest,
+    OutputValidationError,
+    csv_scalar,
+    pipe_join,
+    validate_reporting_bundle,
+)
+from signaldart.schemas import (
+    AnalysisResult,
+    AnalysisScope,
+    ChangeDimension,
+    ConfidenceLevel,
+    DataQuality,
+    EvaluationStatus,
+    EvidenceRecord,
+    OcfStatus,
+    PortfolioAnalysis,
+    PortfolioMetric,
+    ReportingBundle,
+    ReviewPriority,
+    RunContext,
+    RunLog,
+    RunStatus,
+    SignalEvaluation,
+    SourceLocation,
+    WarningCode,
+)
+
+
+RUN_ID = "run-20260710-T2"
+CASE_ID = "correction-demo"
+STAGE = "T2"
+EVENT_ID = "CB-00126380-20260710-1"
+SUBMISSION_ID = "20260710000002"
+
+REQUIRED_METRIC_CODES = (
+    "submission_count",
+    "event_count",
+    "correction_submission_count",
+    "events_with_correction",
+    "submission_overcount_rate_pct",
+    "dimension_count_amount",
+    "dimension_count_schedule",
+    "dimension_count_purpose",
+    "dimension_count_maturity_options",
+    "dimension_count_counterparty",
+    "dimension_count_collateral",
+    "compound_change_event_count",
+    "repeated_cb_company_count",
+    "signal_count_F1",
+    "signal_count_F2",
+    "signal_count_F3",
+    "signal_count_F4",
+    "signal_count_F5",
+    "cross_dimension_priority_count",
+    "data_complete_count",
+    "data_partial_count",
+    "data_failed_count",
+)
+
+
+def evidence_record(
+    evidence_id: str,
+    *,
+    claim_code: str,
+    normalized_value: object = None,
+    result: object = None,
+    parent_evidence_ids: list[str] | None = None,
+    run_id: str = RUN_ID,
+    stage: str = STAGE,
+) -> EvidenceRecord:
+    phase = "calculation" if parent_evidence_ids else "source"
+    return EvidenceRecord(
+        evidence_id=evidence_id,
+        run_id=run_id,
+        corp_code="00126380",
+        event_id=EVENT_ID,
+        submission_id=SUBMISSION_ID,
+        claim_code=claim_code,
+        stage=stage,
+        evidence_phase=phase,
+        source_type="cb_snapshot" if phase == "source" else "calculation",
+        source_submission_id=SUBMISSION_ID,
+        field_or_account=claim_code.lower(),
+        raw_value=normalized_value,
+        normalized_value=normalized_value,
+        formula="source values" if phase == "calculation" else None,
+        result=result,
+        source_location=SourceLocation(
+            source_type="fixture",
+            source_submission_id=SUBMISSION_ID,
+            source_path="fixtures/correction-demo.json",
+        ),
+        confidence=ConfidenceLevel.HIGH,
+        parent_evidence_ids=parent_evidence_ids or [],
+    )
+
+
+def reporting_bundle_factory(
+    *,
+    extra_sentence: str | None = None,
+    scope: AnalysisScope = AnalysisScope.WATCHLIST,
+) -> ReportingBundle:
+    evidence = [
+        evidence_record(
+            "EV-EVENT",
+            claim_code="EVENT_ID",
+            normalized_value=EVENT_ID,
+        ),
+        evidence_record(
+            "EV-SUBMISSION",
+            claim_code="LATEST_SUBMISSION",
+            normalized_value=SUBMISSION_ID,
+        ),
+        evidence_record(
+            "EV-FILING-DATE",
+            claim_code="FILING_DATE",
+            normalized_value=date(2026, 7, 10),
+        ),
+        evidence_record(
+            "EV-AMOUNT",
+            claim_code="F2_NUMERATOR",
+            normalized_value=15_000_000_000,
+        ),
+        evidence_record(
+            "EV-ASSETS",
+            claim_code="F2_DENOMINATOR",
+            normalized_value=100_000_000_000,
+        ),
+        evidence_record(
+            "EV-F2-RATIO",
+            claim_code="F2_RATIO",
+            result=Decimal("15.0"),
+            parent_evidence_ids=["EV-AMOUNT", "EV-ASSETS"],
+        ),
+        evidence_record(
+            "EV-F1-COUNT",
+            claim_code="F1_COUNT",
+            result=2,
+            parent_evidence_ids=["EV-SUBMISSION"],
+        ),
+        evidence_record(
+            "EV-CORRECTION-COUNT",
+            claim_code="CORRECTION_COUNT",
+            result=1,
+            parent_evidence_ids=["EV-SUBMISSION"],
+        ),
+        evidence_record(
+            "EV-F5",
+            claim_code="F5_IMPORTANT_CORRECTION",
+            result=True,
+            parent_evidence_ids=["EV-SUBMISSION"],
+        ),
+    ]
+    signals = [
+        SignalEvaluation(
+            code="F1",
+            evaluation_status=EvaluationStatus.TRIGGERED,
+            value=2,
+            evidence_ids=["EV-F1-COUNT"],
+        ),
+        SignalEvaluation(
+            code="F2",
+            evaluation_status=EvaluationStatus.TRIGGERED,
+            value=Decimal("15.0"),
+            evidence_ids=["EV-F2-RATIO"],
+        ),
+        SignalEvaluation(
+            code="F3",
+            evaluation_status=EvaluationStatus.NOT_EVALUATED,
+        ),
+        SignalEvaluation(
+            code="F4",
+            evaluation_status=EvaluationStatus.NOT_TRIGGERED,
+        ),
+        SignalEvaluation(
+            code="F5",
+            evaluation_status=EvaluationStatus.TRIGGERED,
+            evidence_ids=["EV-F5"],
+        ),
+    ]
+    result = AnalysisResult(
+        event_id=EVENT_ID,
+        scope=scope,
+        corp_code="00126380",
+        corp_name="삼성전자",
+        latest_submission_id=SUBMISSION_ID,
+        filing_date=date(2026, 7, 10),
+        review_priority=ReviewPriority.PRIORITY_REVIEW,
+        data_quality=DataQuality.PARTIAL,
+        signals=signals,
+        warning_codes=[WarningCode.REQUIRED_ACCOUNT_NOT_FOUND],
+        financing_amount_krw=15_000_000_000,
+        financing_to_assets_pct=Decimal("15.0"),
+        cb_events_365d=2,
+        ocf_status=OcfStatus.NOT_EVALUATED,
+        correction_count=1,
+        evidence_ids=[
+            "EV-EVENT",
+            "EV-SUBMISSION",
+            "EV-FILING-DATE",
+            "EV-AMOUNT",
+            "EV-F2-RATIO",
+            "EV-F1-COUNT",
+            "EV-CORRECTION-COUNT",
+            "EV-F5",
+        ],
+    )
+    metrics: list[PortfolioMetric] = []
+    top_level_counts = {
+        "submission_count": 2,
+        "event_count": 1,
+        "correction_submission_count": 1,
+        "events_with_correction": 1,
+        "compound_change_event_count": 1,
+    }
+    for index, code in enumerate(REQUIRED_METRIC_CODES):
+        dimension = (
+            ChangeDimension(code.removeprefix("dimension_count_").replace(
+                "maturity_options",
+                "maturity_and_options",
+            ))
+            if code.startswith("dimension_count_")
+            else None
+        )
+        if code == "submission_overcount_rate_pct":
+            metrics.append(
+                PortfolioMetric(
+                    run_id=RUN_ID,
+                    scope=scope,
+                    metric_code=code,
+                    dimension=dimension,
+                    count=1,
+                    denominator=2,
+                    rate_pct=Decimal("50.0"),
+                    event_ids=[EVENT_ID],
+                    evidence_ids=["EV-SUBMISSION"],
+                )
+            )
+        else:
+            metrics.append(
+                PortfolioMetric(
+                    run_id=RUN_ID,
+                    scope=scope,
+                    metric_code=code,
+                    dimension=dimension,
+                    count=top_level_counts.get(
+                        code,
+                        2
+                        if code == "signal_count_F1"
+                        else int(index % 2 == 0),
+                    ),
+                    denominator=1 if code.startswith("dimension_count_") else None,
+                    event_ids=[EVENT_ID] if index % 2 == 0 else [],
+                    evidence_ids=["EV-SUBMISSION"] if index % 2 == 0 else [],
+                )
+            )
+    portfolio = PortfolioAnalysis(
+        run_id=RUN_ID,
+        scope=scope,
+        company_count=8,
+        query_start_date=date(2026, 1, 1),
+        query_end_date=date(2026, 7, 10),
+        submission_count=2,
+        event_count=1,
+        correction_submission_count=1,
+        events_with_correction=1,
+        compound_change_event_count=1,
+        metrics=metrics,
+        representative_event_ids=[EVENT_ID],
+        limitations=["해당 기업과 조회기간에만 유효합니다."],
+    )
+    kst = timezone(timedelta(hours=9))
+    run_context = RunContext(
+        run_id=RUN_ID,
+        as_of_datetime=datetime(2026, 7, 10, 18, 0, tzinfo=kst),
+        case_id=CASE_ID,
+        stage=STAGE,
+        scope=scope,
+        watchlist_count=8,
+        new_submissions_found=1,
+    )
+    run_log = RunLog(
+        run_id=RUN_ID,
+        mode="replay",
+        case_id=CASE_ID,
+        stage=STAGE,
+        started_at=datetime(2026, 7, 10, 17, 59, tzinfo=kst),
+        finished_at=datetime(2026, 7, 10, 18, 0, tzinfo=kst),
+        run_status=RunStatus.PARTIAL_SUCCESS,
+        watchlist_count=8,
+        new_submissions_found=1,
+        events_processed=1,
+        duplicate_submissions_skipped=0,
+        companies_succeeded=7,
+        companies_partial=1,
+        companies_failed=0,
+        document_ai_fallback_count=1,
+        llm_fallback_count=0,
+        portfolio_metrics_generated=True,
+        analysis_findings_generated=True,
+        warnings=[WarningCode.REQUIRED_ACCOUNT_NOT_FOUND],
+    )
+    narratives = []
+    if extra_sentence is not None:
+        from signaldart.schemas import NarrativeResult, SolarResponse
+
+        run_log = run_log.model_copy(update={"llm_fallback_count": 1})
+        narratives = [
+            NarrativeResult(
+                response=SolarResponse(
+                    headline="검토 보조 설명",
+                    what_changed=[extra_sentence],
+                    why_review=[],
+                    next_checks=[],
+                    limitations=[],
+                    evidence_ids=["EV-F2-RATIO"],
+                ),
+                rendered_text=extra_sentence,
+                source="deterministic_template",
+                fallback_used=True,
+                llm_fallback_count_increment=1,
+            )
+        ]
+    return ReportingBundle(
+        run_context=run_context,
+        results=[result],
+        portfolio_analyses=[portfolio],
+        evidence=evidence,
+        narratives=narratives,
+        run_log=run_log,
+    )
+
+
+def test_header_contracts_and_required_files_are_exact() -> None:
+    assert OUTPUT_FILENAMES == (
+        "daily_review.md",
+        "analysis_findings.md",
+        "portfolio_summary.csv",
+        "signals.csv",
+        "evidence.csv",
+        "run_log.json",
+    )
+    assert PORTFOLIO_HEADERS == (
+        "run_id",
+        "scope",
+        "metric_code",
+        "dimension",
+        "count",
+        "denominator",
+        "rate_pct",
+        "event_ids",
+        "evidence_ids",
+        "notes",
+    )
+    assert SIGNAL_HEADERS == (
+        "run_id",
+        "corp_code",
+        "corp_name",
+        "event_id",
+        "latest_rcept_no",
+        "filing_date",
+        "review_priority",
+        "data_quality",
+        "triggered_signals",
+        "not_evaluated_signals",
+        "warning_codes",
+        "financing_amount_krw",
+        "financing_to_assets_pct",
+        "cb_events_365d",
+        "ocf_status",
+        "debt_ratio_change_pp",
+        "correction_count",
+        "evidence_count",
+        "not_applicable_signals",
+    )
+    assert EVIDENCE_HEADERS == (
+        "evidence_id",
+        "run_id",
+        "corp_code",
+        "event_id",
+        "claim_code",
+        "source_type",
+        "source_rcept_no",
+        "field_or_account",
+        "raw_value",
+        "normalized_value",
+        "unit",
+        "formula",
+        "result",
+        "source_location",
+        "confidence",
+        "parent_evidence_ids",
+    )
+
+
+def test_output_manifest_requires_exact_safe_names_and_hashes(tmp_path: Path) -> None:
+    digest = "a" * 64
+    valid = OutputManifest(
+        root=str(tmp_path),
+        files=list(OUTPUT_FILENAMES),
+        sha256_by_name={name: digest for name in OUTPUT_FILENAMES},
+    )
+
+    assert valid.path("signals.csv") == tmp_path / "signals.csv"
+    moved = valid.with_root(tmp_path / "final")
+    assert moved.root == str(tmp_path / "final")
+    assert moved.sha256_by_name == valid.sha256_by_name
+
+    invalid_file_sets = (
+        list(OUTPUT_FILENAMES[:-1]),
+        [*OUTPUT_FILENAMES, "extra.txt"],
+        [*OUTPUT_FILENAMES[:-1], "../run_log.json"],
+        [*OUTPUT_FILENAMES[:-1], "nested/run_log.json"],
+        [*OUTPUT_FILENAMES[:-1], "signals.csv"],
+    )
+    for files in invalid_file_sets:
+        with pytest.raises(ValidationError):
+            OutputManifest(
+                root=str(tmp_path),
+                files=files,
+                sha256_by_name={name: digest for name in files},
+            )
+    with pytest.raises(ValidationError):
+        OutputManifest(
+            root=str(tmp_path),
+            files=list(OUTPUT_FILENAMES),
+            sha256_by_name={name: "NOT-A-SHA" for name in OUTPUT_FILENAMES},
+        )
+
+
+def test_reporting_bundle_validates_cross_record_coherence() -> None:
+    bundle = reporting_bundle_factory()
+    assert validate_reporting_bundle(bundle) is bundle
+
+    cross_run = bundle.model_copy(
+        update={"run_log": bundle.run_log.model_copy(update={"run_id": "another-run"})}
+    )
+    with pytest.raises(OutputValidationError, match="run_id"):
+        validate_reporting_bundle(cross_run)
+
+    cross_case = bundle.model_copy(
+        update={"run_log": bundle.run_log.model_copy(update={"case_id": "another-case"})}
+    )
+    with pytest.raises(OutputValidationError, match="case_id"):
+        validate_reporting_bundle(cross_case)
+
+    cross_stage_evidence = bundle.model_copy(
+        update={
+            "evidence": [
+                bundle.evidence[0].model_copy(update={"stage": "T1"}),
+                *bundle.evidence[1:],
+            ]
+        }
+    )
+    with pytest.raises(OutputValidationError, match="stage"):
+        validate_reporting_bundle(cross_stage_evidence)
+
+
+def test_triggered_signal_result_and_metric_evidence_ids_must_resolve() -> None:
+    bundle = reporting_bundle_factory()
+    result_missing = bundle.results[0].model_copy(
+        update={"evidence_ids": [*bundle.results[0].evidence_ids, "EV-MISSING"]}
+    )
+    with pytest.raises(OutputValidationError, match="EV-MISSING"):
+        validate_reporting_bundle(bundle.model_copy(update={"results": [result_missing]}))
+
+    signals = list(bundle.results[0].signals)
+    signals[0] = signals[0].model_copy(update={"evidence_ids": ["EV-MISSING"]})
+    with pytest.raises(OutputValidationError, match="EV-MISSING"):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "results": [
+                        bundle.results[0].model_copy(update={"signals": signals})
+                    ]
+                }
+            )
+        )
+
+    portfolio = bundle.portfolio_analyses[0]
+    metrics = list(portfolio.metrics)
+    metrics[0] = metrics[0].model_copy(update={"evidence_ids": ["EV-MISSING"]})
+    with pytest.raises(OutputValidationError, match="EV-MISSING"):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "portfolio_analyses": [
+                        portfolio.model_copy(update={"metrics": metrics})
+                    ]
+                }
+            )
+        )
+
+    metrics = list(portfolio.metrics)
+    metrics[0] = metrics[0].model_copy(update={"event_ids": ["event-missing"]})
+    with pytest.raises(OutputValidationError, match="event-missing"):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "portfolio_analyses": [
+                        portfolio.model_copy(update={"metrics": metrics})
+                    ]
+                }
+            )
+        )
+
+
+def test_evidence_ids_are_unique_and_parent_graph_resolves_without_cycles() -> None:
+    bundle = reporting_bundle_factory()
+    duplicate = [*bundle.evidence, bundle.evidence[0]]
+    with pytest.raises(OutputValidationError, match="duplicate"):
+        validate_reporting_bundle(bundle.model_copy(update={"evidence": duplicate}))
+
+    unresolved = list(bundle.evidence)
+    unresolved[-1] = unresolved[-1].model_copy(
+        update={"parent_evidence_ids": ["EV-MISSING"]}
+    )
+    with pytest.raises(OutputValidationError, match="EV-MISSING"):
+        validate_reporting_bundle(bundle.model_copy(update={"evidence": unresolved}))
+
+    cyclic = list(bundle.evidence)
+    submission_index = next(
+        index
+        for index, record in enumerate(cyclic)
+        if record.evidence_id == "EV-SUBMISSION"
+    )
+    f5_index = next(
+        index for index, record in enumerate(cyclic) if record.evidence_id == "EV-F5"
+    )
+    cyclic[submission_index] = cyclic[submission_index].model_copy(
+        update={
+            "evidence_phase": "calculation",
+            "formula": "cycle",
+            "parent_evidence_ids": ["EV-F5"],
+        }
+    )
+    cyclic[f5_index] = cyclic[f5_index].model_copy(
+        update={"parent_evidence_ids": ["EV-SUBMISSION"]}
+    )
+    with pytest.raises(OutputValidationError, match="cycle"):
+        validate_reporting_bundle(bundle.model_copy(update={"evidence": cyclic}))
+
+
+def test_scope_separation_rejects_mixing_but_allows_two_separate_analyses() -> None:
+    bundle = reporting_bundle_factory()
+    cross_scope_result = bundle.results[0].model_copy(update={"scope": AnalysisScope.PILOT})
+    with pytest.raises(OutputValidationError, match="scope"):
+        validate_reporting_bundle(
+            bundle.model_copy(update={"results": [cross_scope_result]})
+        )
+
+    watchlist = bundle.portfolio_analyses[0]
+    pilot_metrics = [
+        metric.model_copy(update={"scope": AnalysisScope.PILOT})
+        for metric in watchlist.metrics
+    ]
+    pilot = watchlist.model_copy(
+        update={"scope": AnalysisScope.PILOT, "metrics": pilot_metrics}
+    )
+    both = bundle.model_copy(update={"portfolio_analyses": [pilot, watchlist]})
+    assert validate_reporting_bundle(both) is both
+
+    with pytest.raises(OutputValidationError, match="duplicate scope"):
+        validate_reporting_bundle(
+            bundle.model_copy(update={"portfolio_analyses": [watchlist, watchlist]})
+        )
+
+
+def test_portfolio_summary_fields_must_match_metric_rows() -> None:
+    bundle = reporting_bundle_factory()
+    analysis = bundle.portfolio_analyses[0].model_copy(update={"event_count": 99})
+
+    with pytest.raises(OutputValidationError, match="event_count"):
+        validate_reporting_bundle(
+            bundle.model_copy(update={"portfolio_analyses": [analysis]})
+        )
+
+
+def test_narrative_fallback_count_and_event_provenance_must_match_run() -> None:
+    bundle = reporting_bundle_factory(extra_sentence="확인된 비율은 15.0%입니다.")
+    assert validate_reporting_bundle(bundle) is bundle
+
+    with pytest.raises(OutputValidationError, match="llm_fallback_count"):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "run_log": bundle.run_log.model_copy(
+                        update={"llm_fallback_count": 0}
+                    )
+                }
+            )
+        )
+
+    evidence = list(bundle.evidence)
+    ratio_index = next(
+        index
+        for index, record in enumerate(evidence)
+        if record.evidence_id == "EV-F2-RATIO"
+    )
+    evidence[ratio_index] = evidence[ratio_index].model_copy(
+        update={"event_id": "another-event"}
+    )
+    with pytest.raises(OutputValidationError, match="narrative"):
+        validate_reporting_bundle(bundle.model_copy(update={"evidence": evidence}))
+
+
+def test_scalar_and_list_serialization_are_explicit_and_lossless() -> None:
+    assert pipe_join(["F5", "F1", "F1"]) == "F1|F5"
+    assert pipe_join([]) == ""
+    assert csv_scalar(None) == ""
+    assert csv_scalar(Decimal("15.00")) == "15.00"
+    assert csv_scalar(date(2026, 7, 10)) == "2026-07-10"
+    assert csv_scalar({"z": Decimal("1.20"), "a": date(2026, 1, 2)}) == (
+        '{"a":"2026-01-02","z":"1.20"}'
+    )
+    assert csv_scalar(False) == "false"

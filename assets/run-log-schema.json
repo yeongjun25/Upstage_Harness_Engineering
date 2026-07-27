@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://signaldart.local/schema/run-log-1.0.json",
+  "title": "SignalDART Replay run log",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "mode",
+    "case_id",
+    "stage",
+    "started_at",
+    "finished_at",
+    "run_status",
+    "watchlist_count",
+    "new_submissions_found",
+    "events_processed",
+    "duplicate_submissions_skipped",
+    "companies_succeeded",
+    "companies_partial",
+    "companies_failed",
+    "document_ai_fallback_count",
+    "llm_fallback_count",
+    "portfolio_metrics_generated",
+    "analysis_findings_generated",
+    "warnings",
+    "output_path"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "mode": {
+      "const": "replay"
+    },
+    "case_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stage": {
+      "type": "string",
+      "minLength": 1
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "finished_at": {
+      "oneOf": [
+        {
+          "type": "string",
+          "format": "date-time"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "run_status": {
+      "enum": [
+        "success",
+        "partial_success",
+        "failed"
+      ]
+    },
+    "watchlist_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "new_submissions_found": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "events_processed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "duplicate_submissions_skipped": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "companies_succeeded": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "companies_partial": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "companies_failed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "document_ai_fallback_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "llm_fallback_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "portfolio_metrics_generated": {
+      "type": "boolean"
+    },
+    "analysis_findings_generated": {
+      "type": "boolean"
+    },
+    "warnings": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string"
+      }
+    },
+    "output_path": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

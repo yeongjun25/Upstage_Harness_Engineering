@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+from jsonschema import validate as validate_json_schema
+
+from signaldart.output_contracts import (
+    EVIDENCE_HEADERS,
+    OUTPUT_FILENAMES,
+    PORTFOLIO_HEADERS,
+    SIGNAL_HEADERS,
+    OutputExistsError,
+    OutputValidationError,
+)
+from signaldart.reporting import validate_outputs, write_outputs
+from signaldart.schemas import RunLog
+from tests.test_output_contracts import RUN_ID, reporting_bundle_factory
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+RUN_LOG_SCHEMA = PROJECT_ROOT / "assets" / "run-log-schema.json"
+
+
+def read_header(path: Path) -> tuple[str, ...]:
+    with path.open("r", encoding="utf-8", newline="") as stream:
+        return tuple(next(csv.reader(stream)))
+
+
+def staging_paths(output_root: Path) -> list[Path]:
+    return list(output_root.glob(f".{RUN_ID}-*")) if output_root.exists() else []
+
+
+def test_output_bundle_contains_exact_six_immediate_regular_files(
+    tmp_path: Path,
+) -> None:
+    output_root = tmp_path / "outputs"
+
+    manifest = write_outputs(reporting_bundle_factory(), output_root)
+
+    final = output_root / RUN_ID
+    assert Path(manifest.root) == final.resolve()
+    assert tuple(manifest.files) == OUTPUT_FILENAMES
+    assert {path.name for path in final.iterdir()} == set(OUTPUT_FILENAMES)
+    assert all(path.is_file() and not path.is_symlink() for path in final.iterdir())
+    assert staging_paths(output_root) == []
+
+
+def test_csv_headers_preserve_exact_original_contract_and_additions(
+    tmp_path: Path,
+) -> None:
+    manifest = write_outputs(reporting_bundle_factory(), tmp_path / "outputs")
+
+    assert read_header(manifest.path("portfolio_summary.csv")) == PORTFOLIO_HEADERS
+    assert read_header(manifest.path("signals.csv")) == SIGNAL_HEADERS
+    assert read_header(manifest.path("evidence.csv")) == EVIDENCE_HEADERS
+
+
+def test_manifest_hashes_cover_reopened_file_bytes(tmp_path: Path) -> None:
+    manifest = write_outputs(reporting_bundle_factory(), tmp_path / "outputs")
+
+    assert set(manifest.sha256_by_name) == set(OUTPUT_FILENAMES)
+    for name in OUTPUT_FILENAMES:
+        assert hashlib.sha256(manifest.path(name).read_bytes()).hexdigest() == (
+            manifest.sha256_by_name[name]
+        )
+
+
+def test_run_log_uses_final_path_and_passes_closed_json_schema(
+    tmp_path: Path,
+) -> None:
+    manifest = write_outputs(reporting_bundle_factory(), tmp_path / "outputs")
+    payload = json.loads(manifest.path("run_log.json").read_text(encoding="utf-8"))
+    schema = json.loads(RUN_LOG_SCHEMA.read_text(encoding="utf-8"))
+
+    validate_json_schema(payload, schema)
+    assert payload["output_path"] == str(Path(manifest.root))
+    assert payload["mode"] == "replay"
+    assert payload["case_id"] == "correction-demo"
+    assert payload["stage"] == "T2"
+    assert payload["document_ai_fallback_count"] == 1
+    assert set(payload) == set(RunLog.model_fields)
+
+
+def test_existing_final_directory_is_never_overwritten_or_deleted(
+    tmp_path: Path,
+) -> None:
+    output_root = tmp_path / "outputs"
+    final = output_root / RUN_ID
+    final.mkdir(parents=True)
+    sentinel = final / "keep-me.txt"
+    sentinel.write_text("original", encoding="utf-8")
+
+    with pytest.raises(OutputExistsError):
+        write_outputs(reporting_bundle_factory(), output_root)
+
+    assert sentinel.read_text(encoding="utf-8") == "original"
+    assert {path.name for path in final.iterdir()} == {"keep-me.txt"}
+    assert staging_paths(output_root) == []
+
+
+@pytest.mark.parametrize("fault_after_file", range(1, 6))
+def test_each_mid_render_fault_leaves_no_final_or_staging_directory(
+    tmp_path: Path,
+    fault_after_file: int,
+) -> None:
+    output_root = tmp_path / "outputs"
+
+    with pytest.raises(OutputValidationError, match="injected"):
+        write_outputs(
+            reporting_bundle_factory(),
+            output_root,
+            _fault_after_file=fault_after_file,
+        )
+
+    assert not (output_root / RUN_ID).exists()
+    assert staging_paths(output_root) == []
+
+
+def test_untraceable_number_rejects_bundle_without_partial_publication(
+    tmp_path: Path,
+) -> None:
+    output_root = tmp_path / "outputs"
+    bundle = reporting_bundle_factory(
+        extra_sentence="근거 없는 비율은 77.7%입니다."
+    )
+
+    with pytest.raises(OutputValidationError, match="77.7"):
+        write_outputs(bundle, output_root)
+
+    assert not (output_root / RUN_ID).exists()
+    assert staging_paths(output_root) == []
+
+
+@pytest.mark.parametrize(
+    "unsafe_run_id",
+    ("../escape", "nested/run", r"nested\\run", ".", "CON", "run:bad"),
+)
+def test_unsafe_run_id_is_rejected_before_path_composition(
+    tmp_path: Path,
+    unsafe_run_id: str,
+) -> None:
+    bundle = reporting_bundle_factory()
+    bundle = bundle.model_copy(
+        update={
+            "run_context": bundle.run_context.model_copy(
+                update={"run_id": unsafe_run_id}
+            ),
+            "run_log": bundle.run_log.model_copy(update={"run_id": unsafe_run_id}),
+            "portfolio_analyses": [
+                analysis.model_copy(
+                    update={
+                        "run_id": unsafe_run_id,
+                        "metrics": [
+                            metric.model_copy(update={"run_id": unsafe_run_id})
+                            for metric in analysis.metrics
+                        ],
+                    }
+                )
+                for analysis in bundle.portfolio_analyses
+            ],
+            "evidence": [
+                record.model_copy(update={"run_id": unsafe_run_id})
+                for record in bundle.evidence
+            ],
+        }
+    )
+
+    with pytest.raises(OutputValidationError, match="run_id"):
+        write_outputs(bundle, tmp_path / "outputs")
+
+    assert not (tmp_path / "escape").exists()
+
+
+def test_reopen_validation_detects_tampering_without_deleting_final(
+    tmp_path: Path,
+) -> None:
+    output_root = tmp_path / "outputs"
+    bundle = reporting_bundle_factory()
+    manifest = write_outputs(bundle, output_root)
+    signals = manifest.path("signals.csv")
+    signals.write_text("bad,header\n", encoding="utf-8")
+
+    with pytest.raises(OutputValidationError):
+        validate_outputs(manifest, bundle)
+
+    assert Path(manifest.root).exists()
+    assert signals.read_text(encoding="utf-8") == "bad,header\n"

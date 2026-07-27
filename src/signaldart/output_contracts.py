@@ -1,0 +1,480 @@
+"""Strict boundary contracts for the six public SignalDART outputs.
+
+The canonical Pydantic models deliberately validate records in isolation.
+This module owns the stronger publication boundary: cross-record provenance,
+scope coherence, safe manifest paths, and stable scalar serialization.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, model_validator
+
+from signaldart.schemas import (
+    AnalysisScope,
+    EvaluationStatus,
+    OutputManifest as SchemaOutputManifest,
+    ReportingBundle,
+)
+
+
+OUTPUT_FILENAMES = (
+    "daily_review.md",
+    "analysis_findings.md",
+    "portfolio_summary.csv",
+    "signals.csv",
+    "evidence.csv",
+    "run_log.json",
+)
+
+PORTFOLIO_HEADERS = (
+    "run_id",
+    "scope",
+    "metric_code",
+    "dimension",
+    "count",
+    "denominator",
+    "rate_pct",
+    "event_ids",
+    "evidence_ids",
+    "notes",
+)
+
+SIGNAL_HEADERS = (
+    "run_id",
+    "corp_code",
+    "corp_name",
+    "event_id",
+    "latest_rcept_no",
+    "filing_date",
+    "review_priority",
+    "data_quality",
+    "triggered_signals",
+    "not_evaluated_signals",
+    "warning_codes",
+    "financing_amount_krw",
+    "financing_to_assets_pct",
+    "cb_events_365d",
+    "ocf_status",
+    "debt_ratio_change_pp",
+    "correction_count",
+    "evidence_count",
+    "not_applicable_signals",
+)
+
+EVIDENCE_HEADERS = (
+    "evidence_id",
+    "run_id",
+    "corp_code",
+    "event_id",
+    "claim_code",
+    "source_type",
+    "source_rcept_no",
+    "field_or_account",
+    "raw_value",
+    "normalized_value",
+    "unit",
+    "formula",
+    "result",
+    "source_location",
+    "confidence",
+    "parent_evidence_ids",
+)
+
+_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
+_PORTFOLIO_SUMMARY_FIELDS = (
+    "submission_count",
+    "event_count",
+    "correction_submission_count",
+    "events_with_correction",
+    "compound_change_event_count",
+)
+
+
+class OutputContractError(ValueError):
+    """Base class for output-boundary failures."""
+
+
+class OutputValidationError(OutputContractError):
+    """A validated carrier cannot safely be published as a report bundle."""
+
+
+class OutputExistsError(OutputContractError):
+    """A run output already exists and must never be overwritten."""
+
+
+def validate_safe_run_id(run_id: str) -> str:
+    """Return a safe, single-component run ID or raise.
+
+    The check is intentionally portable because a Replay bundle may be built on
+    one OS and published on another.
+    """
+
+    if not run_id or run_id in {".", ".."} or run_id != run_id.strip():
+        raise OutputValidationError("run_id must be a non-blank single directory name")
+    if any(character in run_id for character in '\0<>:"/\\|?*'):
+        raise OutputValidationError("run_id must be a safe single directory name")
+    if run_id.endswith((".", " ")):
+        raise OutputValidationError("run_id must not end with a dot or space")
+    if run_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        raise OutputValidationError("run_id uses a reserved directory name")
+    return run_id
+
+
+class OutputManifest(SchemaOutputManifest):
+    """Validated manifest with path helpers needed by the publication API."""
+
+    @model_validator(mode="after")
+    def validate_exact_files_and_hashes(self) -> "OutputManifest":
+        if tuple(self.files) != OUTPUT_FILENAMES:
+            raise ValueError("manifest files must be the exact six output names in order")
+        if set(self.sha256_by_name) != set(OUTPUT_FILENAMES):
+            raise ValueError("manifest hashes must cover the exact six output names")
+        for name, digest in self.sha256_by_name.items():
+            if Path(name).name != name or "/" in name or "\\" in name:
+                raise ValueError("manifest names must be safe relative file names")
+            if not _SHA256_PATTERN.fullmatch(digest):
+                raise ValueError(f"manifest SHA-256 is invalid for {name}")
+        if not self.root or "\0" in self.root:
+            raise ValueError("manifest root must be non-blank")
+        return self
+
+    def path(self, name: str) -> Path:
+        """Resolve one declared output without accepting an arbitrary path."""
+
+        if name not in OUTPUT_FILENAMES:
+            raise OutputValidationError(f"undeclared output name: {name}")
+        return Path(self.root) / name
+
+    def with_root(self, root: str | Path) -> "OutputManifest":
+        """Return the same immutable manifest rooted at its promoted directory."""
+
+        return OutputManifest(
+            root=str(root),
+            files=list(self.files),
+            sha256_by_name=dict(self.sha256_by_name),
+        )
+
+
+def _plain_decimal(value: Decimal) -> str:
+    if not value.is_finite():
+        raise OutputValidationError("non-finite Decimal cannot be serialized")
+    return format(value, "f")
+
+
+def _json_ready(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise OutputValidationError("non-finite float cannot be serialized")
+        return value
+    if isinstance(value, Decimal):
+        return _plain_decimal(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return _json_ready(value.value)
+    if isinstance(value, BaseModel):
+        return _json_ready(value.model_dump(mode="python"))
+    if isinstance(value, dict):
+        return {
+            str(key): _json_ready(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(item) for item in value]
+    raise OutputValidationError(
+        f"unsupported output value type: {type(value).__name__}"
+    )
+
+
+def canonical_json(value: Any, *, indent: int | None = None) -> str:
+    """Serialize supported values without lossy float/Decimal coercion."""
+
+    return json.dumps(
+        _json_ready(value),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":") if indent is None else None,
+        indent=indent,
+        allow_nan=False,
+    )
+
+
+def csv_scalar(value: Any) -> str:
+    """Serialize one CSV cell while preserving null as an empty cell."""
+
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, Decimal):
+        return _plain_decimal(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return csv_scalar(value.value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise OutputValidationError("non-finite float cannot be serialized")
+        return json.dumps(value, allow_nan=False)
+    if isinstance(value, (dict, list, tuple, BaseModel)):
+        return canonical_json(value)
+    raise OutputValidationError(
+        f"unsupported CSV value type: {type(value).__name__}"
+    )
+
+
+def pipe_join(values: list[Any] | tuple[Any, ...]) -> str:
+    """Serialize a set-like output list in deterministic order."""
+
+    rendered = {csv_scalar(value) for value in values}
+    rendered.discard("")
+    return "|".join(sorted(rendered))
+
+
+def _require_references(
+    *,
+    owner: str,
+    references: list[str],
+    known_evidence_ids: set[str],
+) -> None:
+    missing = sorted(set(references) - known_evidence_ids)
+    if missing:
+        raise OutputValidationError(
+            f"{owner} references unknown evidence IDs: {', '.join(missing)}"
+        )
+
+
+def _validate_parent_graph(bundle: ReportingBundle) -> None:
+    evidence_by_id = {record.evidence_id: record for record in bundle.evidence}
+    known = set(evidence_by_id)
+    for record in bundle.evidence:
+        _require_references(
+            owner=f"evidence {record.evidence_id}",
+            references=record.parent_evidence_ids,
+            known_evidence_ids=known,
+        )
+        if len(record.parent_evidence_ids) != len(set(record.parent_evidence_ids)):
+            raise OutputValidationError(
+                f"evidence {record.evidence_id} has duplicate parent evidence IDs"
+            )
+
+    state: dict[str, int] = {}
+
+    def visit(evidence_id: str, trail: tuple[str, ...]) -> None:
+        status = state.get(evidence_id, 0)
+        if status == 1:
+            cycle = " -> ".join((*trail, evidence_id))
+            raise OutputValidationError(f"evidence parent cycle detected: {cycle}")
+        if status == 2:
+            return
+        state[evidence_id] = 1
+        for parent_id in evidence_by_id[evidence_id].parent_evidence_ids:
+            visit(parent_id, (*trail, evidence_id))
+        state[evidence_id] = 2
+
+    for evidence_id in sorted(evidence_by_id):
+        visit(evidence_id, ())
+
+
+def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
+    """Validate cross-record invariants required before any rendering."""
+
+    context = bundle.run_context
+    run_log = bundle.run_log
+    validate_safe_run_id(context.run_id)
+
+    for field in ("run_id", "case_id", "stage", "watchlist_count", "new_submissions_found"):
+        if getattr(context, field) != getattr(run_log, field):
+            raise OutputValidationError(
+                f"run_context and run_log {field} must match"
+            )
+    if (
+        context.as_of_datetime.tzinfo is None
+        or context.as_of_datetime.utcoffset() is None
+    ):
+        raise OutputValidationError("run_context as_of_datetime must be timezone-aware")
+    if run_log.started_at.tzinfo is None or run_log.started_at.utcoffset() is None:
+        raise OutputValidationError("run_log started_at must be timezone-aware")
+    if run_log.finished_at is not None:
+        if (
+            run_log.finished_at.tzinfo is None
+            or run_log.finished_at.utcoffset() is None
+        ):
+            raise OutputValidationError("run_log finished_at must be timezone-aware")
+        if run_log.finished_at < run_log.started_at:
+            raise OutputValidationError("run_log finished_at cannot precede started_at")
+
+    evidence_ids = [record.evidence_id for record in bundle.evidence]
+    if len(evidence_ids) != len(set(evidence_ids)):
+        raise OutputValidationError("duplicate evidence_id in reporting bundle")
+    known_evidence_ids = set(evidence_ids)
+
+    for record in bundle.evidence:
+        if record.run_id != context.run_id:
+            raise OutputValidationError(
+                f"evidence {record.evidence_id} run_id does not match run context"
+            )
+        if record.stage is not None and record.stage != context.stage:
+            raise OutputValidationError(
+                f"evidence {record.evidence_id} stage does not match run context"
+            )
+    _validate_parent_graph(bundle)
+
+    result_event_ids = [result.event_id for result in bundle.results]
+    if len(result_event_ids) != len(set(result_event_ids)):
+        raise OutputValidationError("duplicate event_id in analysis results")
+    for result in bundle.results:
+        if result.scope is not context.scope:
+            raise OutputValidationError(
+                f"result {result.event_id} scope does not match run context"
+            )
+        _require_references(
+            owner=f"result {result.event_id}",
+            references=result.evidence_ids,
+            known_evidence_ids=known_evidence_ids,
+        )
+        for signal in result.signals:
+            if signal.evaluation_status is EvaluationStatus.TRIGGERED:
+                _require_references(
+                    owner=f"result {result.event_id} triggered signal {signal.code}",
+                    references=signal.evidence_ids,
+                    known_evidence_ids=known_evidence_ids,
+                )
+
+    if not bundle.portfolio_analyses:
+        raise OutputValidationError("at least one portfolio analysis is required")
+    if len(bundle.portfolio_analyses) > len(AnalysisScope):
+        raise OutputValidationError("at most one analysis per scope is allowed")
+    scopes = [analysis.scope for analysis in bundle.portfolio_analyses]
+    if len(scopes) != len(set(scopes)):
+        raise OutputValidationError("portfolio analyses contain duplicate scope")
+    if context.scope not in scopes:
+        raise OutputValidationError(
+            "portfolio analyses must include the current run scope"
+        )
+    known_event_ids = set(result_event_ids) | {
+        record.event_id
+        for record in bundle.evidence
+        if record.event_id is not None
+    }
+    for analysis in bundle.portfolio_analyses:
+        if analysis.run_id != context.run_id:
+            raise OutputValidationError(
+                f"portfolio analysis {analysis.scope.value} run_id does not match"
+            )
+        if (
+            len(analysis.representative_event_ids) > 3
+            or len(analysis.representative_event_ids)
+            != len(set(analysis.representative_event_ids))
+        ):
+            raise OutputValidationError(
+                f"portfolio analysis {analysis.scope.value} must have at most "
+                "three unique representative events"
+            )
+        known_analysis_events = known_event_ids
+        unknown_representatives = sorted(
+            set(analysis.representative_event_ids) - known_analysis_events
+        )
+        if unknown_representatives:
+            raise OutputValidationError(
+                f"portfolio analysis {analysis.scope.value} has unknown "
+                "representative events: "
+                + ", ".join(unknown_representatives)
+            )
+        metric_by_code = {
+            metric.metric_code: metric for metric in analysis.metrics
+        }
+        for field in _PORTFOLIO_SUMMARY_FIELDS:
+            summary_value = getattr(analysis, field)
+            if summary_value is None:
+                continue
+            metric = metric_by_code.get(field)
+            if metric is None or metric.count != summary_value:
+                raise OutputValidationError(
+                    f"portfolio analysis {analysis.scope.value} field {field} "
+                    "must match its metric count"
+                )
+        for metric in analysis.metrics:
+            unknown_events = sorted(set(metric.event_ids) - known_event_ids)
+            if unknown_events:
+                raise OutputValidationError(
+                    f"portfolio metric {analysis.scope.value}/"
+                    f"{metric.metric_code} references unknown events: "
+                    + ", ".join(unknown_events)
+                )
+            _require_references(
+                owner=f"portfolio metric {analysis.scope.value}/{metric.metric_code}",
+                references=metric.evidence_ids,
+                known_evidence_ids=known_evidence_ids,
+            )
+
+    fallback_count = sum(
+        narrative.llm_fallback_count_increment for narrative in bundle.narratives
+    )
+    if fallback_count != run_log.llm_fallback_count:
+        raise OutputValidationError(
+            "run_log llm_fallback_count must equal narrative fallback increments"
+        )
+    current_event_ids = set(result_event_ids)
+    for index, narrative in enumerate(bundle.narratives):
+        _require_references(
+            owner=f"narrative {index}",
+            references=narrative.response.evidence_ids,
+            known_evidence_ids=known_evidence_ids,
+        )
+        narrative_event_ids = {
+            record.event_id
+            for record in bundle.evidence
+            if record.evidence_id in narrative.response.evidence_ids
+            and record.event_id is not None
+        }
+        if not narrative_event_ids.issubset(current_event_ids):
+            raise OutputValidationError(
+                f"narrative {index} references an event outside the current scope"
+            )
+
+    return bundle
+
+
+__all__ = [
+    "EVIDENCE_HEADERS",
+    "OUTPUT_FILENAMES",
+    "PORTFOLIO_HEADERS",
+    "SIGNAL_HEADERS",
+    "OutputContractError",
+    "OutputExistsError",
+    "OutputManifest",
+    "OutputValidationError",
+    "canonical_json",
+    "csv_scalar",
+    "pipe_join",
+    "validate_reporting_bundle",
+    "validate_safe_run_id",
+]
