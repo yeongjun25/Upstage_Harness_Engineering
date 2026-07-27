@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "disclosure": {
+    "submission_id": "20260710000002",
+    "corp_code": "00126380",
+    "corp_name": "Example Corp",
+    "receipt_date": "2026-07-10",
+    "raw_report_name": "[기재정정]전환사채권발행결정",
+    "normalized_type": "CB_ISSUANCE_DECISION",
+    "is_correction": true,
+    "correction_kind": "content_correction"
+  },
+  "event": {
+    "event_id": "evt-001",
+    "corp_code": "00126380",
+    "original_submission_id": "20260710000001",
+    "latest_submission_id": "20260710000002",
+    "submission_ids": ["20260710000001", "20260710000002"],
+    "correction_count": 1,
+    "status": "ACTIVE",
+    "latest_snapshot": {
+      "submission_id": "20260710000002",
+      "corp_code": "00126380",
+      "receipt_date": "2026-07-10",
+      "amount_krw": 10000000000,
+      "coupon_rate_pct": "1.25",
+      "use_of_proceeds": {"operating_krw": 0, "other_krw": null},
+      "field_presence": {"use_of_proceeds.other_krw": true},
+      "status": "ACTIVE"
+    },
+    "snapshot_history": [
+      {
+        "submission_id": "20260710000001",
+        "corp_code": "00126380",
+        "receipt_date": "2026-07-09",
+        "amount_krw": 9000000000,
+        "status": "ACTIVE"
+      },
+      {
+        "submission_id": "20260710000002",
+        "corp_code": "00126380",
+        "receipt_date": "2026-07-10",
+        "amount_krw": 10000000000,
+        "coupon_rate_pct": "1.25",
+        "use_of_proceeds": {"operating_krw": 0, "other_krw": null},
+        "field_presence": {"use_of_proceeds.other_krw": true},
+        "status": "ACTIVE"
+      }
+    ]
+  },
+  "financial_snapshot": null,
+  "recent_events": []
+}

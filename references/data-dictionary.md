@@ -1,0 +1,30 @@
+# SignalDART canonical data dictionary
+
+`signaldart.schemas` is the only collection-to-analysis contract. All records
+are immutable Pydantic v2 models, reject unknown fields, and serialise with
+`schema_version: "1.0"`. Generate D1–D4 with those public names; adapt raw
+OpenDART payloads at the ingestion boundary before constructing a model.
+
+Use [valid_analysis_input.json](../tests/fixtures/valid_analysis_input.json) as
+a complete D1 + D3/D2-history handoff example. The contract test suite validates
+that fixture; run `python -m pytest tests/test_models.py -q` from the repository
+root (or install the project with `python -m pip install -e .` before importing
+the package in a separate script).
+
+For D2 CB terms, monetary fields are non-negative integers or `null`.
+`field_presence` records whether a dotted field path was supplied, so `0`,
+`null`, and an absent field remain distinct. Put provenance in `sources`, using
+the same canonical dotted paths (for example `use_of_proceeds.operating_krw`).
+Dates are ISO `YYYY-MM-DD` strings and decimals are JSON strings.
+
+## Legacy/output name compatibility
+
+| Canonical field | Compatibility meaning |
+| --- | --- |
+| `submission_id` | raw OpenDART `rcept_no` |
+| `latest_submission_id` | `signals.csv` `latest_rcept_no` |
+| `source_submission_id` | `evidence.csv` `source_rcept_no` |
+| `financial_submission_id` | original `financial_rcept_no` concept |
+| `processed_submission_ids` | original `processed_rcept_nos` concept |
+| `status` | original `current_status` concept |
+| `maturity_and_options` | original `maturity_or_option` dimension |
