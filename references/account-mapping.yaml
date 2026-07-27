@@ -1,0 +1,15 @@
+assets:
+  verified_account_ids: []
+  fallback_names: [자산총계, 총자산]
+liabilities:
+  verified_account_ids: []
+  fallback_names: [부채총계, 총부채]
+equity:
+  verified_account_ids: []
+  fallback_names: [자본총계, "자본총계(지배기업소유주지분 포함)"]
+operating_cash_flow:
+  verified_account_ids: []
+  fallback_names: [영업활동현금흐름, 영업활동으로 인한 현금흐름]
+cash_and_cash_equivalents:
+  verified_account_ids: []
+  fallback_names: [현금및현금성자산]
