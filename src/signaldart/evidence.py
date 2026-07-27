@@ -72,6 +72,7 @@ class EvidenceBuilder:
     def add_calculation(
         self, draft: EvidenceDraft, source_ids: tuple[str, ...]
     ) -> EvidenceRecord:
+        source_ids = tuple(sorted(set(source_ids)))
         invalid = tuple(
             evidence_id
             for evidence_id in source_ids
@@ -93,6 +94,10 @@ class EvidenceBuilder:
         evidence_phase: str,
         parent_evidence_ids: tuple[str, ...],
     ) -> EvidenceRecord:
+        if draft.run_id != self.run_id:
+            raise ValueError(
+                f"EvidenceDraft run_id {draft.run_id!r} does not match builder run_id {self.run_id!r}"
+            )
         key = draft.canonical_key()
         payload = _canonical_payload(key)
         evidence_id = make_evidence_id(key)
@@ -150,23 +155,22 @@ def _snapshot_drafts(context: AnalysisContext) -> list[EvidenceDraft]:
     if context.previous_snapshot is not None:
         versions = (("BEFORE", context.previous_snapshot),) + versions
     for side, snapshot in versions:
-        for field_path in sorted(path for path, present in snapshot.field_presence.items() if present):
-            source_location = snapshot.sources.get(field_path)
+        for field_path in sorted(snapshot.sources):
+            source_location = snapshot.sources[field_path]
+            normalized_value = _nested_value(snapshot, field_path)
+            if normalized_value in (None, {}):
+                continue
             draft = EvidenceDraft(
                 run_id=context.run_id,
                 corp_code=snapshot.corp_code,
                 event_id=context.event.event_id,
                 submission_id=snapshot.submission_id,
                 claim_code=f"F5_{side}:{field_path}",
-                source_type=(source_location.source_type if source_location else "cb_snapshot"),
-                source_submission_id=(
-                    source_location.source_submission_id
-                    if source_location
-                    else snapshot.submission_id
-                ),
+                source_type=source_location.source_type,
+                source_submission_id=source_location.source_submission_id,
                 field_or_account=field_path,
                 raw_value=snapshot.raw_values.get(field_path),
-                normalized_value=_nested_value(snapshot, field_path),
+                normalized_value=normalized_value,
                 unit="KRW" if field_path.endswith("_krw") else None,
                 source_location=source_location,
             )
@@ -275,12 +279,16 @@ def _record_closure(
 def _has_calculation(
     records: list[EvidenceRecord], claim_code: str, required_parent_claims: set[str]
 ) -> bool:
+    records_by_id = {record.evidence_id: record for record in records}
     for record in records:
         if record.evidence_phase != "calculation" or record.claim_code != claim_code:
             continue
-        parents = {parent.claim_code for parent in records if parent.evidence_id in record.parent_evidence_ids}
+        parents = _direct_source_parents(record, records_by_id)
+        if parents is None:
+            continue
+        parent_claims = {parent.claim_code for parent in parents}
         if (
-            required_parent_claims.issubset(parents)
+            required_parent_claims.issubset(parent_claims)
             and record.formula is not None
             and record.result is not None
         ):
@@ -288,18 +296,45 @@ def _has_calculation(
     return False
 
 
+def _direct_source_parents(
+    record: EvidenceRecord, records_by_id: dict[str, EvidenceRecord]
+) -> list[EvidenceRecord] | None:
+    if not record.parent_evidence_ids:
+        return None
+    parents: list[EvidenceRecord] = []
+    for evidence_id in record.parent_evidence_ids:
+        parent = records_by_id.get(evidence_id)
+        if parent is None or parent.evidence_phase != "source":
+            return None
+        parents.append(parent)
+    return parents
+
+
 def _f1_complete(records: list[EvidenceRecord]) -> bool:
-    events = [record for record in records if record.claim_code == "F1_EVENT"]
-    if not events or len({record.event_id for record in events}) != len(events):
+    events = [
+        record
+        for record in records
+        if record.evidence_phase == "source" and record.claim_code == "F1_EVENT"
+    ]
+    if len(events) < 2 or len({record.event_id for record in events}) != len(events):
         return False
     if any(not isinstance(record.normalized_value, date) for record in events):
         return False
-    if not _has_calculation(records, "F1_COUNT", {"F1_EVENT"}):
-        return False
+    records_by_id = {record.evidence_id: record for record in records}
+    event_ids = {record.evidence_id for record in events}
     for record in records:
-        if record.evidence_phase == "calculation" and record.claim_code == "F1_COUNT":
-            if record.result == len(events):
-                return True
+        if record.evidence_phase != "calculation" or record.claim_code != "F1_COUNT":
+            continue
+        parents = _direct_source_parents(record, records_by_id)
+        if parents is None:
+            continue
+        if (
+            {parent.evidence_id for parent in parents} == event_ids
+            and all(parent.claim_code == "F1_EVENT" for parent in parents)
+            and record.formula is not None
+            and record.result == len(events)
+        ):
+            return True
     return False
 
 
@@ -323,15 +358,34 @@ def _signal_has_coverage(signal_code: str, records: list[EvidenceRecord]) -> boo
             and _has_calculation(records, "F4_DELTA_PP", sources)
         )
     if signal_code == "F5":
+        records_by_id = {record.evidence_id: record for record in records}
         for record in records:
             if record.evidence_phase != "calculation" or record.claim_code != "F5_DIFF":
                 continue
-            parent_claims = {
-                parent.claim_code for parent in records if parent.evidence_id in record.parent_evidence_ids
-            }
-            if any(claim.startswith("F5_BEFORE:") for claim in parent_claims) and any(
-                claim.startswith("F5_AFTER:") for claim in parent_claims
-            ) and record.formula is not None and record.result is not None:
+            field = record.field_or_account
+            if field is None:
+                continue
+            parents = _direct_source_parents(record, records_by_id)
+            if parents is None:
+                continue
+            before_claim = f"F5_BEFORE:{field}"
+            after_claim = f"F5_AFTER:{field}"
+            before = [
+                parent
+                for parent in parents
+                if parent.claim_code == before_claim and parent.field_or_account == field
+            ]
+            after = [
+                parent
+                for parent in parents
+                if parent.claim_code == after_claim and parent.field_or_account == field
+            ]
+            if (
+                before
+                and after
+                and record.formula is not None
+                and record.result is not None
+            ):
                 return True
         return False
     return False
@@ -361,8 +415,33 @@ def validate_portfolio_metric_evidence_coverage(
     event_ids = metric.event_ids
     if event_ids != sorted(set(event_ids)):
         return [WarningCode.EVIDENCE_COVERAGE_MISSING]
+    if event_ids and not metric.evidence_ids:
+        return [WarningCode.EVIDENCE_COVERAGE_MISSING]
     if any(evidence_id not in records_by_id for evidence_id in metric.evidence_ids):
         return [WarningCode.EVIDENCE_COVERAGE_MISSING]
-    if metric.evidence_ids and not _record_closure(metric.evidence_ids, records_by_id):
+    closure = _record_closure(metric.evidence_ids, records_by_id)
+    if metric.evidence_ids and not closure:
         return [WarningCode.EVIDENCE_COVERAGE_MISSING]
+    if event_ids:
+        if any(record.run_id != metric.run_id for record in closure):
+            return [WarningCode.EVIDENCE_COVERAGE_MISSING]
+        calculations = [
+            record for record in closure if record.evidence_phase == "calculation"
+        ]
+        if not calculations:
+            return [WarningCode.EVIDENCE_COVERAGE_MISSING]
+        supported_events: set[str] = set()
+        for calculation in calculations:
+            parents = _direct_source_parents(calculation, records_by_id)
+            if (
+                parents is None
+                or calculation.formula is None
+                or calculation.result is None
+            ):
+                return [WarningCode.EVIDENCE_COVERAGE_MISSING]
+            supported_events.update(
+                parent.event_id for parent in parents if parent.event_id is not None
+            )
+        if not set(event_ids).issubset(supported_events):
+            return [WarningCode.EVIDENCE_COVERAGE_MISSING]
     return []
