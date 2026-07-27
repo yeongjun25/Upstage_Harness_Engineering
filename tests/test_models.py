@@ -1312,6 +1312,7 @@ def test_replay_manifest_rejects_duplicate_nonmonotonic_or_shrinking_stages() ->
         "stage",
         "invisible_disclosure",
         "invisible_snapshot",
+        "future_disclosure",
         "future_history",
         "future_financial",
     ],
@@ -1332,6 +1333,9 @@ def test_replay_bundle_rejects_context_mismatch_and_future_or_invisible_records(
         payload["cb_records"][0]["submission_id"] = "20990101000002"
         for source in payload["cb_records"][0]["sources"].values():
             source["source_submission_id"] = "20990101000002"
+    elif mutation == "future_disclosure":
+        payload["disclosures"][1]["receipt_date"] = date(2026, 7, 11)
+        payload["cb_records"][1]["receipt_date"] = date(2026, 7, 11)
     elif mutation == "future_history":
         payload["history_events"] = [
             event_factory(

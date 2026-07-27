@@ -1,8 +1,13 @@
 """Secure, cutoff-aware loader for immutable SignalDART Replay cases.
 
-Only this ingestion boundary sees raw OpenDART ``rcept_no`` keys.  Runtime
-files are verified before parsing, stage visibility is exact for target
-disclosures/CB snapshots, and human-authored ``expected.yaml`` is never opened.
+Only this ingestion boundary sees raw OpenDART ``rcept_no`` keys. Core JSON is
+parsed from the exact in-memory bytes that passed its checksum. Immutable
+financial-row/document files and cache records already present when a case is
+loaded form a closed manifest set; the canonical bundle can expose their
+case-local paths, but consumers must not discover undeclared files. Mutable
+runtime cache state therefore belongs outside that pre-seeded fixture boundary.
+Stage visibility is exact for target disclosures/CB snapshots, and
+human-authored ``expected.yaml`` is never opened.
 """
 
 from __future__ import annotations
@@ -10,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -51,6 +57,8 @@ _REQUIRED_RUNTIME_FILES = frozenset(
         "history_events.json",
     }
 )
+_ARTIFACT_ROOTS = ("financial_rows", "documents", "ai_cache")
+_AI_CACHE_NAMESPACES = frozenset({"document_ai", "solar"})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -73,6 +81,14 @@ class RawReplayPayloads:
     history_events: tuple[dict[str, Any], ...]
 
 
+@dataclass(frozen=True)
+class VerifiedRuntimeFile:
+    """One case-local path and the immutable bytes that passed its checksum."""
+
+    path: Path
+    data: bytes
+
+
 def load_replay_case(
     cases_root: Path, case_id: str, stage_name: str
 ) -> ReplayBundle:
@@ -89,8 +105,13 @@ def load_replay_case(
     if stage is None:
         raise ReplayCaseError(f"unknown stage: {stage_name}")
 
-    verified_paths = verify_manifest_checksums(case_dir, manifest.files)
-    payloads = _load_raw_case_files(verified_paths)
+    verified_files = _read_verified_manifest_files(case_dir, manifest.files)
+    payloads = _load_raw_case_files(verified_files)
+    _validate_runtime_artifact_closure(
+        case_dir,
+        verified_files,
+        payloads.financials,
+    )
     disclosures, snapshots = _normalize_visible_submissions(payloads, stage)
     financial_candidates = _normalize_stage_financials(payloads.financials, stage)
     history_events = _normalize_history_events(payloads.history_events)
@@ -118,32 +139,47 @@ def verify_manifest_checksums(
     case_dir: Path, files: Sequence[ManifestFile]
 ) -> dict[str, Path]:
     """Validate safe manifest file paths and exact SHA-256 bytes before parsing."""
+    return {
+        name: verified.path
+        for name, verified in _read_verified_manifest_files(case_dir, files).items()
+    }
+
+
+def _read_verified_manifest_files(
+    case_dir: Path,
+    files: Sequence[ManifestFile],
+) -> dict[str, VerifiedRuntimeFile]:
+    """Read each declared file once and retain only checksum-verified bytes."""
     if not files:
         raise FixtureIntegrityError("manifest has no runtime files")
 
-    verified: dict[str, Path] = {}
+    verified: dict[str, VerifiedRuntimeFile] = {}
     for item in files:
         relative = _validate_manifest_path(item.path)
         canonical_name = relative.as_posix()
-        if canonical_name == "expected.yaml":
-            raise FixtureIntegrityError(
-                "expected.yaml cannot be a runtime manifest file"
-            )
         if canonical_name in verified:
             raise FixtureIntegrityError(
                 f"duplicate manifest path: {canonical_name}"
             )
+        _require_supported_runtime_path(relative)
         if _SHA256.fullmatch(item.sha256) is None:
             raise FixtureIntegrityError(
                 f"invalid lowercase sha256 for manifest path: {canonical_name}"
             )
         target = _resolve_manifest_file(case_dir, relative)
-        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        _reject_expected_file_identity(case_dir, target)
+        try:
+            data = target.read_bytes()
+        except OSError as error:
+            raise FixtureIntegrityError(
+                f"could not read manifest file: {canonical_name}"
+            ) from error
+        digest = hashlib.sha256(data).hexdigest()
         if digest != item.sha256:
             raise FixtureIntegrityError(
                 f"checksum mismatch for manifest path: {canonical_name}"
             )
-        verified[canonical_name] = target
+        verified[canonical_name] = VerifiedRuntimeFile(path=target, data=data)
 
     missing = sorted(_REQUIRED_RUNTIME_FILES.difference(verified))
     if missing:
@@ -151,6 +187,38 @@ def verify_manifest_checksums(
             "manifest is missing required runtime files: " + ", ".join(missing)
         )
     return verified
+
+
+def _reject_expected_file_identity(case_dir: Path, target: Path) -> None:
+    expected = case_dir / "expected.yaml"
+    try:
+        is_golden = expected.is_file() and target.samefile(expected)
+    except OSError:
+        is_golden = False
+    if is_golden:
+        raise FixtureIntegrityError(
+            "golden expected.yaml alias cannot be a runtime manifest file"
+        )
+
+
+def _require_supported_runtime_path(relative: PurePosixPath) -> None:
+    canonical_name = relative.as_posix()
+    if canonical_name in _REQUIRED_RUNTIME_FILES:
+        return
+    parts = relative.parts
+    if len(parts) >= 2 and parts[0] in {"financial_rows", "documents"}:
+        return
+    if (
+        len(parts) == 3
+        and parts[0] == "ai_cache"
+        and parts[1] in _AI_CACHE_NAMESPACES
+        and parts[2].endswith(".json")
+        and _SHA256.fullmatch(parts[2][:-5]) is not None
+    ):
+        return
+    raise FixtureIntegrityError(
+        f"unsupported runtime manifest path: {canonical_name}"
+    )
 
 
 def _resolve_case_directory(cases_root: Path, case_id: str) -> Path:
@@ -251,6 +319,14 @@ def _validate_manifest_path(raw: str) -> PurePosixPath:
     raw_parts = raw.split("/")
     if any(part in {"", ".", ".."} for part in raw_parts):
         raise FixtureIntegrityError("manifest path contains unsafe path components")
+    if any(
+        unicodedata.normalize("NFKC", part).strip(" .").casefold()
+        == "expected.yaml"
+        for part in raw_parts
+    ):
+        raise FixtureIntegrityError(
+            "golden expected.yaml alias cannot be a runtime manifest file"
+        )
     relative = PurePosixPath(raw)
     if relative.is_absolute() or relative.as_posix() != raw:
         raise FixtureIntegrityError("manifest path must be canonical and relative")
@@ -293,39 +369,182 @@ def _resolve_case_local_directory(case_dir: Path, name: str) -> Path:
     return resolved
 
 
-def _load_raw_case_files(paths: Mapping[str, Path]) -> RawReplayPayloads:
+def _validate_runtime_artifact_closure(
+    case_dir: Path,
+    files: Mapping[str, VerifiedRuntimeFile],
+    financial_rows: Sequence[Mapping[str, Any]],
+) -> None:
+    referenced_financial_paths = _referenced_financial_artifacts(
+        financial_rows,
+        files,
+    )
+    declared_by_root = {
+        root: {
+            name
+            for name in files
+            if PurePosixPath(name).parts[0] == root
+        }
+        for root in _ARTIFACT_ROOTS
+    }
+    if declared_by_root["financial_rows"] != referenced_financial_paths:
+        unreferenced = sorted(
+            declared_by_root["financial_rows"] - referenced_financial_paths
+        )
+        raise FixtureIntegrityError(
+            "unreferenced financial_rows manifest artifact: "
+            + ", ".join(unreferenced)
+        )
+
+    for root in _ARTIFACT_ROOTS:
+        actual = _inventory_case_artifacts(case_dir, root)
+        declared = declared_by_root[root]
+        unlisted = sorted(actual - declared)
+        if unlisted:
+            raise FixtureIntegrityError(
+                f"unlisted runtime artifact under {root}: "
+                + ", ".join(unlisted)
+            )
+        missing = sorted(declared - actual)
+        if missing:
+            raise FixtureIntegrityError(
+                f"missing declared runtime artifact under {root}: "
+                + ", ".join(missing)
+            )
+
+
+def _referenced_financial_artifacts(
+    rows: Sequence[Mapping[str, Any]],
+    files: Mapping[str, VerifiedRuntimeFile],
+) -> set[str]:
+    referenced: set[str] = set()
+    for index, row in enumerate(rows):
+        raw_path = row.get("raw_rows_path")
+        if not isinstance(raw_path, str):
+            raise FixtureIntegrityError(
+                f"financial raw_rows_path must be text at row {index}"
+            )
+        try:
+            relative = _validate_manifest_path(raw_path)
+        except FixtureIntegrityError as error:
+            raise FixtureIntegrityError(
+                f"financial raw_rows_path must be a safe case-relative path at row {index}"
+            ) from error
+        canonical_name = relative.as_posix()
+        if len(relative.parts) < 2 or relative.parts[0] != "financial_rows":
+            raise FixtureIntegrityError(
+                f"financial raw_rows_path must be under financial_rows at row {index}"
+            )
+        if canonical_name not in files:
+            raise FixtureIntegrityError(
+                f"financial raw_rows_path must be manifest-listed: {canonical_name}"
+            )
+        referenced.add(canonical_name)
+    return referenced
+
+
+def _inventory_case_artifacts(case_dir: Path, root_name: str) -> set[str]:
+    root = case_dir / root_name
+    if root.is_symlink():
+        raise FixtureIntegrityError(
+            f"runtime artifact root cannot be a symlink: {root_name}"
+        )
+    if not root.exists():
+        return set()
+    if not root.is_dir():
+        raise FixtureIntegrityError(
+            f"runtime artifact root must be a directory: {root_name}"
+        )
+
+    inventory: set[str] = set()
+    pending = [root]
+    visited_directories: set[Path] = set()
+    while pending:
+        directory = pending.pop()
+        try:
+            resolved_directory = directory.resolve(strict=True)
+            if (
+                case_dir not in resolved_directory.parents
+                or resolved_directory in visited_directories
+            ):
+                raise FixtureIntegrityError(
+                    f"runtime artifact directory escapes or loops: {root_name}"
+                )
+            visited_directories.add(resolved_directory)
+            entries = list(directory.iterdir())
+        except FixtureIntegrityError:
+            raise
+        except OSError as error:
+            raise FixtureIntegrityError(
+                f"could not inspect runtime artifact directory: {root_name}"
+            ) from error
+
+        for entry in entries:
+            if entry.is_symlink():
+                raise FixtureIntegrityError(
+                    "runtime artifact path cannot traverse a symlink: "
+                    + entry.relative_to(case_dir).as_posix()
+                )
+            try:
+                resolved_entry = entry.resolve(strict=True)
+            except OSError as error:
+                raise FixtureIntegrityError(
+                    "could not resolve runtime artifact: "
+                    + entry.relative_to(case_dir).as_posix()
+                ) from error
+            if case_dir not in resolved_entry.parents:
+                raise FixtureIntegrityError(
+                    "runtime artifact escapes Replay case: "
+                    + entry.relative_to(case_dir).as_posix()
+                )
+            if entry.is_dir():
+                pending.append(entry)
+            elif entry.is_file():
+                inventory.add(entry.relative_to(case_dir).as_posix())
+            else:
+                raise FixtureIntegrityError(
+                    "runtime artifact must be a regular file or directory: "
+                    + entry.relative_to(case_dir).as_posix()
+                )
+    return inventory
+
+
+def _load_raw_case_files(
+    files: Mapping[str, VerifiedRuntimeFile],
+) -> RawReplayPayloads:
     return RawReplayPayloads(
-        disclosures=tuple(_read_row_payload(paths["disclosures.json"])),
-        cb_snapshots=tuple(_read_row_payload(paths["cb_snapshots.json"])),
-        financials=tuple(_read_row_payload(paths["financials.json"])),
-        history_events=tuple(_read_history_payload(paths["history_events.json"])),
+        disclosures=tuple(_read_row_payload(files["disclosures.json"])),
+        cb_snapshots=tuple(_read_row_payload(files["cb_snapshots.json"])),
+        financials=tuple(_read_row_payload(files["financials.json"])),
+        history_events=tuple(_read_history_payload(files["history_events.json"])),
     )
 
 
-def _read_json(path: Path) -> Any:
+def _read_json(file: VerifiedRuntimeFile) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise ReplayCaseError(f"invalid runtime JSON in {path.name}: {error}") from error
+        return json.loads(file.data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ReplayCaseError(
+            f"invalid runtime JSON in {file.path.name}: {error}"
+        ) from error
 
 
-def _read_row_payload(path: Path) -> list[dict[str, Any]]:
-    payload = _read_json(path)
+def _read_row_payload(file: VerifiedRuntimeFile) -> list[dict[str, Any]]:
+    payload = _read_json(file)
     if isinstance(payload, list):
         rows = payload
     elif isinstance(payload, dict) and isinstance(payload.get("list"), list):
         rows = payload["list"]
     else:
         raise ReplayCaseError(
-            f"{path.name} must be a row array or an object with a list array"
+            f"{file.path.name} must be a row array or an object with a list array"
         )
     if any(not isinstance(row, dict) for row in rows):
-        raise ReplayCaseError(f"{path.name} rows must be JSON objects")
+        raise ReplayCaseError(f"{file.path.name} rows must be JSON objects")
     return [dict(row) for row in rows]
 
 
-def _read_history_payload(path: Path) -> list[dict[str, Any]]:
-    payload = _read_json(path)
+def _read_history_payload(file: VerifiedRuntimeFile) -> list[dict[str, Any]]:
+    payload = _read_json(file)
     if not isinstance(payload, list) or any(
         not isinstance(event, dict) for event in payload
     ):
@@ -353,6 +572,11 @@ def _normalize_visible_submissions(
     snapshots: list[CBSubmissionSnapshot] = []
     for submission_id in visible_order:
         try:
+            _validate_disclosure_received_at(
+                disclosure_rows[submission_id][0],
+                stage,
+                submission_id,
+            )
             disclosure = build_disclosure_summary(
                 disclosure_rows[submission_id][0]
             )
@@ -371,6 +595,34 @@ def _normalize_visible_submissions(
         disclosures.append(disclosure)
         snapshots.append(snapshot)
     return disclosures, snapshots
+
+
+def _validate_disclosure_received_at(
+    row: Mapping[str, Any],
+    stage: ReplayStage,
+    submission_id: str,
+) -> None:
+    if "received_at" not in row:
+        return
+    raw_received_at = row["received_at"]
+    if not isinstance(raw_received_at, str):
+        raise ReplayCaseError(
+            f"visible submission {submission_id} received_at must be ISO datetime text"
+        )
+    try:
+        received_at = datetime.fromisoformat(raw_received_at)
+    except ValueError as error:
+        raise ReplayCaseError(
+            f"visible submission {submission_id} received_at is invalid"
+        ) from error
+    if received_at.tzinfo is None or received_at.utcoffset() is None:
+        raise ReplayCaseError(
+            f"visible submission {submission_id} received_at must be timezone-aware"
+        )
+    if received_at > stage.as_of_datetime:
+        raise ReplayCaseError(
+            f"visible submission {submission_id} received_at exceeds stage cutoff"
+        )
 
 
 def _index_visible_raw_rows(

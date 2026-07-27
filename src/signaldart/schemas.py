@@ -1392,6 +1392,16 @@ class ReplayBundle(StrictModel):
                 )
         stage_date = self.stage.as_of_datetime.date()
         if any(
+            disclosure.receipt_date > stage_date
+            for disclosure in self.disclosures
+        ) or any(
+            snapshot.receipt_date > stage_date
+            for snapshot in self.cb_records
+        ):
+            raise ValueError(
+                "Replay stage-visible submissions cannot exceed the stage cutoff"
+            )
+        if any(
             snapshot.receipt_date > stage_date
             for event in self.history_events
             for snapshot in event.snapshot_history

@@ -24,6 +24,8 @@ RUNTIME_FILES = {
     "cb_snapshots.json",
     "financials.json",
     "history_events.json",
+    "financial_rows/20260515000003-CFS.json",
+    "financial_rows/20260705000004-CFS.json",
 }
 
 
@@ -97,6 +99,28 @@ def test_t2_visibility_is_cumulative(case_root: Path) -> None:
     ]
 
 
+def test_visible_submission_after_stage_date_is_rejected(case_root: Path) -> None:
+    rows = _rows(case_root, "disclosures.json")
+    rows[0]["rcept_dt"] = "20260702"
+    _write_rows(case_root, "disclosures.json", rows)
+    _refresh_checksums(case_root)
+
+    with pytest.raises(ReplayCaseError, match="stage cutoff"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
+def test_visible_submission_received_at_after_stage_instant_is_rejected(
+    case_root: Path,
+) -> None:
+    rows = _rows(case_root, "disclosures.json")
+    rows[0]["received_at"] = "2026-07-01T18:00:01+09:00"
+    _write_rows(case_root, "disclosures.json", rows)
+    _refresh_checksums(case_root)
+
+    with pytest.raises(ReplayCaseError, match="received_at.*stage cutoff"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
 def test_expected_yaml_is_not_loaded_as_runtime_input(case_root: Path) -> None:
     (case_root / "expected.yaml").write_text("invalid: [", encoding="utf-8")
 
@@ -124,11 +148,140 @@ def test_expected_yaml_cannot_become_a_runtime_manifest_file(case_root: Path) ->
         load_replay_case(case_root.parent, case_root.name, "T1")
 
 
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "EXPECTED.YAML",
+        "documents/EXPECTED.YAML",
+        "documents/goldens/Expected.Yaml",
+        "ai_cache/solar/expected.yaml.",
+    ],
+)
+def test_expected_yaml_alias_is_rejected_without_reading_golden(
+    case_root: Path,
+    alias: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relative = PurePosixPath(alias)
+    alias_path = case_root.joinpath(*relative.parts)
+    alias_path.parent.mkdir(parents=True, exist_ok=True)
+    alias_path.write_text("invalid: [", encoding="utf-8")
+    payload = _manifest(case_root)
+    payload["files"].append(
+        {
+            "path": alias,
+            "sha256": hashlib.sha256(alias_path.read_bytes()).hexdigest(),
+        }
+    )
+    _write_manifest(case_root, payload)
+
+    original_read_bytes = Path.read_bytes
+    paths_read: list[Path] = []
+
+    def track_reads(path: Path) -> bytes:
+        paths_read.append(path)
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", track_reads)
+
+    with pytest.raises(
+        FixtureIntegrityError,
+        match="golden expected.yaml alias",
+    ):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+    assert alias_path.resolve() not in {path.resolve() for path in paths_read}
+
+
+def test_expected_yaml_hardlink_alias_is_rejected_without_reading_golden(
+    case_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = case_root / "expected.yaml"
+    expected.write_text("invalid: [", encoding="utf-8")
+    alias = case_root / "documents" / "golden.yaml"
+    alias.parent.mkdir()
+    os.link(expected, alias)
+    payload = _manifest(case_root)
+    payload["files"].append(
+        {
+            "path": "documents/golden.yaml",
+            "sha256": hashlib.sha256(expected.read_bytes()).hexdigest(),
+        }
+    )
+    _write_manifest(case_root, payload)
+
+    original_read_bytes = Path.read_bytes
+    paths_read: list[Path] = []
+
+    def track_reads(path: Path) -> bytes:
+        paths_read.append(path)
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", track_reads)
+
+    with pytest.raises(
+        FixtureIntegrityError,
+        match="golden expected.yaml alias",
+    ):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+    assert alias.resolve() not in {path.resolve() for path in paths_read}
+
+
 def test_checksum_mismatch_fails_before_analysis(case_root: Path) -> None:
     disclosures = case_root / "disclosures.json"
     disclosures.write_bytes(disclosures.read_bytes() + b"\n")
 
     with pytest.raises(FixtureIntegrityError, match="checksum"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
+def test_loader_parses_the_exact_bytes_that_passed_checksum(
+    case_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_read_bytes = Path.read_bytes
+    disclosure_path = case_root / "disclosures.json"
+    changed = False
+
+    def read_then_replace(path: Path) -> bytes:
+        nonlocal changed
+        verified_bytes = original_read_bytes(path)
+        if path == disclosure_path and not changed:
+            payload = json.loads(verified_bytes.decode("utf-8"))
+            payload["list"][0]["corp_name"] = "UNVERIFIED REPLACEMENT"
+            path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            changed = True
+        return verified_bytes
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_replace)
+
+    bundle = load_replay_case(case_root.parent, case_root.name, "T1")
+
+    assert changed is True
+    assert bundle.disclosures[0].corp_name == "Example Corp"
+    assert _rows(case_root, "disclosures.json")[0]["corp_name"] == (
+        "UNVERIFIED REPLACEMENT"
+    )
+
+
+def test_runtime_read_failure_is_an_integrity_error(
+    case_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_read_bytes = Path.read_bytes
+    blocked_path = case_root / "financials.json"
+
+    def fail_one_read(path: Path) -> bytes:
+        if path == blocked_path:
+            raise PermissionError("denied by test")
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_one_read)
+
+    with pytest.raises(FixtureIntegrityError, match="could not read.*financials"):
         load_replay_case(case_root.parent, case_root.name, "T1")
 
 
@@ -210,6 +363,135 @@ def test_financial_candidates_are_stage_bounded_not_target_bounded(
         if item.financial_submission_id == "20260705000004"
     )
     assert later_candidate.receipt_date > original.receipt_date
+
+
+def test_raw_financial_rows_path_must_be_manifest_listed(case_root: Path) -> None:
+    payload = _manifest(case_root)
+    payload["files"] = [
+        item for item in payload["files"]
+        if item["path"] != "financial_rows/20260515000003-CFS.json"
+    ]
+    _write_manifest(case_root, payload)
+
+    with pytest.raises(FixtureIntegrityError, match="raw_rows_path.*manifest"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
+def test_raw_financial_rows_path_cannot_escape_case(case_root: Path) -> None:
+    rows = _rows(case_root, "financials.json")
+    rows[0]["raw_rows_path"] = "../outside-financial.json"
+    _write_rows(case_root, "financials.json", rows)
+    _refresh_checksums(case_root)
+
+    with pytest.raises(FixtureIntegrityError, match="raw_rows_path.*safe"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
+def test_missing_raw_financial_rows_file_is_rejected(case_root: Path) -> None:
+    rows = _rows(case_root, "financials.json")
+    rows[0]["raw_rows_path"] = "financial_rows/missing.json"
+    _write_rows(case_root, "financials.json", rows)
+    _refresh_checksums(case_root)
+
+    with pytest.raises(FixtureIntegrityError, match="raw_rows_path.*manifest"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
+def test_unlisted_document_artifact_is_rejected(case_root: Path) -> None:
+    documents = case_root / "documents"
+    documents.mkdir()
+    (documents / "20260701000001.pdf").write_bytes(b"%PDF-fixture")
+
+    with pytest.raises(FixtureIntegrityError, match="unlisted.*documents"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
+def test_unlisted_preseeded_ai_cache_artifact_is_rejected(
+    case_root: Path,
+) -> None:
+    cache = case_root / "ai_cache" / "document_ai"
+    cache.mkdir(parents=True)
+    (cache / f"{'a' * 64}.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(FixtureIntegrityError, match="unlisted.*ai_cache"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "documents/20260701000001.pdf",
+        f"ai_cache/document_ai/{'a' * 64}.json",
+        f"ai_cache/solar/{'b' * 64}.json",
+    ],
+)
+def test_manifest_listed_case_artifact_is_allowed(
+    case_root: Path,
+    relative_path: str,
+) -> None:
+    relative = PurePosixPath(relative_path)
+    artifact = case_root.joinpath(*relative.parts)
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_bytes(b"verified fixture artifact")
+    payload = _manifest(case_root)
+    payload["files"].append(
+        {
+            "path": relative_path,
+            "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        }
+    )
+    _write_manifest(case_root, payload)
+
+    bundle = load_replay_case(case_root.parent, case_root.name, "T1")
+
+    assert artifact.is_file()
+    assert Path(bundle.documents_dir).is_absolute()
+    assert Path(bundle.ai_cache_dir).is_absolute()
+
+
+def test_manifest_rejects_arbitrary_runtime_extra(case_root: Path) -> None:
+    extra = case_root / "misc.json"
+    extra.write_text("{}", encoding="utf-8")
+    payload = _manifest(case_root)
+    payload["files"].append(
+        {
+            "path": "misc.json",
+            "sha256": hashlib.sha256(extra.read_bytes()).hexdigest(),
+        }
+    )
+    _write_manifest(case_root, payload)
+
+    with pytest.raises(FixtureIntegrityError, match="unsupported runtime"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "ai_cache/document_ai/not-a-cache-key.json",
+        f"ai_cache/solar/nested/{'a' * 64}.json",
+        f"ai_cache/solar/{'A' * 64}.json",
+    ],
+)
+def test_manifest_rejects_noncanonical_preseeded_cache_artifact(
+    case_root: Path,
+    relative_path: str,
+) -> None:
+    relative = PurePosixPath(relative_path)
+    artifact = case_root.joinpath(*relative.parts)
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("{}", encoding="utf-8")
+    payload = _manifest(case_root)
+    payload["files"].append(
+        {
+            "path": relative_path,
+            "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        }
+    )
+    _write_manifest(case_root, payload)
+
+    with pytest.raises(FixtureIntegrityError, match="unsupported runtime"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
 
 
 @pytest.mark.parametrize(

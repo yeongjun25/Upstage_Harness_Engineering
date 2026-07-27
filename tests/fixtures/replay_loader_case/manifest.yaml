@@ -22,3 +22,7 @@ files:
     sha256: "486e73bdb8222915ec7c43b49d68a5cec5a0d0450a1c5707cff1dd2de8bd6bfe"
   - path: history_events.json
     sha256: "1b7fb5d0e23be47440de257672945000d59f124a08aaaebc3d728f32bbcecab2"
+  - path: financial_rows/20260515000003-CFS.json
+    sha256: "5119fce90b9711cd5e16a7e4e2ea6c3c21c87ef7790fdbf017214096628b600b"
+  - path: financial_rows/20260705000004-CFS.json
+    sha256: "ebd22e9dbb42abf8d205691ea440aaea083826eaedfec7ba81e7a1deda7ffafe"
