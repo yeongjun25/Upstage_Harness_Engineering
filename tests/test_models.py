@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -1367,6 +1368,85 @@ def test_replay_manifest_and_bundle_accept_approved_stage_bounded_shape() -> Non
     assert bundle.artifact_bytes(_REPLAY_FINANCIAL_PATH) == _REPLAY_FINANCIAL_BYTES
     with pytest.raises(KeyError):
         bundle.artifact_bytes(f"./{_REPLAY_FINANCIAL_PATH}")
+
+
+def test_replay_runtime_artifact_non_utf8_bytes_round_trip_as_base64url() -> None:
+    document_bytes = b"%PDF-1.7\n\xff\xfe\x00binary"
+    artifact = ReplayRuntimeArtifact(
+        relative_path="documents/20260710000002.pdf",
+        sha256=hashlib.sha256(document_bytes).hexdigest(),
+        data=document_bytes,
+        role="document",
+        namespace=None,
+    )
+
+    serialized = artifact.model_dump_json()
+    restored = ReplayRuntimeArtifact.model_validate_json(serialized)
+
+    assert json.loads(serialized)["data"] == "JVBERi0xLjcK__4AYmluYXJ5"
+    assert ReplayRuntimeArtifact.model_json_schema()["properties"]["data"][
+        "format"
+    ] == ("base64url")
+    assert restored == artifact
+    assert restored.data == document_bytes
+
+
+def test_replay_runtime_artifact_rejects_malformed_base64url_json() -> None:
+    malformed = b"not-base64!"
+    payload = {
+        "schema_version": "1.0",
+        "relative_path": "documents/20260710000002.pdf",
+        "sha256": hashlib.sha256(malformed).hexdigest(),
+        "data": malformed.decode("ascii"),
+        "role": "document",
+        "namespace": None,
+    }
+
+    with pytest.raises(ValidationError, match="base64"):
+        ReplayRuntimeArtifact.model_validate_json(json.dumps(payload))
+
+
+def test_replay_array_inputs_are_canonicalized_to_immutable_tuples() -> None:
+    payload = _valid_replay_payload()
+    payload["runtime_artifacts"] = list(payload["runtime_artifacts"])
+
+    bundle = ReplayBundle.model_validate(payload)
+    restored = ReplayBundle.model_validate_json(bundle.model_dump_json())
+
+    collections = (
+        bundle.manifest.stages,
+        bundle.manifest.files,
+        bundle.stage.visible_submission_ids,
+        bundle.disclosures,
+        bundle.cb_records,
+        bundle.financial_candidates,
+        bundle.history_events,
+        bundle.runtime_artifacts,
+    )
+    assert all(isinstance(collection, tuple) for collection in collections)
+    assert restored == bundle
+
+
+def test_replay_validated_closure_collections_cannot_be_mutated() -> None:
+    bundle = ReplayBundle.model_validate(_valid_replay_payload())
+    collections = (
+        bundle.manifest.stages,
+        bundle.manifest.files,
+        bundle.stage.visible_submission_ids,
+        bundle.disclosures,
+        bundle.cb_records,
+        bundle.financial_candidates,
+        bundle.history_events,
+        bundle.runtime_artifacts,
+    )
+
+    for collection in collections:
+        with pytest.raises(AttributeError):
+            collection.clear()
+        with pytest.raises(AttributeError):
+            collection.append(collection[0])
+        with pytest.raises(TypeError):
+            collection[0] = collection[0]
 
 
 @pytest.mark.parametrize(

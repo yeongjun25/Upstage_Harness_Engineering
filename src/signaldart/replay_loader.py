@@ -21,6 +21,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -84,8 +85,17 @@ class RawReplayPayloads:
     history_events: tuple[dict[str, Any], ...]
 
 
-@dataclass(frozen=True)
-class VerifiedRuntimeFile:
+@dataclass(frozen=True, slots=True)
+class VerifiedReplayFile:
+    """Public path-free bytes retained from one verified manifest entry."""
+
+    relative_path: str
+    sha256: str
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedRuntimeFile:
     """One case-local path and the immutable bytes that passed its checksum."""
 
     path: Path
@@ -141,24 +151,31 @@ def load_replay_case(cases_root: Path, case_id: str, stage_name: str) -> ReplayB
 
 def verify_manifest_checksums(
     case_dir: Path, files: Sequence[ManifestFile]
-) -> dict[str, Path]:
-    """Validate safe manifest file paths and exact SHA-256 bytes before parsing."""
-    return {
-        name: verified.path
-        for name, verified in _read_verified_manifest_files(case_dir, files).items()
-    }
+) -> Mapping[str, VerifiedReplayFile]:
+    """Return immutable checksum-bound bytes without exposing reopenable paths."""
+    verified_files = _read_verified_manifest_files(case_dir, files)
+    return MappingProxyType(
+        {
+            name: VerifiedReplayFile(
+                relative_path=name,
+                sha256=verified.sha256,
+                data=verified.data,
+            )
+            for name, verified in verified_files.items()
+        }
+    )
 
 
 def _read_verified_manifest_files(
     case_dir: Path,
     files: Sequence[ManifestFile],
-) -> dict[str, VerifiedRuntimeFile]:
+) -> dict[str, _VerifiedRuntimeFile]:
     """Read each declared file once and retain only checksum-verified bytes."""
     if not files:
         raise FixtureIntegrityError("manifest has no runtime files")
 
     expected_identity = _expected_file_identity(case_dir)
-    verified: dict[str, VerifiedRuntimeFile] = {}
+    verified: dict[str, _VerifiedRuntimeFile] = {}
     for item in files:
         relative = _validate_manifest_path(item.path)
         canonical_name = relative.as_posix()
@@ -179,7 +196,7 @@ def _read_verified_manifest_files(
             raise FixtureIntegrityError(
                 f"checksum mismatch for manifest path: {canonical_name}"
             )
-        verified[canonical_name] = VerifiedRuntimeFile(
+        verified[canonical_name] = _VerifiedRuntimeFile(
             path=target,
             sha256=digest,
             data=data,
@@ -288,7 +305,7 @@ def _read_opened_bytes(descriptor: int) -> bytes:
 
 
 def _build_runtime_artifacts(
-    files: Mapping[str, VerifiedRuntimeFile],
+    files: Mapping[str, _VerifiedRuntimeFile],
 ) -> tuple[ReplayRuntimeArtifact, ...]:
     artifacts: list[ReplayRuntimeArtifact] = []
     for relative_path, verified in files.items():
@@ -482,7 +499,7 @@ def _resolve_case_local_directory(case_dir: Path, name: str) -> Path:
 
 def _validate_runtime_artifact_closure(
     case_dir: Path,
-    files: Mapping[str, VerifiedRuntimeFile],
+    files: Mapping[str, _VerifiedRuntimeFile],
     financial_rows: Sequence[Mapping[str, Any]],
 ) -> None:
     referenced_financial_paths = _referenced_financial_artifacts(
@@ -518,7 +535,7 @@ def _validate_runtime_artifact_closure(
 
 def _referenced_financial_artifacts(
     rows: Sequence[Mapping[str, Any]],
-    files: Mapping[str, VerifiedRuntimeFile],
+    files: Mapping[str, _VerifiedRuntimeFile],
 ) -> set[str]:
     referenced: set[str] = set()
     for index, row in enumerate(rows):
@@ -625,7 +642,7 @@ def _inventory_case_artifacts(case_dir: Path, root_name: str) -> set[str]:
 
 
 def _load_raw_case_files(
-    files: Mapping[str, VerifiedRuntimeFile],
+    files: Mapping[str, _VerifiedRuntimeFile],
 ) -> RawReplayPayloads:
     return RawReplayPayloads(
         disclosures=tuple(_read_row_payload(files["disclosures.json"])),
@@ -635,7 +652,7 @@ def _load_raw_case_files(
     )
 
 
-def _read_json(file: VerifiedRuntimeFile) -> Any:
+def _read_json(file: _VerifiedRuntimeFile) -> Any:
     try:
         return json.loads(file.data.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as error:
@@ -644,7 +661,7 @@ def _read_json(file: VerifiedRuntimeFile) -> Any:
         ) from error
 
 
-def _read_row_payload(file: VerifiedRuntimeFile) -> list[dict[str, Any]]:
+def _read_row_payload(file: _VerifiedRuntimeFile) -> list[dict[str, Any]]:
     payload = _read_json(file)
     if isinstance(payload, list):
         rows = payload
@@ -659,7 +676,7 @@ def _read_row_payload(file: VerifiedRuntimeFile) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def _read_history_payload(file: VerifiedRuntimeFile) -> list[dict[str, Any]]:
+def _read_history_payload(file: _VerifiedRuntimeFile) -> list[dict[str, Any]]:
     payload = _read_json(file)
     if not isinstance(payload, list) or any(
         not isinstance(event, dict) for event in payload

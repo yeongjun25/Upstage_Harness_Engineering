@@ -15,6 +15,7 @@ from signaldart.replay_loader import (
     FixtureIntegrityError,
     ReplayCaseError,
     load_replay_case,
+    verify_manifest_checksums,
 )
 
 
@@ -701,6 +702,27 @@ def test_runtime_artifact_bytes_are_immutable_after_source_replacement(
     assert bundle.artifact_bytes(relative_path) == verified_bytes
     with pytest.raises(KeyError):
         bundle.artifact_bytes(f"./{relative_path}")
+
+
+def test_checksum_verification_returns_immutable_path_free_bytes(
+    case_root: Path,
+) -> None:
+    bundle = load_replay_case(case_root.parent, case_root.name, "T1")
+    source = case_root / "disclosures.json"
+    original = source.read_bytes()
+
+    verified = verify_manifest_checksums(case_root, bundle.manifest.files)
+    source.write_bytes(b"UNVERIFIED REPLACEMENT")
+
+    disclosure = verified["disclosures.json"]
+    assert disclosure.relative_path == "disclosures.json"
+    assert disclosure.sha256 == hashlib.sha256(original).hexdigest()
+    assert disclosure.data == original
+    assert not hasattr(disclosure, "path")
+    with pytest.raises(AttributeError):
+        disclosure.data = b"tampered"
+    with pytest.raises(TypeError):
+        verified["disclosures.json"] = disclosure
 
 
 @pytest.mark.parametrize(

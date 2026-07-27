@@ -1,10 +1,11 @@
 """Canonical, versioned SignalDART collection and analysis data contract.
 
 This module intentionally contains assignment-frozen serialisation models.
-Nested lists and dictionaries remain mutable, so callers must treat validated
-records as exchange values rather than deeply immutable object graphs.  Raw
-OpenDART names (such as ``rcept_no``) belong at the ingestion boundary and are
-never accepted by these records.
+Replay closure arrays are additionally canonicalized to tuples so their
+validated membership cannot change after loading; other nested containers
+remain exchange values rather than deeply immutable object graphs. Raw OpenDART
+names (such as ``rcept_no``) belong at the ingestion boundary and are never
+accepted by these records.
 """
 
 from __future__ import annotations
@@ -17,9 +18,10 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import PurePosixPath
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeAlias, TypeVar
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -68,6 +70,20 @@ ChangeDirection = Literal[
     "cancelled",
 ]
 ExchangeValue = JsonValue | Decimal | date
+
+_T = TypeVar("_T")
+
+
+def _freeze_array(
+    value: tuple[_T, ...] | list[_T],
+) -> tuple[_T, ...]:
+    return tuple(value)
+
+
+_ImmutableArray: TypeAlias = Annotated[
+    tuple[_T, ...] | list[_T],
+    AfterValidator(_freeze_array),
+]
 
 
 class StrictModel(BaseModel):
@@ -1388,6 +1404,11 @@ class ManifestFile(StrictModel):
 class ReplayRuntimeArtifact(StrictModel):
     """Immutable secondary Replay input retained after checksum verification."""
 
+    model_config = ConfigDict(
+        ser_json_bytes="base64",
+        val_json_bytes="base64",
+    )
+
     relative_path: str
     sha256: str
     data: bytes
@@ -1444,7 +1465,7 @@ class ReplayRuntimeArtifact(StrictModel):
 class ReplayStage(StrictModel):
     name: str
     as_of_datetime: datetime
-    visible_submission_ids: list[SubmissionId] = Field(default_factory=list)
+    visible_submission_ids: _ImmutableArray[SubmissionId] = Field(default_factory=tuple)
 
     @model_validator(mode="after")
     def validate_stage_visibility(self) -> "ReplayStage":
@@ -1463,8 +1484,8 @@ class ReplayManifest(StrictModel):
     timezone: str
     scope: AnalysisScope
     watchlist_path: str
-    stages: list[ReplayStage] = Field(default_factory=list)
-    files: list[ManifestFile] = Field(default_factory=list)
+    stages: _ImmutableArray[ReplayStage] = Field(default_factory=tuple)
+    files: _ImmutableArray[ManifestFile] = Field(default_factory=tuple)
 
     @model_validator(mode="after")
     def validate_ordered_cumulative_stages(self) -> "ReplayManifest":
@@ -1486,13 +1507,17 @@ class ReplayBundle(StrictModel):
     scope: AnalysisScope
     manifest: ReplayManifest
     stage: ReplayStage
-    disclosures: list[DisclosureSummary] = Field(default_factory=list)
-    cb_records: list[CBSubmissionSnapshot] = Field(default_factory=list)
-    financial_candidates: list[FinancialReportCandidate] = Field(default_factory=list)
-    history_events: list[CBEvent] = Field(default_factory=list)
+    disclosures: _ImmutableArray[DisclosureSummary] = Field(default_factory=tuple)
+    cb_records: _ImmutableArray[CBSubmissionSnapshot] = Field(default_factory=tuple)
+    financial_candidates: _ImmutableArray[FinancialReportCandidate] = Field(
+        default_factory=tuple
+    )
+    history_events: _ImmutableArray[CBEvent] = Field(default_factory=tuple)
     documents_dir: str
     ai_cache_dir: str
-    runtime_artifacts: tuple[ReplayRuntimeArtifact, ...] = Field(default_factory=tuple)
+    runtime_artifacts: _ImmutableArray[ReplayRuntimeArtifact] = Field(
+        default_factory=tuple
+    )
 
     def runtime_artifact(self, relative_path: str) -> ReplayRuntimeArtifact:
         """Return one exact manifest-keyed immutable artifact without path lookup."""
