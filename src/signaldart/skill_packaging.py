@@ -18,7 +18,9 @@ FORBIDDEN_PARTS = frozenset(
     }
 )
 FORBIDDEN_KEY_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
-FORBIDDEN_KEY_NAMES = frozenset({"id_rsa"})
+FORBIDDEN_KEY_NAMES = frozenset(
+    {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
+)
 TEMPLATE_REQUIRED_FILES = frozenset(
     {
         "SKILL.md",
@@ -94,8 +96,18 @@ def assert_safe_relative_path(path: Path) -> None:
         raise PackageBuildError(f"forbidden package path: {path}")
 
 
+def _assert_no_symlink_ancestors(path: Path, *, label: str) -> None:
+    absolute_path = path.absolute()
+    for candidate in (absolute_path, *absolute_path.parents):
+        if candidate.is_symlink():
+            raise PackageBuildError(
+                f"symlink {label} path is forbidden: {candidate}"
+            )
+
+
 def collect_source_files(repo_root: Path) -> tuple[Path, ...]:
     """Collect the deterministic set of source files used by the Skill."""
+    _assert_no_symlink_ancestors(repo_root, label="repository root")
     candidates = [
         *sorted((repo_root / "src" / "signaldart").glob("*.py")),
         repo_root / "scripts" / "run_agent.py",
@@ -177,6 +189,10 @@ def stage_skill_tree(
     request: BuildRequest, skill_root: Path
 ) -> dict[str, object]:
     """Copy the approved inputs into one canonical on-disk Skill tree."""
+    _assert_no_symlink_ancestors(request.repo_root, label="repository root")
+    _assert_no_symlink_ancestors(request.template_root, label="template root")
+    _assert_no_symlink_ancestors(request.case_root, label="case root")
+    _assert_no_symlink_ancestors(skill_root, label="staging root")
     if skill_root.exists() and (
         skill_root.is_symlink()
         or not skill_root.is_dir()

@@ -92,6 +92,9 @@ def test_assert_safe_relative_path_rejects_escape_and_cache(unsafe: Path) -> Non
         Path("credentials.json"),
         Path("private_key.pem"),
         Path("assets/id_rsa"),
+        Path("assets/id_ed25519"),
+        Path("assets/id_ecdsa"),
+        Path("assets/id_dsa"),
     ],
 )
 def test_assert_safe_relative_path_rejects_sensitive_files(unsafe: Path) -> None:
@@ -185,6 +188,42 @@ def test_stage_skill_tree_rejects_existing_staging_files(tmp_path: Path) -> None
     )
 
     with pytest.raises(PackageBuildError, match="staging root must be empty"):
+        stage_skill_tree(request, skill_root)
+
+
+@pytest.mark.parametrize(
+    "symlinked_root",
+    ("template", "repository", "case", "staging_ancestor"),
+)
+def test_stage_skill_tree_rejects_symlinked_roots_and_ancestors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    symlinked_root: str,
+) -> None:
+    skill_root = tmp_path / "skills" / "data-analysis"
+    case_root = ROOT / "tests" / "fixtures" / "replay_loader_case"
+    request = BuildRequest(
+        repo_root=ROOT,
+        template_root=ROOT / "submission" / "skill-template",
+        case_root=case_root,
+        output_zip=tmp_path / "skill.zip",
+        case_id="replay_loader_case",
+        expected_documents=(),
+    )
+    symlinked_path = {
+        "template": request.template_root,
+        "repository": request.repo_root,
+        "case": request.case_root,
+        "staging_ancestor": skill_root.parent,
+    }[symlinked_root]
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda path: path == symlinked_path or original_is_symlink(path),
+    )
+
+    with pytest.raises(PackageBuildError, match="symlink"):
         stage_skill_tree(request, skill_root)
 
 
