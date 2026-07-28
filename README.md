@@ -62,6 +62,31 @@ python scripts/collect_fixtures.py --case-id <case-id> --corp-code <8-digit-code
 secret은 `.env`나 fixture에 저장하지 않습니다. `.env.example`에는 값 없이
 변수 이름만 둡니다.
 
+## 팀 데이터 handoff 변환
+
+친구가 수집한 데이터는 친구 코드의 D1~D4 객체를 그대로 병합하지 않습니다.
+원본 OpenDART 응답, 파일별 checksum, 재무 요청 컨텍스트가 들어 있는
+`handoff-manifest.yaml`을 전달받고, 우리 adapter가 canonical Replay case를
+만듭니다. 정확한 전달 계약과 친구에게 줄 프롬프트는
+[TEAMMATE_HANDOFF_PROMPT.md](docs/TEAMMATE_HANDOFF_PROMPT.md)에 있습니다.
+
+T1/T2와 history seed는 수집자가 추론하지 않습니다. 사람이 확인한 stage plan을
+별도로 작성하며 구조 예시는
+[config/replay-stages/example.yaml](config/replay-stages/example.yaml)입니다.
+예시의 접수번호와 날짜는 synthetic이므로 실제 case에 그대로 사용하지 않습니다.
+
+```powershell
+python scripts/adapt_team_handoff.py `
+  --handoff-root handoff/team-raw-20260728 `
+  --stage-plan config/replay-stages/example.yaml `
+  --watchlist config/watchlist.csv `
+  --output-root replay/cases
+```
+
+adapter는 네트워크나 API key를 사용하지 않습니다. 입력 bundle을 수정하지 않고,
+기존 case를 덮어쓰지 않으며, 생성된 모든 T1/T2 stage가 기존 Replay loader를
+통과한 경우에만 `replay/cases/<case_id>/`로 승격합니다.
+
 ## AI 실행 모드
 
 `config/config.yaml`에서 Document AI와 Solar를 각각 설정합니다.

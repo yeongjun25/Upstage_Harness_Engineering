@@ -75,6 +75,10 @@ handoff/<bundle_id>/
 - collected_at: timezone이 포함된 ISO 8601
 - submission_ids: 관련 접수번호 배열
 
+disclosure_page와 cb_response의 submission_ids는 해당 파일 list 행의
+rcept_no와 정확히 일치해야 한다. 정상 무자료(status=013)는 빈 배열이다.
+각 관심기업은 무자료여도 disclosure_page 파일이 최소 하나 있어야 한다.
+
 [financial_rows에만 추가할 필드]
 - financial_submission_id
 - receipt_date: YYYY-MM-DD
@@ -112,8 +116,17 @@ handoff/<bundle_id>/
 5. 실제 API로 확인한 사실과 아직 합성 fixture인 부분을 구분한 문서
 6. 생성된 bundle 경로
 
+우리 쪽에서는 다음 명령으로 bundle을 검증하고 Replay case로 변환한다. 너는
+이 명령을 실행하거나 T1/T2를 결정할 필요는 없지만, 네 산출물이 이 계약을
+통과해야 한다.
+
+python scripts/adapt_team_handoff.py \
+  --handoff-root <생성한 bundle 경로> \
+  --stage-plan <우리 팀이 작성한 stage plan> \
+  --watchlist config/watchlist.csv \
+  --output-root replay/cases
+
 코드를 작성하기 전에 현재 저장소 구조와 기존 테스트를 읽고, 테스트를 먼저
 추가해서 실패를 확인한 다음 최소 구현을 작성해라. 라이브 API 테스트는
 integration marker로 분리하고 기본 테스트에서는 네트워크를 사용하지 마라.
 ```
-
