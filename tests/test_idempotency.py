@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,8 +28,9 @@ from signaldart.schemas import (
     ReplayRuntimeArtifact,
     WarningCode,
 )
-from signaldart.state_store import StateCommitError
-from tests.test_replay_integration import make_harness, request
+from signaldart.state_store import ReplayStateStore, StateCommitError
+from tests.test_output_contracts import evidence_record
+from tests.test_replay_integration import CASE_SOURCE, make_harness, request
 
 
 def test_t1_t2_and_same_t2_rerun_are_idempotent_with_unique_outputs(
@@ -149,6 +152,134 @@ def test_pilot_company_count_comes_from_pilot_case_not_watchlist(
     assert analysis.company_count == 1
 
 
+def test_events_processed_counts_events_not_same_event_submissions(
+    tmp_path: Path,
+) -> None:
+    extra_submission_id = "20260710000003"
+
+    def two_correction_loader(
+        cases_root: Path,
+        case_id: str,
+        stage: str,
+    ) -> ReplayBundle:
+        bundle = load_replay_case(cases_root, case_id, stage)
+        manifest_t2 = next(
+            item for item in bundle.manifest.stages if item.name == "T2"
+        )
+        expanded_t2 = manifest_t2.model_copy(
+            update={
+                "visible_submission_ids": (
+                    *manifest_t2.visible_submission_ids,
+                    extra_submission_id,
+                )
+            }
+        )
+        expanded_manifest = bundle.manifest.model_copy(
+            update={
+                "stages": tuple(
+                    expanded_t2 if item.name == "T2" else item
+                    for item in bundle.manifest.stages
+                )
+            }
+        )
+        if stage != "T2":
+            return ReplayBundle.model_validate(
+                bundle.model_copy(
+                    update={"manifest": expanded_manifest}
+                ).model_dump(mode="python")
+            )
+        second_disclosure = bundle.disclosures[-1]
+        second_snapshot = bundle.cb_records[-1]
+        extra_disclosure = second_disclosure.model_copy(
+            update={"submission_id": extra_submission_id}
+        )
+        extra_snapshot = second_snapshot.model_copy(
+            update={
+                "submission_id": extra_submission_id,
+                "receipt_date": date(2026, 7, 10),
+                "payment_date": date(2026, 10, 1),
+                "raw_values": {
+                    **second_snapshot.raw_values,
+                    "payment_date": "20261001",
+                },
+                "sources": {
+                    field: source.model_copy(
+                        update={"source_submission_id": extra_submission_id}
+                    )
+                    for field, source in second_snapshot.sources.items()
+                },
+            }
+        )
+        return ReplayBundle.model_validate(
+            bundle.model_copy(
+                update={
+                    "manifest": expanded_manifest,
+                    "stage": expanded_t2,
+                    "disclosures": (
+                        *bundle.disclosures,
+                        extra_disclosure,
+                    ),
+                    "cb_records": (*bundle.cb_records, extra_snapshot),
+                }
+            ).model_dump(mode="python")
+        )
+
+    harness = make_harness(tmp_path, replay_loader=two_correction_loader)
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    result = run_replay(
+        request(harness, "T2"),
+        harness.dependencies,
+    )
+    _, registry = harness.state_store.load("replay_loader_case")
+
+    assert result.new_submissions_found == 2
+    assert result.events_processed == 1
+    assert len(registry.events) == 1
+    assert registry.events[0].correction_count == 2
+
+
+def test_shared_identical_analysis_evidence_is_emitted_once() -> None:
+    shared = evidence_record(
+        "EV-SHARED-F1",
+        claim_code="F1_COUNT",
+        result=2,
+        parent_evidence_ids=["EV-PARENT"],
+    )
+    analyses = [
+        SimpleNamespace(evidence=(shared,)),
+        SimpleNamespace(
+            evidence=(
+                shared.model_copy(),
+            )
+        ),
+    ]
+
+    merged = runner_module._merge_analysis_evidence(analyses)
+
+    assert merged == [shared]
+
+
+def test_shared_evidence_id_with_different_payload_is_rejected() -> None:
+    shared = evidence_record(
+        "EV-SHARED-F1",
+        claim_code="F1_COUNT",
+        result=2,
+        parent_evidence_ids=["EV-PARENT"],
+    )
+    collision = shared.model_copy(update={"result": 3})
+    analyses = [
+        SimpleNamespace(evidence=(shared,)),
+        SimpleNamespace(evidence=(collision,)),
+    ]
+
+    with pytest.raises(RunnerExecutionError, match="evidence.*collision"):
+        runner_module._merge_analysis_evidence(analyses)
+
+
 def test_t2_then_t1_is_rejected_without_reset_and_state_is_unchanged(
     tmp_path: Path,
 ) -> None:
@@ -188,6 +319,91 @@ def test_unsafe_case_is_rejected_before_destructive_reset(tmp_path: Path) -> Non
         run_replay(unsafe, harness.dependencies)
 
     assert harness.state_store.load("replay_loader_case") == before
+
+
+@pytest.mark.parametrize("writable_kind", ["state", "output", "cache"])
+def test_writable_roots_cannot_overlap_fixtures_before_destructive_reset(
+    tmp_path: Path,
+    writable_kind: str,
+) -> None:
+    harness = make_harness(tmp_path)
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+    before = harness.state_store.load("replay_loader_case")
+    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
+    overlapping_root = {
+        "state": harness.state_store.root,
+        "output": harness.output_root,
+        "cache": harness.state_store.root.parent / "cache",
+    }[writable_kind]
+    payload["replay"]["cases_root"] = str(overlapping_root)
+    harness.config_path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    def retained_fixture_loader(
+        cases_root: Path,
+        case_id: str,
+        stage: str,
+    ) -> ReplayBundle:
+        del cases_root
+        return load_replay_case(CASE_SOURCE.parent, case_id, stage)
+
+    dependencies = harness.dependencies.model_copy(
+        update={"replay_loader": retained_fixture_loader}
+    )
+    with pytest.raises(
+        RunnerValidationError,
+        match="writable.*separate.*Replay fixtures",
+    ):
+        run_replay(
+            request(harness, "T1", reset_state=True),
+            dependencies,
+        )
+
+    assert harness.state_store.load("replay_loader_case") == before
+
+
+def test_injected_state_store_fixture_overlap_is_rejected_before_run_lock(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+    fixture_root = tmp_path / "immutable-fixtures"
+    fixture_root.mkdir()
+    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
+    payload["replay"]["cases_root"] = str(fixture_root)
+    harness.config_path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    def retained_fixture_loader(
+        cases_root: Path,
+        case_id: str,
+        stage: str,
+    ) -> ReplayBundle:
+        del cases_root
+        return load_replay_case(CASE_SOURCE.parent, case_id, stage)
+
+    dependencies = harness.dependencies.model_copy(
+        update={
+            "replay_loader": retained_fixture_loader,
+            "state_store": ReplayStateStore(fixture_root),
+        }
+    )
+    with pytest.raises(
+        RunnerValidationError,
+        match="injected state store.*separate.*Replay fixtures",
+    ):
+        run_replay(
+            request(harness, "T1", reset_state=True),
+            dependencies,
+        )
+
+    assert list(fixture_root.iterdir()) == []
 
 
 def test_config_and_manifest_drift_cannot_reuse_committed_case_state(

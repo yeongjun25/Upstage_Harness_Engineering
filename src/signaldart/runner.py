@@ -45,6 +45,7 @@ from signaldart.schemas import (
     DocumentExtractionResult,
     DocumentExtractionRequest,
     EvidenceDraft,
+    EvidenceRecord,
     EventRegistry,
     NarrativeResult,
     ReplayBundle,
@@ -125,6 +126,19 @@ class _Failure:
     error: Exception
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedReplayRuntime:
+    config_bytes: bytes
+    settings: AppSettings
+    project_root: Path
+    watchlist_path: Path
+    watchlist_bytes: bytes
+    watchlist: tuple[WatchlistEntry, ...]
+    cases_root: Path
+    output_root: Path
+    cache_root: Path
+
+
 class _DeterministicFallbackGenerator:
     adapter_version = "harness-solar-open-2-v1"
     # FAKE mode deliberately refuses network-capable generators before calling.
@@ -147,10 +161,12 @@ def run_replay(
     if not request.stage.strip():
         raise RunnerValidationError("stage must be non-blank")
 
+    prepared = _prepare_replay_runtime(request, dependencies)
     with _exclusive_case_run(dependencies.state_store, request.case_id):
         return _run_replay_locked(
             request,
             dependencies,
+            prepared=prepared,
             run_id_factory=run_id_factory,
         )
 
@@ -159,26 +175,16 @@ def _run_replay_locked(
     request: ReplayRunRequest,
     dependencies: RunnerDependencies,
     *,
+    prepared: _PreparedReplayRuntime,
     run_id_factory: Callable[[datetime], str] | Callable[[], str] | None,
 ) -> RunLog:
-    config_path = Path(request.config_path)
-    config_bytes = (
-        dependencies.config_snapshot
-        if dependencies.config_snapshot is not None
-        else _read_input_bytes(config_path, label="config")
-    )
-    settings = load_settings_bytes(config_bytes)
-    project_root = _configuration_root(config_path)
-    watchlist_path = _configured_path(
-        settings.monitoring.watchlist_path,
-        project_root,
-    )
-    watchlist_bytes = _read_input_bytes(watchlist_path, label="watchlist")
-    watchlist = load_watchlist_bytes(
-        watchlist_bytes,
-        settings.monitoring.required_active_company_count,
-    )
-    cases_root = _configured_path(settings.replay.cases_root, project_root)
+    config_bytes = prepared.config_bytes
+    settings = prepared.settings
+    project_root = prepared.project_root
+    watchlist_path = prepared.watchlist_path
+    watchlist_bytes = prepared.watchlist_bytes
+    watchlist = prepared.watchlist
+    cases_root = prepared.cases_root
 
     # The loader validates case/stage/manifest/checksums and retains immutable
     # runtime bytes. It must complete before an explicitly requested reset.
@@ -212,7 +218,7 @@ def _run_replay_locked(
     )
 
     started_at = _clock_now(dependencies.clock)
-    output_root = _configured_path(settings.outputs.root_dir, project_root)
+    output_root = prepared.output_root
     run_id = _issue_run_id(
         started_at,
         output_root,
@@ -220,7 +226,7 @@ def _run_replay_locked(
         clock=dependencies.clock,
     )
 
-    cache_root = _runtime_cache_root(settings, project_root, cases_root)
+    cache_root = prepared.cache_root
     _seed_runtime_cache(bundle, cache_root)
     cache = ValidatedJsonCache(cache_root)
     account_mapping = load_account_mapping(
@@ -289,8 +295,8 @@ def _run_replay_locked(
         if outcome.processed:
             successful_ids.add(submission_id)
         if outcome.event_processed:
-            event_processed_ids.add(submission_id)
             assert outcome.event_id is not None
+            event_processed_ids.add(outcome.event_id)
             new_submission_ids_by_event.setdefault(
                 outcome.event_id,
                 set(),
@@ -359,7 +365,7 @@ def _run_replay_locked(
         for event_id in rollback_event_ids:
             rolled_back_ids = new_submission_ids_by_event.pop(event_id)
             successful_ids.difference_update(rolled_back_ids)
-            event_processed_ids.difference_update(rolled_back_ids)
+            event_processed_ids.discard(event_id)
         working_registry = _rollback_registry_events(
             working_registry,
             committed_registry,
@@ -369,11 +375,7 @@ def _run_replay_locked(
     failures.extend(final_analysis_failures)
 
     results = [analysis.result for analysis in analyses]
-    evidence = [
-        record
-        for analysis in analyses
-        for record in analysis.evidence
-    ]
+    evidence = _merge_analysis_evidence(analyses)
     vectors = [
         analysis.vector
         for analysis in analyses
@@ -523,6 +525,33 @@ def _run_replay_locked(
     return run_log.model_copy(update={"output_path": output_manifest.root})
 
 
+def _merge_analysis_evidence(
+    analyses: Sequence[_EventAnalysis],
+) -> list[EvidenceRecord]:
+    ordered: list[EvidenceRecord] = []
+    payload_by_id: dict[str, dict[str, Any]] = {}
+    for analysis in analyses:
+        for candidate in analysis.evidence:
+            try:
+                record = EvidenceRecord.model_validate(
+                    candidate.model_dump(mode="python")
+                )
+            except (AttributeError, TypeError, ValueError, ValidationError) as exc:
+                raise RunnerExecutionError(
+                    "analysis produced an invalid evidence record"
+                ) from exc
+            payload = record.model_dump(mode="json")
+            existing = payload_by_id.get(record.evidence_id)
+            if existing is None:
+                payload_by_id[record.evidence_id] = payload
+                ordered.append(record)
+            elif existing != payload:
+                raise RunnerExecutionError(
+                    f"evidence ID collision: {record.evidence_id}"
+                )
+    return ordered
+
+
 @contextmanager
 def _exclusive_case_run(state_store: Any, case_id: str) -> Any:
     run_lock = getattr(state_store, "run_lock", None)
@@ -609,6 +638,106 @@ def _configuration_root(config_path: Path) -> Path:
 def _configured_path(raw: str, project_root: Path) -> Path:
     path = Path(raw)
     return path if path.is_absolute() else project_root / path
+
+
+def _prepare_replay_runtime(
+    request: ReplayRunRequest,
+    dependencies: RunnerDependencies,
+) -> _PreparedReplayRuntime:
+    config_path = Path(request.config_path)
+    config_bytes = (
+        dependencies.config_snapshot
+        if dependencies.config_snapshot is not None
+        else _read_input_bytes(config_path, label="config")
+    )
+    settings = load_settings_bytes(config_bytes)
+    project_root = _configuration_root(config_path)
+    cases_root = _configured_path(
+        settings.replay.cases_root,
+        project_root,
+    ).resolve()
+    configured_state_root = _configured_path(
+        settings.replay.state_root,
+        project_root,
+    ).resolve()
+    output_root = _configured_path(
+        settings.outputs.root_dir,
+        project_root,
+    ).resolve()
+    cache_root = (configured_state_root.parent / "cache").resolve()
+    _validate_writable_roots(
+        cases_root=cases_root,
+        configured_state_root=configured_state_root,
+        output_root=output_root,
+        cache_root=cache_root,
+        state_store=dependencies.state_store,
+    )
+    watchlist_path = _configured_path(
+        settings.monitoring.watchlist_path,
+        project_root,
+    )
+    watchlist_bytes = _read_input_bytes(watchlist_path, label="watchlist")
+    watchlist = tuple(
+        load_watchlist_bytes(
+            watchlist_bytes,
+            settings.monitoring.required_active_company_count,
+        )
+    )
+    return _PreparedReplayRuntime(
+        config_bytes=config_bytes,
+        settings=settings,
+        project_root=project_root,
+        watchlist_path=watchlist_path,
+        watchlist_bytes=watchlist_bytes,
+        watchlist=watchlist,
+        cases_root=cases_root,
+        output_root=output_root,
+        cache_root=cache_root,
+    )
+
+
+def _validate_writable_roots(
+    *,
+    cases_root: Path,
+    configured_state_root: Path,
+    output_root: Path,
+    cache_root: Path,
+    state_store: Any,
+) -> None:
+    fixture_root = cases_root.resolve()
+    actual_state_value = getattr(state_store, "root", None)
+    actual_state_root = (
+        Path(actual_state_value).resolve()
+        if actual_state_value is not None
+        else None
+    )
+    writable_roots = [
+        ("replay state", configured_state_root.resolve()),
+        ("output", output_root.resolve()),
+        ("runtime cache", cache_root.resolve()),
+    ]
+    if (
+        actual_state_root is not None
+        and actual_state_root != configured_state_root.resolve()
+    ):
+        writable_roots.append(("injected state store", actual_state_root))
+
+    for label, writable_root in writable_roots:
+        if _is_relative_to(writable_root, fixture_root) or _is_relative_to(
+            fixture_root,
+            writable_root,
+        ):
+            raise RunnerValidationError(
+                f"writable {label} root must be separate from Replay fixtures"
+            )
+
+    if (
+        actual_state_root is not None
+        and actual_state_root != configured_state_root.resolve()
+    ):
+        raise RunnerValidationError(
+            "injected state store root does not match replay.state_root"
+        )
 
 
 def _validate_manifest_watchlist_binding(
@@ -763,23 +892,6 @@ def _issue_run_id(
             if not (output_root / candidate).exists():
                 _ISSUED_RUN_IDS[base] = sequence
                 return candidate
-
-
-def _runtime_cache_root(
-    settings: AppSettings,
-    project_root: Path,
-    cases_root: Path,
-) -> Path:
-    state_root = _configured_path(settings.replay.state_root, project_root).resolve()
-    cache_root = (state_root.parent / "cache").resolve()
-    fixture_root = cases_root.resolve()
-    if _is_relative_to(cache_root, fixture_root) or _is_relative_to(
-        fixture_root, cache_root
-    ):
-        raise RunnerValidationError(
-            "writable runtime cache must be separate from Replay fixtures"
-        )
-    return cache_root
 
 
 def _seed_runtime_cache(bundle: ReplayBundle, cache_root: Path) -> None:
