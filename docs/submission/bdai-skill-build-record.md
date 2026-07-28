@@ -30,7 +30,7 @@ submissions and zero processed events.
 
 ## Repository verification
 
-`python -m pytest -q` completed with `1124 passed`, `9 skipped`, and
+`python -m pytest -q` completed with `1126 passed`, `9 skipped`, and
 `2 deselected`.
 
 The raw and golden Replay fixtures, generated state, generated outputs,
