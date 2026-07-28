@@ -91,7 +91,7 @@ python -m pytest -q
 ```
 
 - exit code: `0`
-- result: `1020 passed, 7 skipped, 2 deselected`
+- result: `1021 passed, 7 skipped, 2 deselected`
 - integration marker는 기본 test selection에서 의도대로 deselected
 
 ```powershell

@@ -104,6 +104,18 @@ def test_t2_visibility_is_cumulative(case_root: Path) -> None:
     ]
 
 
+def test_manifest_rejects_duplicate_yaml_keys(case_root: Path) -> None:
+    manifest_path = case_root / "manifest.yaml"
+    manifest_path.write_text(
+        manifest_path.read_text(encoding="utf-8")
+        + "\ncase_id: silently-overridden\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ReplayCaseError, match="duplicate key"):
+        load_replay_case(case_root.parent, case_root.name, "T1")
+
+
 def test_linked_correction_from_another_corporation_is_rejected(
     tmp_path: Path,
 ) -> None:

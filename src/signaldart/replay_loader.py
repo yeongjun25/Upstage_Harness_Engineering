@@ -78,6 +78,45 @@ class FixtureIntegrityError(ReplayCaseError):
     """A declared runtime file is missing, unsafe, or has changed bytes."""
 
 
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects ambiguous duplicate mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeySafeLoader,
+    node: yaml.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    result: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in result
+        except TypeError as error:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found an unhashable mapping key",
+                key_node.start_mark,
+            ) from error
+        if duplicate:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found duplicate key: {key!r}",
+                key_node.start_mark,
+            )
+        result[key] = loader.construct_object(value_node, deep=deep)
+    return result
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
 @dataclass(frozen=True)
 class RawReplayPayloads:
     """Verified raw payloads kept private to the ingestion boundary."""
@@ -392,7 +431,10 @@ def _load_manifest(case_dir: Path) -> ReplayManifest:
         expected_identity=_expected_file_identity(case_dir),
     )
     try:
-        payload = yaml.safe_load(data.decode("utf-8"))
+        payload = yaml.load(
+            data.decode("utf-8"),
+            Loader=_UniqueKeySafeLoader,
+        )
         if not isinstance(payload, dict):
             raise ReplayCaseError("manifest.yaml must contain a mapping")
         return ReplayManifest.model_validate(_normalize_manifest_payload(payload))
