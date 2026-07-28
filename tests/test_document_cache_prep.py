@@ -178,15 +178,22 @@ def test_prepares_exact_chain_set_and_idempotently_reuses_cache(
     plan = _plan()
     cache_root = tmp_path / "cache"
     extractor = FakeExtractor()
+    first_sources: list[tuple[str, str]] = []
 
     prepared_ids = prepare_document_cache(
         bundle,
         plan,
         cache_root,
         extractor,
+        result_observer=lambda submission_id, source: first_sources.append(
+            (submission_id, source)
+        ),
     )
     assert prepared_ids == IDS
     assert extractor.calls == list(IDS)
+    assert first_sources == [
+        (submission_id, "live") for submission_id in IDS
+    ]
 
     cache = ValidatedJsonCache(cache_root)
     for submission_id in IDS:
@@ -202,13 +209,20 @@ def test_prepares_exact_chain_set_and_idempotently_reuses_cache(
             key,
         ).is_file()
 
+    second_sources: list[tuple[str, str]] = []
     assert prepare_document_cache(
         bundle,
         plan,
         cache_root,
         extractor,
+        result_observer=lambda submission_id, source: second_sources.append(
+            (submission_id, source)
+        ),
     ) == IDS
     assert extractor.calls == list(IDS)
+    assert second_sources == [
+        (submission_id, "cache") for submission_id in IDS
+    ]
 
 
 def test_rejects_wrong_original_reference_and_missing_stable_key(
@@ -231,6 +245,7 @@ def test_rejects_wrong_original_reference_and_missing_stable_key(
             value = super().extract(request)
             return value.model_copy(update={"snapshot_fields": ()})
 
+    missing_cache_root = tmp_path / "missing"
     with pytest.raises(
         DocumentCachePreparationError,
         match="stable",
@@ -238,6 +253,58 @@ def test_rejects_wrong_original_reference_and_missing_stable_key(
         prepare_document_cache(
             bundle,
             _plan(),
-            tmp_path / "missing",
+            missing_cache_root,
             MissingStableKey(),
         )
+    assert not tuple(missing_cache_root.rglob("*.json"))
+
+
+def test_rejects_live_extraction_when_cache_publication_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ValidatedJsonCache,
+        "write",
+        lambda *args, **kwargs: False,
+    )
+    extractor = FakeExtractor()
+
+    with pytest.raises(
+        DocumentCachePreparationError,
+        match="cache publication",
+    ):
+        prepare_document_cache(
+            _bundle(tmp_path / "handoff"),
+            _plan(),
+            tmp_path / "cache",
+            extractor,
+        )
+    assert extractor.calls == [IDS[0]]
+
+
+def test_retries_incomplete_live_extraction_before_publication(
+    tmp_path: Path,
+) -> None:
+    class IncompleteThenComplete(FakeExtractor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts: dict[str, int] = {}
+
+        def extract(self, request):
+            extraction = super().extract(request)
+            attempt = self.attempts.get(request.submission_id, 0) + 1
+            self.attempts[request.submission_id] = attempt
+            if request.submission_id == IDS[2] and attempt == 1:
+                return extraction.model_copy(update={"snapshot_fields": ()})
+            return extraction
+
+    extractor = IncompleteThenComplete()
+
+    assert prepare_document_cache(
+        _bundle(tmp_path / "handoff"),
+        _plan(),
+        tmp_path / "cache",
+        extractor,
+    ) == IDS
+    assert extractor.attempts[IDS[2]] == 2

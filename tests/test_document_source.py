@@ -180,7 +180,7 @@ def test_only_merged_context_windows_are_rendered(
 
     assert prepared.content == b"%PDF captured"
     assert captured["submission_id"] == SUBMISSION_ID
-    assert "회차" in captured["text"]
+    assert "회차 | 20" in captured["text"]
     assert "납입일" in captured["text"]
     assert "SECRET-BEFORE" not in captured["text"]
     assert "SECRET-AFTER" not in captured["text"]

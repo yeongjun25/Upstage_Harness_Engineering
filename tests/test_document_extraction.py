@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from signaldart.ai_cache import ValidatedJsonCache
 from signaldart.document_ai import (
+    DocumentExtractionError,
     UpstageDocumentExtractor,
     extract_with_cache,
     normalise_document_extraction,
@@ -363,6 +364,355 @@ def test_v2_parser_accepts_realistic_html_snapshot_table() -> None:
         "bond_round",
         "payment_date",
     ]
+
+
+def test_v2_parser_accepts_split_paragraph_labels_and_korean_dates() -> None:
+    payload = {
+        "api": "2.0",
+        "content": {
+            "html": """
+<p>전환사채권 발행결정</p>
+<p>I 회차</p>
+<p>20</p>
+<p>- - - source window - - -</p>
+<p>| 5. 사채만기일</p>
+<p>2029년 06월 04일</p>
+<p>| 12. 납입일</p>
+<p>2026년 06월 04일</p>
+<p>| 17. 이사회결의일(결정일)<br>2026년 05월 26일</p>
+<p>| 2. 정정대상 공시서류의 최초제출일 :</p>
+<p>2026년 05월 26일</p>
+"""
+        },
+        "elements": [],
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "20"),
+        ("maturity_date", date(2029, 6, 4)),
+        ("payment_date", date(2026, 6, 4)),
+        ("board_decision_date", date(2026, 5, 26)),
+    ]
+    assert parsed.original_reference is not None
+    assert parsed.original_reference.first_submission_date == date(2026, 5, 26)
+
+
+def test_v2_parser_treats_index_paragraph_breaks_as_logical_rows() -> None:
+    payload = {
+        "content": {
+            "html": """
+<p data-category="index">
+정정대상 공시서류의 최초제출일<br>
+2026년 05월 26일<br>
+전환사채권 발행결정<br>
+회차<br>
+20<br>
+사채만기일<br>
+2029년 06월 23일<br>
+납입일<br>
+2026년 06월 23일<br>
+이사회결의일(결정일)<br>
+2026년 05월 26일
+</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "20"),
+        ("maturity_date", date(2029, 6, 23)),
+        ("payment_date", date(2026, 6, 23)),
+        ("board_decision_date", date(2026, 5, 26)),
+    ]
+    assert parsed.original_reference is not None
+    assert parsed.original_reference.first_submission_date == date(2026, 5, 26)
+
+
+def test_v2_parser_reads_original_reference_from_heading_rows() -> None:
+    payload = {
+        "content": {
+            "html": """
+<h1>
+주요사항보고서(전환사채권발행결정)<br>
+정정대상 공시서류의 최초제출일<br>
+2026년 05월 26일
+</h1>
+<p>회차<br>20<br>이사회결의일(결정일)<br>2026년 05월 26일</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert parsed.original_reference is not None
+    assert parsed.original_reference.first_submission_date == date(2026, 5, 26)
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "20"),
+        ("board_decision_date", date(2026, 5, 26)),
+    ]
+
+
+def test_v2_parser_reads_label_and_value_from_vertical_table_cells() -> None:
+    payload = {
+        "content": {
+            "html": """
+<table>
+  <tr><td>|</td><td>1.</td><td>사채의 종류</td></tr>
+  <tr><td>|</td><td>회차</td></tr>
+  <tr><td>20</td><td></td></tr>
+</table>
+<p>이사회결의일(결정일)<br>2026년 05월 26일</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "20"),
+        ("board_decision_date", date(2026, 5, 26)),
+    ]
+
+
+def test_v2_parser_merges_changed_table_with_paragraph_snapshot() -> None:
+    payload = {
+        "content": {
+            "html": """
+<table>
+  <tr><th>항목</th><th>변경전</th><th>변경후</th></tr>
+  <tr><td>납입일</td><td>2026-06-23</td><td>2026-07-01</td></tr>
+</table>
+<p>회차<br>20<br>이사회결의일(결정일)<br>2026년 05월 26일</p>
+<h1>정정대상 공시서류의 최초제출일<br>2026년 05월 26일</h1>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.before, item.after) for item in parsed.changed_fields] == [
+        ("payment_date", date(2026, 6, 23), date(2026, 7, 1))
+    ]
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "20"),
+        ("board_decision_date", date(2026, 5, 26)),
+    ]
+    assert parsed.original_reference is not None
+    assert parsed.original_reference.first_submission_date == date(2026, 5, 26)
+    assert all(
+        item.source_section == "content.html"
+        for item in (*parsed.changed_fields, *parsed.snapshot_fields)
+    )
+    assert parsed.original_reference.source_section == "content.html"
+
+
+@pytest.mark.parametrize(
+    ("before_header", "after_header"),
+    [
+        ("정정 전", "정정 후"),
+        ("변경 전", "변경 후"),
+        ("정정 I 전", "정정 I 후"),
+    ],
+)
+def test_v2_parser_normalizes_spaced_change_headers(
+    before_header: str,
+    after_header: str,
+) -> None:
+    payload = {
+        "content": {
+            "html": f"""
+<table>
+  <tr><th>항목</th><th>{before_header}</th><th>{after_header}</th></tr>
+  <tr><td>납입일</td><td>2026-06-23</td><td>2026-07-01</td></tr>
+</table>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.before, item.after) for item in parsed.changed_fields] == [
+        ("payment_date", date(2026, 6, 23), date(2026, 7, 1))
+    ]
+    assert parsed.snapshot_fields == ()
+
+
+def test_v2_parser_rejects_incomplete_change_table_instead_of_snapshot_fallback() -> None:
+    payload = {
+        "content": {
+            "html": """
+<table>
+  <tr><th>항목</th><th>정정 전</th></tr>
+  <tr><td>납입일</td><td>2026-06-23</td></tr>
+</table>
+"""
+        }
+    }
+
+    with pytest.raises(DocumentExtractionError, match="change table"):
+        parse_upstage_document_response(
+            payload,
+            request_factory(),
+            parser_version="upstage-document-parse-v2",
+        )
+
+
+def test_v2_parser_rejects_conflicting_split_snapshot_values() -> None:
+    payload = {
+        "content": {"html": "<h1>회차<br>20</h1>"},
+        "elements": [{"html": "<table><tr><td>회차</td><td>21</td></tr></table>"}],
+    }
+
+    with pytest.raises(DocumentExtractionError, match="conflicting"):
+        parse_upstage_document_response(
+            payload,
+            request_factory(),
+            parser_version="upstage-document-parse-v2",
+        )
+
+
+def test_v2_parser_accepts_heading_only_snapshot_rows() -> None:
+    parsed = parse_upstage_document_response(
+        {
+            "content": {
+                "html": (
+                    "<h1>회차 | 20</h1>"
+                    "<p>| 17. 이사회결의일(결정일) "
+                    "I 2026년 05월 26일</p>"
+                )
+            }
+        },
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "20"),
+        ("board_decision_date", date(2026, 5, 26)),
+    ]
+    assert parsed.snapshot_fields[0].source_section == "content.html"
+
+
+def test_v2_parser_does_not_bind_narrative_field_mentions() -> None:
+    payload = {
+        "content": {
+            "html": """
+<p>납입일은 추후 변경될 수 있습니다.</p>
+<p>2026년 07월 01일</p>
+<p>회차</p>
+<p>20</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "20")
+    ]
+
+
+def test_v2_parser_keeps_multiple_html_tables_independent() -> None:
+    payload = {
+        "content": {
+            "html": """
+<table>
+  <tr><th>항목</th><th>변경전</th><th>변경후</th></tr>
+  <tr><td>납입일</td><td>2026-06-23</td><td>2026-07-01</td></tr>
+</table>
+<table>
+  <tr><th>항목</th><th>값</th></tr>
+  <tr><td>회차</td><td>20</td></tr>
+  <tr><td>이사회결의일(결정일)</td><td>2026년 05월 26일</td></tr>
+</table>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.after) for item in parsed.changed_fields] == [
+        ("payment_date", date(2026, 7, 1))
+    ]
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "20"),
+        ("board_decision_date", date(2026, 5, 26)),
+    ]
+
+
+def test_v2_parser_rejects_malformed_candidate_beside_valid_paragraph() -> None:
+    payload = {
+        "content": {
+            "text": (
+                '{"changed_fields":[{"field":"payment_date"}]}'
+            ),
+            "html": "<p>회차 | 20</p>",
+        }
+    }
+
+    with pytest.raises(DocumentExtractionError):
+        parse_upstage_document_response(
+            payload,
+            request_factory(),
+            parser_version="upstage-document-parse-v2",
+        )
+
+
+def test_v2_parser_rejects_changed_after_snapshot_conflict() -> None:
+    payload = {
+        "content": {
+            "html": """
+<table>
+  <tr><th>항목</th><th>변경전</th><th>변경후</th></tr>
+  <tr><td>납입일</td><td>2026-06-23</td><td>2026-07-01</td></tr>
+</table>
+<p>납입일 | 2026년 07월 02일</p>
+"""
+        }
+    }
+
+    with pytest.raises(DocumentExtractionError, match="conflicting"):
+        parse_upstage_document_response(
+            payload,
+            request_factory(),
+            parser_version="upstage-document-parse-v2",
+        )
 
 
 def test_snapshot_normalisation_rejects_invalid_field_instead_of_dropping() -> None:

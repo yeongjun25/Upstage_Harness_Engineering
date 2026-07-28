@@ -16,7 +16,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 import requests
 from jsonschema import ValidationError as JsonSchemaValidationError
@@ -282,17 +282,33 @@ _ORIGINAL_REFERENCE_ALIASES = frozenset(
         "정정대상 공시서류의 최초제출일",
     }
 )
+_KOREAN_DATE = re.compile(
+    r"(?P<year>[0-9]{4})\s*년\s*"
+    r"(?P<month>[0-9]{1,2})\s*월\s*"
+    r"(?P<day>[0-9]{1,2})\s*일"
+)
+
+
+def _header_role(cell: str) -> str:
+    normalized = cell.strip().lower()
+    # Document Parse can render a vertical rule as an isolated OCR "I".
+    normalized = re.sub(r"(?<![a-z])i(?![a-z])", "", normalized)
+    normalized = re.sub(r"[\s|/·:：]+", "", normalized)
+    return _HEADER_ALIASES.get(normalized, "")
 
 
 class _HtmlTableParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
-        self.rows: list[list[str]] = []
+        self.tables: list[list[list[str]]] = []
+        self._table: list[list[str]] | None = None
         self._row: list[str] | None = None
         self._cell: list[str] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "tr":
+        if tag == "table":
+            self._table = []
+        elif tag == "tr" and self._table is not None:
             self._row = []
         elif tag in {"td", "th"} and self._row is not None:
             self._cell = []
@@ -306,9 +322,53 @@ class _HtmlTableParser(HTMLParser):
             self._row.append("".join(self._cell).strip())
             self._cell = None
         elif tag == "tr" and self._row is not None:
-            if self._row:
-                self.rows.append(self._row)
+            if self._row and self._table is not None:
+                self._table.append(self._row)
             self._row = None
+        elif tag == "table" and self._table is not None:
+            if self._table:
+                self.tables.append(self._table)
+            self._table = None
+
+
+class _HtmlParagraphParser(HTMLParser):
+    _BLOCK_TAGS = frozenset(
+        {"p", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th"}
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks: list[tuple[str, str]] = []
+        self._parts: list[str] | None = None
+        self._block_tag: str | None = None
+
+    def handle_starttag(
+        self,
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+    ) -> None:
+        if tag in self._BLOCK_TAGS:
+            self._parts = []
+            self._block_tag = tag
+        elif tag == "br" and self._parts is not None:
+            self._flush()
+
+    def handle_data(self, data: str) -> None:
+        if self._parts is not None:
+            self._parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._BLOCK_TAGS and self._parts is not None:
+            self._flush()
+            self._parts = None
+            self._block_tag = None
+
+    def _flush(self) -> None:
+        assert self._parts is not None
+        text = " ".join("".join(self._parts).split())
+        if text and self._block_tag is not None:
+            self.blocks.append((self._block_tag, text))
+        self._parts = []
 
 
 def _json_objects(text: str) -> list[dict[str, Any]]:
@@ -333,18 +393,22 @@ def _json_objects(text: str) -> list[dict[str, Any]]:
     return candidates
 
 
-def _table_candidate(text: str, page: int | None) -> dict[str, Any] | None:
-    if "<table" not in text.lower():
+def _table_candidate_from_rows(
+    rows: list[list[str]],
+    page: int | None,
+    section: str | None = None,
+) -> dict[str, Any] | None:
+    if len(rows) < 2:
         return None
-    parser = _HtmlTableParser()
-    parser.feed(text)
-    if len(parser.rows) < 2:
-        return None
-    headers = [_HEADER_ALIASES.get(cell.strip().lower(), "") for cell in parser.rows[0]]
+    headers = [_header_role(cell) for cell in rows[0]]
     if not {"field", "before", "after"}.issubset(headers):
+        if {"before", "after"} & set(headers):
+            raise DocumentExtractionError(
+                "document change table has incomplete canonical headers"
+            )
         return None
     changes: list[dict[str, Any]] = []
-    for row in parser.rows[1:]:
+    for row in rows[1:]:
         mapped = {
             header: row[index].strip()
             for index, header in enumerate(headers)
@@ -360,18 +424,22 @@ def _table_candidate(text: str, page: int | None) -> dict[str, Any] | None:
             mapped["source_page"] = page
         else:
             mapped["source_page"] = None
-        mapped["source_section"] = mapped.get("source_section") or None
+        mapped["source_section"] = mapped.get("source_section") or section
         mapped["evidence_text"] = mapped.get("evidence_text") or None
         changes.append(mapped)
-    return {"changed_fields": changes} if changes else None
+    if not changes:
+        raise DocumentExtractionError(
+            "document change table has no canonical rows"
+        )
+    return {"changed_fields": changes}
 
 
-def _markup_rows(text: str) -> list[list[str]]:
+def _markup_tables(text: str) -> list[list[list[str]]]:
     if "<table" in text.lower():
         parser = _HtmlTableParser()
         parser.feed(text)
-        if parser.rows:
-            return parser.rows
+        if parser.tables:
+            return parser.tables
     rows: list[list[str]] = []
     for line in text.splitlines():
         stripped = line.strip()
@@ -383,20 +451,17 @@ def _markup_rows(text: str) -> list[list[str]]:
             for cell in cells
         ):
             rows.append(cells)
-    return rows
+    return [rows] if rows else []
 
 
-def _snapshot_candidate(
-    text: str,
+def _snapshot_candidate_from_rows(
+    rows: list[list[str]],
     page: int | None,
+    section: str | None = None,
 ) -> dict[str, Any] | None:
-    rows = _markup_rows(text)
     if not rows:
         return None
-    headers = [
-        _HEADER_ALIASES.get(cell.strip().lower(), "")
-        for cell in rows[0]
-    ]
+    headers = [_header_role(cell) for cell in rows[0]]
     has_header = {"field", "value"}.issubset(headers)
     data_rows = rows[1:] if has_header else rows
     snapshot_fields: list[dict[str, Any]] = []
@@ -422,8 +487,8 @@ def _snapshot_candidate(
         if not raw_label or not raw_value:
             continue
         compact_label = re.sub(r"\s+", "", raw_label)
-        evidence = mapped.get("evidence_text") or None
-        section = mapped.get("source_section") or None
+        evidence = mapped.get("evidence_text") or " | ".join(row)
+        source_section = mapped.get("source_section") or section
         source_page = mapped.get("source_page")
         if isinstance(source_page, str) and source_page.isdigit():
             source_page = int(source_page)
@@ -433,12 +498,15 @@ def _snapshot_candidate(
             re.sub(r"\s+", "", item)
             for item in _ORIGINAL_REFERENCE_ALIASES
         }:
+            normalized_reference = _paragraph_value(raw_value, None)
             original_reference = {
                 "schema_version": "1.0",
-                "first_submission_date": raw_value,
+                "first_submission_date": (
+                    normalized_reference or raw_value
+                ),
                 "evidence_text": evidence,
                 "source_page": source_page,
-                "source_section": section,
+                "source_section": source_section,
             }
             continue
         canonical_field = _FIELD_ALIASES.get(
@@ -447,14 +515,15 @@ def _snapshot_candidate(
         )
         if canonical_field is None:
             continue
+        normalized_value = _paragraph_value(raw_value, canonical_field)
         snapshot_fields.append(
             {
                 "schema_version": "1.0",
                 "field": canonical_field,
-                "value": raw_value,
+                "value": normalized_value or raw_value,
                 "evidence_text": evidence,
                 "source_page": source_page,
-                "source_section": section,
+                "source_section": source_section,
             }
         )
     if not snapshot_fields and original_reference is None:
@@ -463,6 +532,157 @@ def _snapshot_candidate(
         "snapshot_fields": snapshot_fields,
         "original_reference": original_reference,
     }
+
+
+def _table_fragment_candidates(
+    text: str,
+    page: int | None,
+    section: str | None,
+    *,
+    include_snapshots: bool,
+) -> tuple[list[dict[str, Any]], bool]:
+    candidates: list[dict[str, Any]] = []
+    tables = _markup_tables(text)
+    for rows in tables:
+        changed = _table_candidate_from_rows(rows, page, section)
+        if changed is not None:
+            candidates.append(changed)
+            continue
+        if not include_snapshots:
+            continue
+        snapshot = _snapshot_candidate_from_rows(rows, page, section)
+        if snapshot is not None:
+            candidates.append(snapshot)
+        blocks = [
+            cell
+            for row in rows
+            for cell in row
+            if cell.strip()
+        ]
+        vertical = _blocks_snapshot_candidate(blocks, page, section)
+        if vertical is not None:
+            candidates.append(vertical)
+    return candidates, bool(tables)
+
+
+def _paragraph_snapshot_candidate(
+    text: str,
+    page: int | None,
+    section: str | None = None,
+    *,
+    skip_table_cells: bool = False,
+) -> dict[str, Any] | None:
+    parser = _HtmlParagraphParser()
+    parser.feed(text)
+    blocks = [
+        block
+        for tag, block in parser.blocks
+        if not (skip_table_cells and tag in {"td", "th"})
+    ]
+    return _blocks_snapshot_candidate(blocks, page, section)
+
+
+def _blocks_snapshot_candidate(
+    blocks: list[str],
+    page: int | None,
+    section: str | None,
+) -> dict[str, Any] | None:
+    fields: dict[str, dict[str, Any]] = {}
+    original_reference: dict[str, Any] | None = None
+    for index, block in enumerate(blocks):
+        field, is_original = _paragraph_label(block)
+        if field is None and not is_original:
+            continue
+        value = _paragraph_value(block, field)
+        if value is None:
+            for candidate in blocks[index + 1 : index + 4]:
+                if _is_source_window(candidate):
+                    continue
+                next_field, next_is_original = _paragraph_label(candidate)
+                if next_field is not None or next_is_original:
+                    break
+                value = _paragraph_value(candidate, field)
+                if value is not None:
+                    break
+        if value is None:
+            continue
+        evidence = f"{block} | {value}"
+        if is_original:
+            original_reference = {
+                "schema_version": "1.0",
+                "first_submission_date": value,
+                "evidence_text": evidence,
+                "source_page": page,
+                "source_section": section,
+            }
+            continue
+        assert field is not None
+        fields.setdefault(
+            field,
+            {
+                "schema_version": "1.0",
+                "field": field,
+                "value": value,
+                "evidence_text": evidence,
+                "source_page": page,
+                "source_section": section,
+            },
+        )
+    if not fields and original_reference is None:
+        return None
+    return {
+        "snapshot_fields": list(fields.values()),
+        "original_reference": original_reference,
+    }
+
+
+def _paragraph_label(text: str) -> tuple[str | None, bool]:
+    label = re.sub(r"\s+I\s+", " | ", text)
+    label = re.sub(r"^[\s|/·\-I]+", "", label)
+    label = re.sub(r"^[0-9]+[.)]?\s*", "", label)
+    compact = re.sub(r"\s+", "", label)
+    compact = re.split(r"[|:：]", compact, maxsplit=1)[0]
+    original_aliases = {
+        re.sub(r"\s+", "", alias)
+        for alias in _ORIGINAL_REFERENCE_ALIASES
+    }
+    if compact in original_aliases:
+        return None, True
+    for alias, field in sorted(
+        _FIELD_ALIASES.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    ):
+        if re.sub(r"\s+", "", alias) == compact:
+            return field, False
+    return None, False
+
+
+def _paragraph_value(text: str, field: str | None) -> str | None:
+    if field in DATE_CHANGE_FIELDS or field is None:
+        match = _KOREAN_DATE.search(text)
+        if match is not None:
+            return (
+                f"{int(match.group('year')):04d}-"
+                f"{int(match.group('month')):02d}-"
+                f"{int(match.group('day')):02d}"
+            )
+        iso_match = re.search(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", text)
+        return iso_match.group(0) if iso_match is not None else None
+    if field == "bond_round":
+        inline_match = re.search(r"[|:：]\s*([0-9]+)\s*$", text)
+        if inline_match is not None:
+            return inline_match.group(1)
+    if _paragraph_label(text) != (None, False):
+        return None
+    stripped = text.strip(" \t|/·")
+    if field == "bond_round" and re.fullmatch(r"[0-9]+", stripped):
+        return stripped
+    return None
+
+
+def _is_source_window(text: str) -> bool:
+    return "source window" in text.lower()
 
 
 def _is_provider_candidate(candidate: dict[str, Any]) -> bool:
@@ -475,7 +695,11 @@ def _is_provider_candidate(candidate: dict[str, Any]) -> bool:
 
 
 def _canonical_provider_candidate(
-    candidate: dict[str, Any], request: DocumentExtractionRequest, *, page: int | None = None
+    candidate: dict[str, Any],
+    request: DocumentExtractionRequest,
+    *,
+    page: int | None = None,
+    section: str | None = None,
 ) -> dict[str, Any]:
     nested = candidate.get("extraction")
     if isinstance(nested, dict):
@@ -494,7 +718,7 @@ def _canonical_provider_candidate(
         item.setdefault("schema_version", "1.0")
         item.setdefault("evidence_text", None)
         item.setdefault("source_page", page)
-        item.setdefault("source_section", None)
+        item.setdefault("source_section", section)
         field = item.get("field")
         if isinstance(field, str):
             item["field"] = _FIELD_ALIASES.get(field.strip(), field.strip())
@@ -511,7 +735,7 @@ def _canonical_provider_candidate(
         item = dict(raw)
         item.setdefault("schema_version", "1.0")
         item.setdefault("source_page", page)
-        item.setdefault("source_section", None)
+        item.setdefault("source_section", section)
         field = item.get("field")
         if isinstance(field, str):
             stripped = field.strip()
@@ -529,7 +753,7 @@ def _canonical_provider_candidate(
         original_reference = dict(original_reference)
         original_reference.setdefault("schema_version", "1.0")
         original_reference.setdefault("source_page", page)
-        original_reference.setdefault("source_section", None)
+        original_reference.setdefault("source_section", section)
     return {
         "schema_version": "1.0",
         "submission_id": request.submission_id,
@@ -542,6 +766,72 @@ def _canonical_provider_candidate(
         "call_option_change": candidate.get("call_option_change"),
         "extraction_confidence": candidate.get("extraction_confidence"),
     }
+
+
+def _merge_document_extractions(
+    extractions: list[DocumentExtraction],
+    submission_id: str,
+) -> DocumentExtraction:
+    changed_fields: dict[str, DocumentChangedField] = {}
+    snapshot_fields: dict[str, DocumentSnapshotField] = {}
+    original_reference: DocumentOriginalReference | None = None
+    scalar_fields: dict[str, Any] = {
+        "correction_reason": None,
+        "collateral_change": None,
+        "put_option_change": None,
+        "call_option_change": None,
+        "extraction_confidence": None,
+    }
+    for extraction in extractions:
+        for item in extraction.changed_fields:
+            existing = changed_fields.get(item.field)
+            if existing is not None and (
+                existing.before != item.before or existing.after != item.after
+            ):
+                raise DocumentExtractionError(
+                    f"conflicting provider changed field: {item.field}"
+                )
+            changed_fields.setdefault(item.field, item)
+        for item in extraction.snapshot_fields:
+            existing = snapshot_fields.get(item.field)
+            if existing is not None and existing.value != item.value:
+                raise DocumentExtractionError(
+                    f"conflicting provider snapshot field: {item.field}"
+                )
+            snapshot_fields.setdefault(item.field, item)
+        reference = extraction.original_reference
+        if reference is not None:
+            if (
+                original_reference is not None
+                and original_reference.first_submission_date
+                != reference.first_submission_date
+            ):
+                raise DocumentExtractionError(
+                    "conflicting provider original reference"
+                )
+            if original_reference is None:
+                original_reference = reference
+        for field in scalar_fields:
+            value = getattr(extraction, field)
+            existing = scalar_fields[field]
+            if value is not None and existing is not None and value != existing:
+                raise DocumentExtractionError(
+                    f"conflicting provider extraction field: {field}"
+                )
+            if existing is None:
+                scalar_fields[field] = value
+    for field in changed_fields.keys() & snapshot_fields.keys():
+        if changed_fields[field].after != snapshot_fields[field].value:
+            raise DocumentExtractionError(
+                f"conflicting provider current field: {field}"
+            )
+    return DocumentExtraction(
+        submission_id=submission_id,
+        changed_fields=list(changed_fields.values()),
+        snapshot_fields=tuple(snapshot_fields.values()),
+        original_reference=original_reference,
+        **scalar_fields,
+    )
 
 
 def parse_upstage_document_response(
@@ -559,60 +849,90 @@ def parse_upstage_document_response(
     if not isinstance(payload, dict):
         raise DocumentExtractionError("Document Parse response must be an object")
 
-    candidates: list[tuple[dict[str, Any], int | None]] = []
+    candidates: list[tuple[dict[str, Any], int | None, str | None]] = []
     if _is_provider_candidate(payload):
-        candidates.append((payload, None))
+        candidates.append((payload, None, "response"))
     for wrapper_name in ("result", "content"):
         wrapper = payload.get(wrapper_name)
         if isinstance(wrapper, dict) and (
             _is_provider_candidate(wrapper)
         ):
-            candidates.append((wrapper, None))
+            candidates.append((wrapper, None, wrapper_name))
 
-    fragments: list[tuple[str, int | None]] = []
-    containers: list[dict[str, Any]] = [payload]
+    fragments: list[tuple[str, int | None, str]] = []
+    containers: list[tuple[dict[str, Any], str]] = [(payload, "response")]
     for key in ("content", "result"):
         if isinstance(payload.get(key), dict):
-            containers.append(payload[key])
+            containers.append((payload[key], key))
     elements = payload.get("elements")
     if isinstance(elements, list):
-        containers.extend(item for item in elements if isinstance(item, dict))
-    for container in containers:
+        containers.extend(
+            (item, f"elements[{index}]")
+            for index, item in enumerate(elements)
+            if isinstance(item, dict)
+        )
+    for container, container_path in containers:
         raw_page = container.get("page", container.get("page_number"))
         page = raw_page if isinstance(raw_page, int) and not isinstance(raw_page, bool) else None
         for key in ("content", "text", "markdown", "html", "table"):
             value = container.get(key)
             if isinstance(value, str) and value.strip():
-                fragments.append((value, page))
+                fragments.append((value, page, f"{container_path}.{key}"))
 
-    for text, page in fragments:
+    for text, page, section in fragments:
         decoded = html.unescape(text)
         for candidate in _json_objects(decoded):
             if _is_provider_candidate(candidate):
-                candidates.append((candidate, page))
-        table = _table_candidate(decoded, page)
-        if table is not None:
-            candidates.append((table, page))
+                candidates.append((candidate, page, section))
+        table_candidates, has_tables = _table_fragment_candidates(
+            decoded,
+            page,
+            section,
+            include_snapshots=(
+                parser_version == "upstage-document-parse-v2"
+            ),
+        )
+        candidates.extend(
+            (candidate, page, section)
+            for candidate in table_candidates
+        )
         if parser_version == "upstage-document-parse-v2":
-            snapshot = _snapshot_candidate(decoded, page)
-            if snapshot is not None:
-                candidates.append((snapshot, page))
+            paragraph_snapshot = _paragraph_snapshot_candidate(
+                decoded,
+                page,
+                section,
+                skip_table_cells=has_tables,
+            )
+            if paragraph_snapshot is not None:
+                candidates.append((paragraph_snapshot, page, section))
         plain = _HTML_TAG.sub(" ", decoded)
         if plain != decoded:
             for candidate in _json_objects(plain):
                 if _is_provider_candidate(candidate):
-                    candidates.append((candidate, page))
+                    candidates.append((candidate, page, section))
 
-    last_error: Exception | None = None
-    for candidate, page in candidates:
+    parsed_candidates: list[DocumentExtraction] = []
+    for candidate, page, section in candidates:
         try:
-            canonical = _canonical_provider_candidate(candidate, request, page=page)
-            return normalise_document_extraction(canonical)
+            canonical = _canonical_provider_candidate(
+                candidate,
+                request,
+                page=page,
+                section=section,
+            )
+            parsed_candidates.append(normalise_document_extraction(canonical))
         except (DocumentExtractionError, ValidationError, ValueError, TypeError) as error:
-            last_error = error
+            raise DocumentExtractionError(
+                "Document Parse candidate violates the canonical contract"
+            ) from error
+    if parsed_candidates:
+        return _merge_document_extractions(
+            parsed_candidates,
+            request.submission_id,
+        )
     raise DocumentExtractionError(
         "Document Parse content has no valid canonical extraction"
-    ) from last_error
+    )
 
 
 def validate_document_extraction(
@@ -677,6 +997,7 @@ def extract_with_cache(
     structured_snapshot: CBSubmissionSnapshot | None = None,
     *,
     extraction_schema_version: str = "1.0",
+    extraction_validator: Callable[[DocumentExtraction], None] | None = None,
 ) -> DocumentExtractionResult:
     """Apply Replay mode policy and keep an unavailable document non-fatal."""
     if not request.call_required:
@@ -705,6 +1026,8 @@ def extract_with_cache(
             if lookup.warning_codes:
                 return _warning_result(lookup.warning_codes)
             return None
+        if extraction_validator is not None:
+            extraction_validator(lookup.payload)
         result = validate_document_extraction(
             lookup.payload, request, structured_snapshot, source="cache"
         )
@@ -727,6 +1050,8 @@ def extract_with_cache(
         candidate = normalise_document_extraction(adapter.extract(request))
         if candidate.submission_id != request.submission_id:
             raise DocumentExtractionError("document response submission does not match request")
+        if extraction_validator is not None:
+            extraction_validator(candidate)
         # JSON Schema applies to the canonical internal JSON, not provider layout.
         validate_json_schema(instance=candidate.model_dump(mode="json"), schema=schema)
         cache_written = cache.write(

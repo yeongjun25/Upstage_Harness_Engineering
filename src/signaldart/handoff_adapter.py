@@ -28,6 +28,7 @@ from .event_registry import (
 )
 from .document_ai import _document_schema, document_cache_key
 from .replay_loader import load_replay_case
+from .reporting import _promote_noreplace
 from .schemas import (
     AnalysisScope,
     CorpCode,
@@ -388,7 +389,7 @@ def build_replay_case(
         raise FileExistsError(f"Replay case already exists: {stage_plan.case_id}")
     staging_parent = Path(
         tempfile.mkdtemp(
-            prefix=f".{stage_plan.case_id}.staging-",
+            prefix=".s-",
             dir=output_root_resolved,
         )
     )
@@ -454,7 +455,7 @@ def build_replay_case(
         )
         for stage in stage_plan.stages:
             load_replay_case(staging_parent, stage_plan.case_id, stage.name)
-        staging_case.replace(final_case)
+        _promote_noreplace(staging_case, final_case)
     except Exception:
         if staging_parent.exists():
             shutil.rmtree(staging_parent)

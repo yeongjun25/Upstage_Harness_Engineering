@@ -151,7 +151,11 @@ class ValidatedJsonCache:
             "payload": serialized,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{cache_key}.", suffix=".tmp", dir=path.parent)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".cache-",
+            suffix=".tmp",
+            dir=path.parent,
+        )
         try:
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(canonical_json_bytes(record))

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import signaldart.handoff_adapter as handoff_adapter
 from signaldart.ai_cache import ValidatedJsonCache, payload_sha256
 from signaldart.handoff_adapter import (
     HandoffIntegrityError,
@@ -749,6 +750,78 @@ def test_explicit_document_backed_missing_cb_builds_sparse_snapshot(
     } == {expected_cache_path}
 
 
+def test_replay_staging_prefix_stays_short_for_windows_cache_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_root = tmp_path / "handoff"
+    _write_handoff(
+        source_root,
+        entries=_without_structured_row("20260701000001"),
+    )
+    plan_path = tmp_path / "sparse-plan.yaml"
+    _write_sparse_stage_plan(plan_path, declared=True)
+    source_bundle = load_handoff_bundle(source_root)
+    stage_plan = load_stage_plan(plan_path)
+    cache_root = tmp_path / "cache"
+    prepare_document_cache(
+        source_bundle,
+        stage_plan,
+        cache_root,
+        _SparseExtractor(),
+    )
+    document = source_bundle.file("documents/20260701000001.zip")
+    key = document_cache_key(
+        document.data,
+        "1.0",
+        "upstage-document-parse-v2",
+    )
+    relative_cache_path = (
+        Path(stage_plan.case_id)
+        / "ai_cache"
+        / "document_ai"
+        / f"{key}.json"
+    )
+    desired_output_root_length = 244 - len(os.fspath(relative_cache_path)) - 1
+    padding_length = (
+        desired_output_root_length
+        - len(os.fspath(tmp_path))
+        - 1
+    )
+    if padding_length < 1:
+        pytest.skip("pytest temporary root is too long for this boundary test")
+    output_root = tmp_path / ("x" * padding_length)
+    final_cache_path = output_root / relative_cache_path
+    assert 240 <= len(os.fspath(final_cache_path)) < 250
+    original_mkdtemp = handoff_adapter.tempfile.mkdtemp
+    prefixes: list[str] = []
+
+    def record_mkdtemp(*args, **kwargs):
+        prefixes.append(kwargs["prefix"])
+        return original_mkdtemp(*args, **kwargs)
+
+    monkeypatch.setattr(
+        handoff_adapter.tempfile,
+        "mkdtemp",
+        record_mkdtemp,
+    )
+    build_replay_case(
+        source_bundle,
+        stage_plan,
+        load_watchlist(ROOT / "config" / "watchlist.csv"),
+        output_root,
+        preseeded_document_cache_root=cache_root,
+    )
+
+    assert prefixes == [".s-"]
+    assert final_cache_path.is_file()
+    assert load_replay_case(
+        output_root,
+        stage_plan.case_id,
+        "T1",
+    ).manifest.case_id == stage_plan.case_id
+
+
 def test_missing_cb_without_document_declaration_fails(tmp_path: Path) -> None:
     source_root = tmp_path / "handoff"
     _write_handoff(
@@ -967,6 +1040,43 @@ def test_build_preserves_source_and_refuses_destination_overwrite(
     assert _tree_hash(first) == first_hash
 
 
+def test_promotion_does_not_replace_concurrently_created_case(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_root = tmp_path / "handoff"
+    _write_handoff(source_root, entries=_complete_source_entries())
+    plan_path = tmp_path / "stage-plan.yaml"
+    _write_stage_plan(plan_path)
+    output_root = tmp_path / "replay" / "cases"
+    final_case = output_root / "watchlist-8-cb"
+    original_load = handoff_adapter.load_replay_case
+
+    def load_and_create_destination(root, case_id, stage):
+        bundle = original_load(root, case_id, stage)
+        if stage == "T2":
+            final_case.mkdir()
+        return bundle
+
+    monkeypatch.setattr(
+        handoff_adapter,
+        "load_replay_case",
+        load_and_create_destination,
+    )
+
+    with pytest.raises(FileExistsError):
+        build_replay_case(
+            load_handoff_bundle(source_root),
+            load_stage_plan(plan_path),
+            load_watchlist(ROOT / "config" / "watchlist.csv"),
+            output_root,
+        )
+
+    assert final_case.is_dir()
+    assert not tuple(final_case.iterdir())
+    assert not list(output_root.glob(".s-*"))
+
+
 def test_failed_submission_closure_leaves_no_partial_case(
     tmp_path: Path,
 ) -> None:
@@ -997,7 +1107,7 @@ stages:
         )
 
     assert not (output_root / "broken-case").exists()
-    assert not list(output_root.glob(".broken-case.staging-*"))
+    assert not list(output_root.glob(".s-*"))
 
 
 def _financial_envelope(

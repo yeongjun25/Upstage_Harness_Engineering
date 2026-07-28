@@ -134,3 +134,56 @@ correction acceptance를 통과로 표시하지 않는다.
 특히 agent가 원문 검토자를 대신해 `human_verified`를 생성하지 않는다.
 대표 source document의 commit 또한 OpenDART source terms/reuse 검토 후에만
 별도로 결정한다.
+
+## 2026-07-28 credential-gated 실행 결과
+
+credential 값은 출력하지 않고 존재 여부만 확인했다.
+`UPSTAGE_API_KEY=True`, `UPSTAGE_SOLAR_URL=True`였고,
+Document AI는 client default endpoint를 사용했다.
+
+Document Parse 실응답에서 paragraph, heading, vertical table, 한국어 날짜와
+OCR 구분자 변형을 확인했다. 분리된 provider 후보는 필드별로 병합하고
+상충 값은 거부하도록 했으며, cache 게시 전에 stage plan의 안정 키와
+최초제출일을 검증한다. OpenDART XML에서 인접한 핵심 label/value는 PDF
+transport에서 같은 줄로 유지한다. 최종 cache 결과는 다음과 같다.
+
+- active Document AI cache: 5건
+- 모든 근거 locator: `content.html`
+- 원공시 `20260526000523`: 회차 `20`, 이사회결의일 `2026-05-26`
+- 정정 4건의 최초제출일: 모두 `2026-05-26`
+- 두 번째 cache 준비 실행: 5건 모두 `source=cache`
+- network 호출을 금지한 extractor 재검증: 5건, 호출 0회
+
+새 cache로 correction Replay case를 round-trip 생성했다.
+
+- T1: 신규 1건, 사건
+  `CB-00101044-20260526-20`, correction count `0`
+- T2: 신규 정정 4건, 같은 사건, correction count `4`
+- T2 반복: 신규 0건, event 처리 0건, duplicate skip 5건
+- 최종 snapshot: 회차 `20`, 납입일 `2026-07-01`,
+  만기일 `2029-07-01`, 전환 시작일 `2027-07-01`,
+  전환 종료일 `2029-06-01`, 권면총액 `50,800,000,000 KRW`
+- Document AI fallback: 세 실행 모두 0건
+
+실행 상태는 `partial_success`다. sparse 원공시와 재무 필수 계정 부재로
+`DOCUMENT_BACKED_SPARSE_INPUT`, `REQUIRED_ACCOUNT_NOT_FOUND`가 유지되며,
+이는 사건 연결 실패가 아니라 명시적인 데이터 품질 상태다.
+
+Solar Open 2 acceptance는 아직 통과가 아니다. 설정된 공식 Chat
+Completions endpoint에 model `solar-open-2` 최소 요청을 보냈을 때 HTTP
+400 `invalid_request_body`와 “requested model is invalid or no longer
+supported”가 반환됐다. 따라서 세 실행 모두
+`SOLAR_VALIDATION_FAILED`와 검증된 deterministic template fallback을
+기록했다. 현재 API가 제공하는 다른 Solar model로 계약을 변경할지는
+별도 결정이 필요하며 이 실행에서 임의 변경하지 않았다.
+
+이전 개발 cache 7건과 이전 생성 case 1건은 삭제하지 않고 각각
+`state/cache/quarantine`과
+`state/quarantine/replay-cases` 아래에 격리했다.
+원본 handoff bytes는 변경하지 않았다.
+
+`expected.yaml`과 `human_verified`는 아직 생성하지 않았다. 위 5건
+근거와 최종 snapshot을 사람이 원문 대조해 승인한 뒤에만 생성한다.
+
+live parser/cache 보강 후 전체 회귀 검증은
+`1042 passed, 7 skipped, 2 deselected`로 통과했다.

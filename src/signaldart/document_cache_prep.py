@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable, Literal
+
 from .ai_cache import ValidatedJsonCache
 from .disclosure_pipeline import (
     NormalizationError,
@@ -14,16 +16,26 @@ from .handoff_adapter import (
     HandoffStagePlan,
     _consolidated_rows,
 )
-from .schemas import AiMode, DocumentExtractionRequest
+from .schemas import (
+    AiMode,
+    DocumentExtraction,
+    DocumentExtractionRequest,
+    WarningCode,
+)
 
 
 EXTRACTION_SCHEMA_VERSION = "1.0"
 DOCUMENT_ADAPTER_VERSION = "upstage-document-parse-v2"
 _STABLE_FIELDS = frozenset({"bond_round", "board_decision_date"})
+_MAX_EXTRACTION_ATTEMPTS = 3
 
 
 class DocumentCachePreparationError(RuntimeError):
     """The declared document set cannot become a validated Replay cache."""
+
+
+class DocumentCachePublicationError(DocumentCachePreparationError):
+    """A validated live extraction could not be published atomically."""
 
 
 def prepare_document_cache(
@@ -31,6 +43,10 @@ def prepare_document_cache(
     stage_plan: HandoffStagePlan,
     cache_root: Path,
     extractor: DocumentExtractor,
+    *,
+    result_observer: (
+        Callable[[str, Literal["live", "cache"]], None] | None
+    ) = None,
 ) -> tuple[str, ...]:
     """Extract exactly the plan-declared document set, reusing valid cache hits."""
     if extractor.adapter_version != DOCUMENT_ADAPTER_VERSION:
@@ -93,25 +109,17 @@ def prepare_document_cache(
             document_bytes=source.data,
             call_required=True,
         )
-        result = extract_with_cache(
-            request,
-            extractor,
-            cache,
-            extraction_schema_version=EXTRACTION_SCHEMA_VERSION,
-        )
-        extraction = result.extraction
-        if extraction is None:
-            raise DocumentCachePreparationError(
-                f"document extraction is unavailable: {submission_id}"
-            )
-        if submission_id in stage_plan.document_backed_submission_ids:
-            fields = {item.field for item in extraction.snapshot_fields}
-            if not _STABLE_FIELDS.issubset(fields):
-                raise DocumentCachePreparationError(
-                    f"document extraction lacks stable keys: {submission_id}"
-                )
         original_id = linked_originals.get(submission_id)
-        if original_id is not None:
+
+        def require_plan_fields(extraction: DocumentExtraction) -> None:
+            if submission_id in stage_plan.document_backed_submission_ids:
+                fields = {item.field for item in extraction.snapshot_fields}
+                if not _STABLE_FIELDS.issubset(fields):
+                    raise DocumentCachePreparationError(
+                        f"document extraction lacks stable keys: {submission_id}"
+                    )
+            if original_id is None:
+                return
             original = disclosures.get(original_id)
             if original is None:
                 raise DocumentCachePreparationError(
@@ -125,6 +133,40 @@ def prepare_document_cache(
                 raise DocumentCachePreparationError(
                     f"document original reference contradicts link: {submission_id}"
                 )
+
+        last_error: DocumentCachePreparationError | None = None
+        for _ in range(_MAX_EXTRACTION_ATTEMPTS):
+            try:
+                result = extract_with_cache(
+                    request,
+                    extractor,
+                    cache,
+                    extraction_schema_version=EXTRACTION_SCHEMA_VERSION,
+                    extraction_validator=require_plan_fields,
+                )
+                if WarningCode.AI_CACHE_INVALID in result.warning_codes:
+                    raise DocumentCachePublicationError(
+                        f"document cache publication failed: {submission_id}"
+                    )
+                extraction = result.extraction
+                if extraction is None:
+                    raise DocumentCachePreparationError(
+                        f"document extraction is unavailable: {submission_id}"
+                    )
+                break
+            except DocumentCachePublicationError:
+                raise
+            except DocumentCachePreparationError as error:
+                last_error = error
+        else:
+            assert last_error is not None
+            raise last_error
+        if result.source not in {"live", "cache"}:
+            raise DocumentCachePreparationError(
+                f"document cache source is invalid: {submission_id}"
+            )
+        if result_observer is not None:
+            result_observer(submission_id, result.source)
     return extraction_ids
 
 

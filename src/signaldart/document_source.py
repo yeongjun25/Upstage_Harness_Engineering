@@ -34,6 +34,18 @@ SUPPORTED_ANCHORS = (
 )
 _SUBMISSION_ID = re.compile(r"^[0-9]{14}$")
 _DRIVE_PATH = re.compile(r"^[A-Za-z]:")
+_DATE_VALUE = re.compile(
+    r"^(?:\|?\s*)?(?:"
+    r"[0-9]{4}\s*년\s*[0-9]{1,2}\s*월\s*[0-9]{1,2}\s*일"
+    r"|[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r")\s*$"
+)
+_DATE_VALUE_ANCHORS = (
+    "최초제출일",
+    "이사회결의일",
+    "납입일",
+    "사채만기일",
+)
 _BLOCK_TAGS = frozenset(
     {
         "br",
@@ -225,14 +237,45 @@ def _selected_context(lines: list[str]) -> str:
         end = min(index + CONTEXT_LINE_RADIUS + 1, len(lines))
         selected.update(range(start, end))
 
+    selected_indices = sorted(selected)
     sections: list[str] = []
     previous: int | None = None
-    for index in sorted(selected):
+    position = 0
+    while position < len(selected_indices):
+        index = selected_indices[position]
         if previous is not None and index != previous + 1:
             sections.append("--- source window ---")
-        sections.append(lines[index])
+        line = lines[index]
+        next_index = (
+            selected_indices[position + 1]
+            if position + 1 < len(selected_indices)
+            else None
+        )
+        combined = None
+        if next_index == index + 1:
+            combined = _inline_source_value(line, lines[next_index])
+        if combined is None:
+            sections.append(line)
+        else:
+            sections.append(combined)
+            previous = next_index
+            position += 2
+            continue
         previous = index
+        position += 1
     return "\n".join(sections)
+
+
+def _inline_source_value(label: str, value: str) -> str | None:
+    stripped_value = value.strip()
+    if "회차" in label and re.fullmatch(r"\|?\s*[0-9]+\s*", stripped_value):
+        return f"{label} | {stripped_value.strip(' |')}"
+    if (
+        any(anchor in label for anchor in _DATE_VALUE_ANCHORS)
+        and _DATE_VALUE.fullmatch(stripped_value)
+    ):
+        return f"{label} | {stripped_value.strip(' |')}"
+    return None
 
 
 def _render_pdf(text: str, submission_id: str) -> bytes:

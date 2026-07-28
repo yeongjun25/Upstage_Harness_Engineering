@@ -45,18 +45,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     kwargs = {"api_key": api_key}
     if args.endpoint:
         kwargs["endpoint"] = args.endpoint
+    prepared_sources: dict[str, str] = {}
+
+    def record_source(submission_id: str, source: str) -> None:
+        prepared_sources[submission_id] = source
+
     try:
         prepared = prepare_document_cache(
             load_handoff_bundle(args.handoff_root),
             load_stage_plan(args.stage_plan),
             args.cache_root,
             UpstageDocumentExtractor(**kwargs),
+            result_observer=record_source,
         )
     except (DocumentCachePreparationError, HandoffError, OSError) as error:
         print(str(error), file=sys.stderr)
         return 2
     for submission_id in prepared:
-        print(f"prepared_submission_id={submission_id}")
+        print(
+            f"prepared_submission_id={submission_id} "
+            f"source={prepared_sources[submission_id]}"
+        )
     return 0
 
 
