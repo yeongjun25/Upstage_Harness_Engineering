@@ -60,6 +60,12 @@ Manifest에 기록된 OpenDART endpoints:
 20260629000396
 ```
 
+위 5개 raw OpenDART document archive는 비공개 LMS/Timely Skill에만 포함하며
+license status는 `license_review_required`이다. 사람의 재배포 약관 검토가
+끝날 때까지 public Git과 공개 배포에서는 계속 제외한다. 이 상태 표시는
+기존 OpenDART 출처, checksum provenance, 지정된 case 범위와 아래
+이용·주장 경계를 변경하지 않는다.
+
 첫 네 건은 구조화된 동일 접수 응답이 없어 checksum으로 묶인 OpenDART
 document archive를 Document AI로 파싱해야 한다. 마지막 건의 구조화 응답도
 같은 사건 연결과 최종 snapshot을 교차 확인하는 데 사용한다.

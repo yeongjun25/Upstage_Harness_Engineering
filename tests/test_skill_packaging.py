@@ -90,6 +90,14 @@ def test_collect_source_files_includes_latest_runtime_contracts() -> None:
     assert all(not item.endswith(".pyc") for item in relative)
 
 
+def test_tracked_license_reference_marks_private_raw_archives_for_review() -> None:
+    sources = (
+        ROOT / "references" / "sources-and-licenses.md"
+    ).read_text(encoding="utf-8")
+
+    assert "license_review_required" in sources
+
+
 def test_sha256_file_matches_known_bytes(tmp_path: Path) -> None:
     artifact = tmp_path / "artifact.txt"
     artifact.write_bytes(b"SignalDART\n")
