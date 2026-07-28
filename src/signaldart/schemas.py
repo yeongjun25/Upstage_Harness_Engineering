@@ -1933,6 +1933,7 @@ class RunContext(StrictModel):
 
 class ReportingBundle(StrictModel):
     run_context: RunContext
+    submissions: list[DisclosureSummary]
     results: list[AnalysisResult] = Field(default_factory=list)
     portfolio_analyses: list[PortfolioAnalysis] = Field(default_factory=list)
     evidence: list[EvidenceRecord] = Field(default_factory=list)

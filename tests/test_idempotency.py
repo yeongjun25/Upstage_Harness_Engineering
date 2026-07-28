@@ -13,7 +13,10 @@ import yaml
 
 import signaldart.runner as runner_module
 from signaldart.config import ConfigError
-from signaldart.output_contracts import OutputValidationError
+from signaldart.output_contracts import (
+    OutputValidationError,
+    validate_reporting_bundle,
+)
 from signaldart.replay_loader import load_replay_case
 from signaldart.runner import (
     RunnerExecutionError,
@@ -2448,6 +2451,70 @@ def test_unmatched_correction_is_warned_and_not_appended_twice(
         and record.event_id is None
         for record in second_bundle.evidence
     )
+    eventless_correction = next(
+        record
+        for record in second_bundle.evidence
+        if record.claim_code
+        == "PORTFOLIO_CORRECTION_SUBMISSION"
+        and record.event_id is None
+    )
+    reclassified_evidence = [
+        record.model_copy(
+            update={"claim_code": "PORTFOLIO_SUBMISSION"}
+        )
+        if record.evidence_id == eventless_correction.evidence_id
+        else record
+        for record in second_bundle.evidence
+    ]
+    lowered_metrics = [
+        metric.model_copy(update={"count": 0, "evidence_ids": []})
+        if metric.metric_code == "correction_submission_count"
+        else metric
+        for metric in second_portfolio.metrics
+    ]
+    with pytest.raises(
+        OutputValidationError,
+        match="canonical identity|malformed portfolio submission",
+    ):
+        validate_reporting_bundle(
+            second_bundle.model_copy(
+                update={
+                    "evidence": reclassified_evidence,
+                    "portfolio_analyses": [
+                        second_portfolio.model_copy(
+                            update={
+                                "correction_submission_count": 0,
+                                "metrics": lowered_metrics,
+                            }
+                        )
+                    ],
+                }
+            )
+        )
+    original_source = next(
+        record
+        for record in second_bundle.evidence
+        if record.claim_code == "PORTFOLIO_SUBMISSION"
+    )
+    fabricated_submission_id = "20260101009999"
+    rewritten_evidence = [
+        record.model_copy(
+            update={
+                "submission_id": fabricated_submission_id,
+                "source_submission_id": fabricated_submission_id,
+                "normalized_value": fabricated_submission_id,
+            }
+        )
+        if record.evidence_id == original_source.evidence_id
+        else record
+        for record in second_bundle.evidence
+    ]
+    with pytest.raises(OutputValidationError, match="canonical identity"):
+        validate_reporting_bundle(
+            second_bundle.model_copy(
+                update={"evidence": rewritten_evidence}
+            )
+        )
     assert third.new_submissions_found == 0
     assert state.processed_submission_ids == [
         "20260701000001",

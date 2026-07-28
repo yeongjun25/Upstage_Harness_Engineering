@@ -612,6 +612,7 @@ def _run_replay_locked(
             watchlist_count=len(watchlist),
             new_submissions_found=len(new_ids),
         ),
+        submissions=list(scoped_disclosures),
         results=results,
         portfolio_analyses=[portfolio],
         evidence=evidence,

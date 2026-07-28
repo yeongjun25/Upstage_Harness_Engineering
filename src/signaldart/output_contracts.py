@@ -18,8 +18,10 @@ from typing import Any
 
 from pydantic import BaseModel, model_validator
 
+from signaldart.evidence import make_evidence_id
 from signaldart.schemas import (
     AnalysisScope,
+    EvidenceCanonicalKey,
     EvaluationStatus,
     OutputManifest as SchemaOutputManifest,
     ReportingBundle,
@@ -90,6 +92,7 @@ EVIDENCE_HEADERS = (
 )
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_CANONICAL_EVIDENCE_ID_PATTERN = re.compile(r"^EV-[0-9a-f]{16}$")
 _SAFE_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
 _WINDOWS_RESERVED_NAMES = {
     "CON",
@@ -421,6 +424,23 @@ def _allowed_submission_metric_codes(record: Any) -> set[str]:
     return allowed
 
 
+def _expected_evidence_id(record: Any) -> str:
+    return make_evidence_id(
+        EvidenceCanonicalKey(
+            claim_code=record.claim_code,
+            event_id=record.event_id,
+            submission_id=record.submission_id,
+            source_type=record.source_type,
+            source_submission_id=record.source_submission_id,
+            field_or_account=record.field_or_account,
+            normalized_value=record.normalized_value,
+            unit=record.unit,
+            formula=record.formula,
+            result=record.result,
+        )
+    )
+
+
 def _validate_result_f1(
     result: Any,
     evidence_by_id: dict[str, Any],
@@ -658,6 +678,17 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
     if len(evidence_ids) != len(set(evidence_ids)):
         raise OutputValidationError("duplicate evidence_id in reporting bundle")
     known_evidence_ids = set(evidence_ids)
+    typed_submission_ids = [
+        submission.submission_id for submission in bundle.submissions
+    ]
+    if len(typed_submission_ids) != len(set(typed_submission_ids)):
+        raise OutputValidationError(
+            "reporting bundle contains duplicate typed submissions"
+        )
+    typed_submissions = {
+        submission.submission_id: submission
+        for submission in bundle.submissions
+    }
 
     evidence_by_id = {record.evidence_id: record for record in bundle.evidence}
     for record in bundle.evidence:
@@ -674,12 +705,46 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                 f"evidence {record.evidence_id} stage does not match run context"
             )
         if (
+            _CANONICAL_EVIDENCE_ID_PATTERN.fullmatch(
+                record.evidence_id
+            )
+            and record.evidence_id != _expected_evidence_id(record)
+        ):
+            raise OutputValidationError(
+                f"evidence {record.evidence_id} does not match its "
+                "canonical identity"
+            )
+        if (
             _looks_like_submission_metric_evidence(record)
             and not _is_submission_metric_evidence(record)
         ):
             raise OutputValidationError(
                 f"evidence {record.evidence_id} has malformed portfolio "
                 "submission provenance"
+            )
+    for submission_id, submission in typed_submissions.items():
+        records = [
+            record
+            for record in bundle.evidence
+            if (
+                record.submission_id == submission_id
+                and _is_submission_metric_evidence(record)
+            )
+        ]
+        expected_claim = (
+            "PORTFOLIO_CORRECTION_SUBMISSION"
+            if submission.is_correction
+            else "PORTFOLIO_SUBMISSION"
+        )
+        if (
+            len(records) != 1
+            or records[0].corp_code != submission.corp_code
+            or records[0].claim_code != expected_claim
+        ):
+            raise OutputValidationError(
+                "malformed portfolio submission provenance: typed "
+                f"submission {submission_id} is not bound to exactly "
+                "one portfolio source evidence record"
             )
     _validate_parent_graph(bundle)
     evidence_event_corps = _validate_evidence_owner_graph(evidence_by_id)
@@ -981,6 +1046,14 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
             return by_submission
 
         submissions = submission_records(submission_metric)
+        if (
+            analysis.scope is context.scope
+            and set(submissions) != set(typed_submissions)
+        ):
+            raise OutputValidationError(
+                f"portfolio analysis {analysis.scope.value} submission "
+                "metric does not cover the typed submission scope"
+            )
         corrections = {
             submission_id: record
             for submission_id, record in submissions.items()

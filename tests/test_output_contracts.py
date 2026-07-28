@@ -24,7 +24,9 @@ from signaldart.schemas import (
     AnalysisScope,
     ChangeDimension,
     ConfidenceLevel,
+    CorrectionKind,
     DataQuality,
+    DisclosureSummary,
     EvaluationStatus,
     EvidenceRecord,
     OcfStatus,
@@ -49,6 +51,7 @@ SUBMISSION_ID = "20260710000002"
 ORIGINAL_SUBMISSION_ID = "20260701000001"
 HISTORY_EVENT_ID = "CB-00126380-20260620-1"
 HISTORY_SUBMISSION_ID = "20260620000003"
+UNMATCHED_SUBMISSION_ID = "20260709000004"
 
 REQUIRED_METRIC_CODES = (
     "submission_count",
@@ -211,6 +214,28 @@ def reporting_bundle_factory(
     extra_sentence: str | None = None,
     scope: AnalysisScope = AnalysisScope.WATCHLIST,
 ) -> ReportingBundle:
+    submissions = [
+        DisclosureSummary(
+            submission_id=ORIGINAL_SUBMISSION_ID,
+            corp_code="00126380",
+            corp_name="삼성전자",
+            receipt_date=date(2026, 7, 1),
+            raw_report_name="전환사채권발행결정",
+            normalized_type="convertible_bond_issuance_decision",
+            is_correction=False,
+            correction_kind=CorrectionKind.NONE,
+        ),
+        DisclosureSummary(
+            submission_id=SUBMISSION_ID,
+            corp_code="00126380",
+            corp_name="삼성전자",
+            receipt_date=date(2026, 7, 10),
+            raw_report_name="[기재정정]전환사채권발행결정",
+            normalized_type="convertible_bond_issuance_decision",
+            is_correction=True,
+            correction_kind=CorrectionKind.CONTENT,
+        ),
+    ]
     evidence = [
         evidence_record(
             "EV-EVENT",
@@ -504,6 +529,7 @@ def reporting_bundle_factory(
         ]
     return ReportingBundle(
         run_context=run_context,
+        submissions=submissions,
         results=[result],
         portfolio_analyses=[portfolio],
         evidence=evidence,
@@ -566,6 +592,79 @@ def rewrite_correction_metrics(
     )
     return bundle.model_copy(
         update={"portfolio_analyses": [rewritten]}
+    )
+
+
+def eventless_correction_bundle() -> ReportingBundle:
+    bundle = reporting_bundle_factory()
+    unmatched_submission = DisclosureSummary(
+        submission_id=UNMATCHED_SUBMISSION_ID,
+        corp_code="00126380",
+        corp_name="삼성전자",
+        receipt_date=date(2026, 7, 9),
+        raw_report_name="[기재정정]전환사채권발행결정",
+        normalized_type="convertible_bond_issuance_decision",
+        is_correction=True,
+        correction_kind=CorrectionKind.CONTENT,
+    )
+    unmatched_evidence = portfolio_submission_evidence(
+        "EV-PORTFOLIO-UNMATCHED",
+        UNMATCHED_SUBMISSION_ID,
+        correction=True,
+        event_id=None,
+    )
+    analysis = bundle.portfolio_analyses[0]
+    metrics = []
+    for metric in analysis.metrics:
+        if metric.metric_code == "submission_count":
+            metric = metric.model_copy(
+                update={
+                    "count": 3,
+                    "evidence_ids": [
+                        *metric.evidence_ids,
+                        unmatched_evidence.evidence_id,
+                    ],
+                }
+            )
+        elif metric.metric_code == "correction_submission_count":
+            metric = metric.model_copy(
+                update={
+                    "count": 2,
+                    "evidence_ids": [
+                        *metric.evidence_ids,
+                        unmatched_evidence.evidence_id,
+                    ],
+                }
+            )
+        elif metric.metric_code == "submission_overcount_rate_pct":
+            metric = metric.model_copy(
+                update={
+                    "count": 2,
+                    "denominator": 3,
+                    "rate_pct": Decimal("66.6666666667"),
+                    "evidence_ids": [
+                        *metric.evidence_ids,
+                        unmatched_evidence.evidence_id,
+                    ],
+                }
+            )
+        metrics.append(metric)
+    expanded = analysis.model_copy(
+        update={
+            "submission_count": 3,
+            "correction_submission_count": 2,
+            "metrics": metrics,
+        }
+    )
+    return bundle.model_copy(
+        update={
+            "submissions": [
+                *bundle.submissions,
+                unmatched_submission,
+            ],
+            "portfolio_analyses": [expanded],
+            "evidence": [*bundle.evidence, unmatched_evidence],
+        }
     )
 
 
@@ -1202,6 +1301,91 @@ def test_current_correction_submission_cannot_detach_from_its_event() -> None:
         correction_event_ids=[],
         correction_evidence_ids=["EV-PORTFOLIO-CORRECTION"],
         events_with_correction=0,
+    )
+
+    with pytest.raises(
+        OutputValidationError,
+        match="malformed portfolio submission provenance",
+    ):
+        validate_reporting_bundle(forged)
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"claim_code": "PORTFOLIO_SUBMISSION"},
+        {"corp_code": "00999999"},
+    ],
+)
+def test_eventless_correction_is_bound_to_its_typed_disclosure(
+    updates: dict[str, str],
+) -> None:
+    bundle = eventless_correction_bundle()
+    assert validate_reporting_bundle(bundle) is bundle
+    forged = replace_evidence(
+        bundle,
+        "EV-PORTFOLIO-UNMATCHED",
+        **updates,
+    )
+    if "claim_code" in updates:
+        forged = rewrite_correction_metrics(
+            forged,
+            correction_count=1,
+            correction_event_ids=[EVENT_ID],
+            correction_evidence_ids=[
+                "EV-PORTFOLIO-CORRECTION"
+            ],
+            events_with_correction=1,
+        )
+
+    with pytest.raises(
+        OutputValidationError,
+        match="malformed portfolio submission provenance",
+    ):
+        validate_reporting_bundle(forged)
+
+
+def test_eventless_correction_evidence_cannot_be_omitted() -> None:
+    bundle = eventless_correction_bundle()
+    analysis = bundle.portfolio_analyses[0]
+    metrics = []
+    for metric in analysis.metrics:
+        evidence_ids = [
+            evidence_id
+            for evidence_id in metric.evidence_ids
+            if evidence_id != "EV-PORTFOLIO-UNMATCHED"
+        ]
+        update: dict[str, object] = {"evidence_ids": evidence_ids}
+        if metric.metric_code == "submission_count":
+            update["count"] = 2
+        elif metric.metric_code == "correction_submission_count":
+            update["count"] = 1
+        elif metric.metric_code == "submission_overcount_rate_pct":
+            update.update(
+                {
+                    "count": 1,
+                    "denominator": 2,
+                    "rate_pct": Decimal("50"),
+                }
+            )
+        metrics.append(metric.model_copy(update=update))
+    forged_analysis = analysis.model_copy(
+        update={
+            "submission_count": 2,
+            "correction_submission_count": 1,
+            "metrics": metrics,
+        }
+    )
+    forged = bundle.model_copy(
+        update={
+            "portfolio_analyses": [forged_analysis],
+            "evidence": [
+                record
+                for record in bundle.evidence
+                if record.evidence_id
+                != "EV-PORTFOLIO-UNMATCHED"
+            ],
+        }
     )
 
     with pytest.raises(
