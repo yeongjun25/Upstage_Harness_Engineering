@@ -443,6 +443,20 @@ def test_claim_ledger_validates_dates_after_nfkc_normalization() -> None:
         ledger.evidence_text("잘못된 날짜는 2026-99-99입니다.", [record.evidence_id])
 
 
+def test_portfolio_text_registers_numeric_bearing_scope_value() -> None:
+    bundle = reporting_bundle_factory()
+    analysis = bundle.portfolio_analyses[0]
+    ledger = ClaimLedger(bundle.evidence)
+    text = (
+        f"Scope={analysis.scope.value}; company_count={analysis.company_count}; "
+        f"query bounds={analysis.query_start_date} through "
+        f"{analysis.query_end_date}."
+    )
+
+    assert ledger.portfolio_text(text, analysis) == text
+    ledger.validate_document(text)
+
+
 def test_claim_ledger_resolves_nested_f5_calculation_values() -> None:
     record = evidence_record(
         "EV-F5-DIFF",

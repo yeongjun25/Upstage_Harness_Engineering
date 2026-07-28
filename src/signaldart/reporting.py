@@ -637,6 +637,7 @@ class ClaimLedger:
         """
 
         sources: list[tuple[Any, str]] = [
+            (analysis, "scope"),
             (analysis, "company_count"),
             (analysis, "query_start_date"),
             (analysis, "query_end_date"),
