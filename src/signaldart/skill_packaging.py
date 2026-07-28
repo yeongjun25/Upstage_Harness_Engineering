@@ -1,6 +1,9 @@
 """Source inventory helpers for building the standalone SignalDART Skill."""
 
 import hashlib
+import json
+import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -38,6 +41,18 @@ class PackageBuildError(ValueError):
     """Raised when a standalone Skill cannot be built safely."""
 
 
+@dataclass(frozen=True)
+class BuildRequest:
+    """Inputs used to stage one standalone SignalDART Skill tree."""
+
+    repo_root: Path
+    template_root: Path
+    case_root: Path
+    output_zip: Path
+    case_id: str
+    expected_documents: tuple[str, ...]
+
+
 def validate_template(template_root: Path) -> None:
     """Require the exact source-controlled Timely template inventory."""
     actual = {
@@ -68,7 +83,7 @@ def assert_safe_relative_path(path: Path) -> None:
         raise PackageBuildError(f"unsafe relative path: {path}")
     name = path.name.casefold()
     if (
-        FORBIDDEN_PARTS.intersection(path.parts)
+        FORBIDDEN_PARTS.intersection(part.casefold() for part in path.parts)
         or path.suffix.casefold() == ".pyc"
         or name.startswith(".env")
         or "credential" in name
@@ -96,3 +111,92 @@ def collect_source_files(repo_root: Path) -> tuple[Path, ...]:
     for path in files:
         assert_safe_relative_path(path.relative_to(repo_root))
     return files
+
+
+def _copy_regular_file(source: Path, destination: Path) -> None:
+    if source.is_symlink() or not source.is_file():
+        raise PackageBuildError(f"unsafe source file: {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+
+
+def _copy_tree_allowlisted(source_root: Path, destination_root: Path) -> None:
+    for relative in sorted(TEMPLATE_REQUIRED_FILES):
+        assert_safe_relative_path(Path(relative))
+        _copy_regular_file(source_root / relative, destination_root / relative)
+
+
+def _copy_authoritative_source(repo_root: Path, skill_root: Path) -> int:
+    source_files = collect_source_files(repo_root)
+    for source in source_files:
+        relative = source.relative_to(repo_root)
+        _copy_regular_file(source, skill_root / relative)
+    return len(source_files)
+
+
+def _copy_private_case(case_root: Path, skill_root: Path, case_id: str) -> None:
+    case_relative = Path(case_id)
+    if len(case_relative.parts) != 1:
+        raise PackageBuildError(f"case_id must be one path component: {case_id}")
+    assert_safe_relative_path(case_relative)
+    if case_root.is_symlink() or not case_root.is_dir():
+        raise PackageBuildError(f"unsafe case directory: {case_root}")
+
+    files: list[tuple[Path, Path]] = []
+    for source in sorted(case_root.rglob("*")):
+        relative = source.relative_to(case_root)
+        assert_safe_relative_path(relative)
+        if source.is_symlink():
+            raise PackageBuildError(f"symlink package path: {source}")
+        if source.is_file():
+            files.append((source, relative))
+        elif not source.is_dir():
+            raise PackageBuildError(f"unsafe case path: {source}")
+
+    destination_root = skill_root / "replay" / "cases" / case_id
+    for source, relative in files:
+        _copy_regular_file(source, destination_root / relative)
+
+
+def _write_package_manifest(
+    request: BuildRequest, skill_root: Path, source_file_count: int
+) -> dict[str, object]:
+    summary: dict[str, object] = {
+        "case_id": request.case_id,
+        "expected_documents": list(request.expected_documents),
+        "source_file_count": source_file_count,
+    }
+    (skill_root / "PACKAGE-MANIFEST.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return summary
+
+
+def stage_skill_tree(
+    request: BuildRequest, skill_root: Path
+) -> dict[str, object]:
+    """Copy the approved inputs into one canonical on-disk Skill tree."""
+    if skill_root.exists() and (
+        skill_root.is_symlink()
+        or not skill_root.is_dir()
+        or any(skill_root.iterdir())
+    ):
+        raise PackageBuildError("staging root must be empty real directory")
+    validate_template(request.template_root)
+    _copy_tree_allowlisted(request.template_root, skill_root)
+    source_file_count = _copy_authoritative_source(request.repo_root, skill_root)
+    _copy_private_case(request.case_root, skill_root, request.case_id)
+    _copy_regular_file(
+        request.repo_root / "config" / "watchlist.csv",
+        skill_root / "config" / "watchlist.csv",
+    )
+    _copy_regular_file(
+        request.repo_root / "requirements.txt",
+        skill_root / "requirements.txt",
+    )
+    _copy_regular_file(
+        request.repo_root / "pyproject.toml",
+        skill_root / "pyproject.toml",
+    )
+    return _write_package_manifest(request, skill_root, source_file_count)

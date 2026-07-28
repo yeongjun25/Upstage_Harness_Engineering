@@ -1,12 +1,16 @@
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 from signaldart.skill_packaging import (
+    BuildRequest,
     PackageBuildError,
     assert_safe_relative_path,
     collect_source_files,
     sha256_file,
+    stage_skill_tree,
 )
 from signaldart import skill_packaging
 
@@ -113,3 +117,87 @@ def test_collect_source_files_rejects_symlink_candidates(
 
     with pytest.raises(PackageBuildError, match="symlink"):
         collect_source_files(repo_root)
+
+
+def test_stage_skill_tree_copies_current_source_bytes(tmp_path: Path) -> None:
+    case_root = ROOT / "tests" / "fixtures" / "replay_loader_case"
+    request = BuildRequest(
+        repo_root=ROOT,
+        template_root=ROOT / "submission" / "skill-template",
+        case_root=case_root,
+        output_zip=tmp_path / "skill.zip",
+        case_id="replay_loader_case",
+        expected_documents=(),
+    )
+    skill_root = tmp_path / "skills" / "data-analysis"
+
+    summary = stage_skill_tree(request, skill_root)
+
+    assert (skill_root / "SKILL.md").is_file()
+    assert "skill.md" not in {
+        path.relative_to(skill_root).as_posix()
+        for path in skill_root.rglob("*")
+        if path.is_file()
+    }
+    for relative in (
+        "src/signaldart/document_ai.py",
+        "src/signaldart/solar.py",
+        "src/signaldart/runner.py",
+        "scripts/run_agent.py",
+    ):
+        assert (skill_root / relative).read_bytes() == (
+            ROOT / relative
+        ).read_bytes()
+    assert summary["source_file_count"] > 20
+
+
+def test_stage_skill_tree_rejects_case_insensitive_forbidden_paths(
+    tmp_path: Path,
+) -> None:
+    case_root = tmp_path / "case"
+    forbidden = case_root / "STATE" / "private.json"
+    forbidden.parent.mkdir(parents=True)
+    forbidden.write_text("not package content", encoding="utf-8")
+    request = BuildRequest(
+        repo_root=ROOT,
+        template_root=ROOT / "submission" / "skill-template",
+        case_root=case_root,
+        output_zip=tmp_path / "skill.zip",
+        case_id="replay_loader_case",
+        expected_documents=(),
+    )
+
+    with pytest.raises(PackageBuildError, match="forbidden package path"):
+        stage_skill_tree(request, tmp_path / "skills" / "data-analysis")
+
+
+def test_stage_skill_tree_rejects_existing_staging_files(tmp_path: Path) -> None:
+    skill_root = tmp_path / "skills" / "data-analysis"
+    skill_root.mkdir(parents=True)
+    (skill_root / "skill.md").write_text("stale alias", encoding="utf-8")
+    request = BuildRequest(
+        repo_root=ROOT,
+        template_root=ROOT / "submission" / "skill-template",
+        case_root=ROOT / "tests" / "fixtures" / "replay_loader_case",
+        output_zip=tmp_path / "skill.zip",
+        case_id="replay_loader_case",
+        expected_documents=(),
+    )
+
+    with pytest.raises(PackageBuildError, match="staging root must be empty"):
+        stage_skill_tree(request, skill_root)
+
+
+def test_build_skill_package_cli_describes_required_arguments() -> None:
+    result = subprocess.run(
+        [sys.executable, "scripts/build_skill_package.py", "--help"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    assert "--case-root" in result.stdout
+    assert "--output" in result.stdout
+    assert "--overwrite" in result.stdout
