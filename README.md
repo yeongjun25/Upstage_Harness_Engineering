@@ -87,6 +87,79 @@ adapter는 네트워크나 API key를 사용하지 않습니다. 입력 bundle�
 기존 case를 덮어쓰지 않으며, 생성된 모든 T1/T2 stage가 기존 Replay loader를
 통과한 경우에만 `replay/cases/<case_id>/`로 승격합니다.
 
+### 2026-07-28 검증 handoff 재현
+
+수신 ZIP은 전달받은 SHA-256과 일치할 때만 원자적으로 import합니다.
+
+```powershell
+python scripts/import_handoff_bundle.py `
+  --archive "C:\Users\ss020\OneDrive\ドキュメント\카카오톡 받은 파일\signaldart-handoff (1).zip" `
+  --destination-root data/raw/handoff `
+  --sha256 e8d56f9b446f9efbb7a88d67a32c9236871c344b2b4cc0ec54a39d441721e57d
+```
+
+구조화된 동일 접수 응답 42건은 별도 AI 호출 없이 snapshot case로 변환할 수
+있습니다.
+
+```powershell
+python scripts/adapt_team_handoff.py `
+  --handoff-root data/raw/handoff/20260728T093516Z-d82ba332 `
+  --stage-plan config/replay-stages/watchlist-8-snapshot-20260728.yaml `
+  --watchlist config/watchlist.csv `
+  --output-root replay/cases
+```
+
+`watchlist-8-snapshot-20260728`은 42개 구조화 제출을 보존하는 수집 snapshot이며,
+정정 원문·원사건 연결이 모두 제공된 golden chain은 아닙니다. 따라서 정정
+접수 일부가 unmatched correction으로 보고될 수 있습니다.
+
+에이프로젠바이오로직스 5단계 정정 case는 최초 제출을 포함한 sparse 원문을
+사건으로 만들기 전에 Document AI cache 준비가 필요합니다. API key는 환경
+변수에서만 읽고, endpoint override는 설정된 경우에만 전달합니다.
+
+```powershell
+$documentEndpointArgs = @()
+if ($env:UPSTAGE_DOCUMENT_AI_URL) {
+  $documentEndpointArgs = @("--endpoint", $env:UPSTAGE_DOCUMENT_AI_URL)
+}
+
+python scripts/prepare_document_cache.py `
+  --handoff-root data/raw/handoff/20260728T093516Z-d82ba332 `
+  --stage-plan config/replay-stages/watchlist-8-correction-replay-20260728.yaml `
+  --cache-root state/cache `
+  @documentEndpointArgs
+
+python scripts/adapt_team_handoff.py `
+  --handoff-root data/raw/handoff/20260728T093516Z-d82ba332 `
+  --stage-plan config/replay-stages/watchlist-8-correction-replay-20260728.yaml `
+  --watchlist config/watchlist.csv `
+  --preseeded-document-cache-root state/cache `
+  --output-root replay/cases
+```
+
+최종 correction case는 먼저 T1을 reset하여 실행하고, T2와 동일 T2를 reset 없이
+연속 실행합니다. 마지막 실행의 신규 작업 0건으로 idempotency를 검증합니다.
+
+```powershell
+python scripts/run_agent.py `
+  --case-id watchlist-8-correction-replay-20260728 `
+  --stage T1 `
+  --reset-state
+
+python scripts/run_agent.py `
+  --case-id watchlist-8-correction-replay-20260728 `
+  --stage T2
+
+python scripts/run_agent.py `
+  --case-id watchlist-8-correction-replay-20260728 `
+  --stage T2
+```
+
+Solar 호출 또는 응답 검증이 실패하면 보고 문구는 검증된 결정적 template로
+fallback됩니다. 어떤 경우에도 OpenDART 원공시와 evidence 확인을 생략하지
+않습니다. bundle fingerprint와 재배포 경계는
+[sources and licenses](references/sources-and-licenses.md)에 고정합니다.
+
 ## AI 실행 모드
 
 `config/config.yaml`에서 Document AI와 Solar를 각각 설정합니다.

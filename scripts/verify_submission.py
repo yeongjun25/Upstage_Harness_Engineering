@@ -122,6 +122,21 @@ _PILOT_CASE_CORRECTIONS = dict(
     zip(_PILOT_CASE_IDS, _PILOT_CORRECTION_IDS, strict=True)
 )
 _WATCHLIST_CASE_ID = "watchlist_8_companies_20260728"
+_CORRECTION_REPLAY_CASE_ID = "watchlist-8-correction-replay-20260728"
+_CORRECTION_REPLAY_SUBMISSION_IDS = (
+    "20260526000523",
+    "20260602000430",
+    "20260619000567",
+    "20260623000426",
+    "20260629000396",
+)
+_APPROVED_REAL_GOLDEN_CASE_IDS = frozenset(
+    {
+        *_PILOT_CASE_IDS,
+        _WATCHLIST_CASE_ID,
+        _CORRECTION_REPLAY_CASE_ID,
+    }
+)
 _PLACEHOLDER_COMPANY = re.compile(
     r"(?:example|synthetic|placeholder|dummy|sample|test company|예시|가상)",
     re.IGNORECASE,
@@ -627,7 +642,10 @@ class _Verifier:
         stages = tuple(run.run_log.stage for run in acceptance.runs)
         if stages != ("T1", "T2", "T2"):
             raise SubmissionVerificationError("acceptance stage sequence is not T1/T2/T2")
-        if self.allow_synthetic or self.case_id in _PILOT_CASE_IDS:
+        if self.allow_synthetic or self.case_id in {
+            *_PILOT_CASE_IDS,
+            _CORRECTION_REPLAY_CASE_ID,
+        }:
             _validate_correction_event_continuity(acceptance)
         first, second, rerun = acceptance.runs
         t1_visible = set(first.replay_bundle.stage.visible_submission_ids)
@@ -870,7 +888,7 @@ class _Verifier:
                 )
             return
 
-        if self.case_id not in {*_PILOT_CASE_IDS, _WATCHLIST_CASE_ID}:
+        if self.case_id not in _APPROVED_REAL_GOLDEN_CASE_IDS:
             raise SubmissionVerificationError(
                 "PENDING case_id is not in the approved real golden inventory"
             )
@@ -964,6 +982,40 @@ class _Verifier:
             self.sources_text,
             _WATCHLIST_CASE_ID,
             watchlist_manifest,
+        )
+        correction_manifest = _load_case_manifest(
+            self.cases_root,
+            _CORRECTION_REPLAY_CASE_ID,
+        )
+        if correction_manifest.scope is not AnalysisScope.WATCHLIST:
+            raise SubmissionVerificationError(
+                "correction Replay case has wrong scope"
+            )
+        correction_stages = {
+            stage.name: stage
+            for stage in correction_manifest.stages
+        }
+        if set(correction_stages) != {"T1", "T2"}:
+            raise SubmissionVerificationError(
+                "correction Replay case requires exact T1/T2 stages"
+            )
+        if (
+            tuple(correction_stages["T1"].visible_submission_ids)
+            != _CORRECTION_REPLAY_SUBMISSION_IDS[:1]
+            or tuple(correction_stages["T2"].visible_submission_ids)
+            != _CORRECTION_REPLAY_SUBMISSION_IDS
+        ):
+            raise SubmissionVerificationError(
+                "correction Replay case must expose the approved 1/5 cumulative IDs"
+            )
+        _load_golden_expectation(
+            self.cases_root / _CORRECTION_REPLAY_CASE_ID,
+            _CORRECTION_REPLAY_CASE_ID,
+        )
+        _validate_case_source_inventory(
+            self.sources_text,
+            _CORRECTION_REPLAY_CASE_ID,
+            correction_manifest,
         )
 
     def _validate_golden_outputs(
@@ -1427,6 +1479,14 @@ def _load_golden_expectation(
     if t1.material_changes:
         raise SubmissionVerificationError(
             f"PENDING T1 golden expectation has correction changes: {case_id}"
+        )
+    if case_id == _CORRECTION_REPLAY_CASE_ID and (
+        t1.correction_count != 0
+        or t2.correction_count != len(_CORRECTION_REPLAY_SUBMISSION_IDS) - 1
+    ):
+        raise SubmissionVerificationError(
+            "PENDING golden expectation requires correction counts 0 and 4: "
+            f"{case_id}"
         )
     if case_id in _PILOT_CASE_IDS and not t2.material_changes:
         raise SubmissionVerificationError(
