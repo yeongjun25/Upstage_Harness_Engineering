@@ -500,7 +500,7 @@ def test_visible_id_requires_a_matching_cb_snapshot(case_root: Path) -> None:
 def test_history_is_cutoff_safe_but_not_in_stage_visible_ids(case_root: Path) -> None:
     bundle = load_replay_case(case_root.parent, case_root.name, "T1")
 
-    assert bundle.history_events[0].submission_ids == ["20251201000009"]
+    assert bundle.history_events[0].submission_ids == ("20251201000009",)
     assert "20251201000009" not in bundle.stage.visible_submission_ids
 
 

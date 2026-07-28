@@ -1406,6 +1406,32 @@ def test_replay_runtime_artifact_rejects_malformed_base64url_json() -> None:
         ReplayRuntimeArtifact.model_validate_json(json.dumps(payload))
 
 
+@pytest.mark.parametrize(
+    ("encoded", "decoded"),
+    [
+        ("/w==", b"\xff"),
+        ("+w==", b"\xfb"),
+        ("Zg=", b"f"),
+        ("Zg===", b"f"),
+    ],
+)
+def test_replay_runtime_artifact_rejects_noncanonical_base64url_json(
+    encoded: str,
+    decoded: bytes,
+) -> None:
+    payload = {
+        "schema_version": "1.0",
+        "relative_path": "documents/20260710000002.pdf",
+        "sha256": hashlib.sha256(decoded).hexdigest(),
+        "data": encoded,
+        "role": "document",
+        "namespace": None,
+    }
+
+    with pytest.raises(ValidationError, match="canonical base64url"):
+        ReplayRuntimeArtifact.model_validate_json(json.dumps(payload))
+
+
 def test_replay_array_inputs_are_canonicalized_to_immutable_tuples() -> None:
     payload = _valid_replay_payload()
     payload["runtime_artifacts"] = list(payload["runtime_artifacts"])
@@ -1447,6 +1473,22 @@ def test_replay_validated_closure_collections_cannot_be_mutated() -> None:
             collection.append(collection[0])
         with pytest.raises(TypeError):
             collection[0] = collection[0]
+
+
+def test_replay_history_event_membership_is_deeply_immutable() -> None:
+    bundle = ReplayBundle.model_validate(_valid_replay_payload())
+    event = bundle.history_events[0]
+    restored = ReplayBundle.model_validate_json(bundle.model_dump_json())
+
+    assert isinstance(event.submission_ids, tuple)
+    assert isinstance(event.snapshot_history, tuple)
+    assert restored.history_events[0] == event
+    with pytest.raises(AttributeError):
+        event.submission_ids.clear()
+    with pytest.raises(AttributeError):
+        event.snapshot_history.append(event.latest_snapshot)
+    with pytest.raises(TypeError):
+        event.snapshot_history[0] = event.latest_snapshot
 
 
 @pytest.mark.parametrize(

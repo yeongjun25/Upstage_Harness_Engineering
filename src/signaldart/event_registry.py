@@ -206,17 +206,18 @@ def apply_snapshot(
     if incoming_key <= previous_key:
         raise ValueError("snapshot must be chronologically later than event history")
     event_status = status or snapshot.status or event.status
-    history = [*event.snapshot_history, snapshot]
-    return event.model_copy(
-        update={
+    payload = event.model_dump(mode="python")
+    payload.update(
+        {
             "latest_submission_id": snapshot.submission_id,
-            "submission_ids": [*event.submission_ids, snapshot.submission_id],
+            "submission_ids": (*event.submission_ids, snapshot.submission_id),
             "correction_count": event.correction_count + 1,
             "status": event_status,
             "latest_snapshot": snapshot,
-            "snapshot_history": history,
+            "snapshot_history": (*event.snapshot_history, snapshot),
         }
     )
+    return CBEvent.model_validate(payload)
 
 
 def replace_event(registry: EventRegistry, event: CBEvent) -> EventRegistry:

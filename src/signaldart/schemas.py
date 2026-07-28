@@ -10,6 +10,7 @@ accepted by these records.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 import unicodedata
@@ -408,17 +409,21 @@ class CBEvent(StrictModel):
     corp_code: CorpCode
     original_submission_id: SubmissionId
     latest_submission_id: SubmissionId
-    submission_ids: list[SubmissionId] = Field(default_factory=list)
+    submission_ids: _ImmutableArray[SubmissionId] = Field(default_factory=tuple)
     correction_count: NonNegativeInt = 0
     status: EventStatus = EventStatus.ACTIVE
     latest_snapshot: CBSubmissionSnapshot
-    snapshot_history: list[CBSubmissionSnapshot] = Field(default_factory=list)
+    snapshot_history: _ImmutableArray[CBSubmissionSnapshot] = Field(
+        default_factory=tuple
+    )
 
     @model_validator(mode="after")
     def validate_history(self) -> "CBEvent":
         if not self.snapshot_history:
             raise ValueError("snapshot_history must contain the event versions")
-        snapshots = [snapshot.submission_id for snapshot in self.snapshot_history]
+        snapshots = tuple(
+            snapshot.submission_id for snapshot in self.snapshot_history
+        )
         if len(snapshots) != len(set(snapshots)):
             raise ValueError(
                 "snapshot_history cannot contain duplicate submission_id values"
@@ -1414,6 +1419,36 @@ class ReplayRuntimeArtifact(StrictModel):
     data: bytes
     role: Literal["financial_row", "document", "preseeded_ai_cache"]
     namespace: Literal["document_ai", "solar"] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_canonical_base64url_json(cls, value: Any) -> Any:
+        """Reject alternate byte spellings before Pydantic decodes JSON.
+
+        The exchange contract has one canonical representation: padded,
+        URL-safe Base64 exactly as emitted by ``urlsafe_b64encode``.  Accepting
+        standard Base64 or non-canonical padding would let identical bytes have
+        multiple signed/checksummed JSON identities.
+        """
+        if not isinstance(value, dict):
+            return value
+        encoded = value.get("data")
+        if not isinstance(encoded, str):
+            return value
+        try:
+            decoded = base64.b64decode(
+                encoded.encode("ascii"),
+                altchars=b"-_",
+                validate=True,
+            )
+        except (UnicodeEncodeError, ValueError) as exc:
+            raise ValueError("runtime artifact data must be canonical base64url") from exc
+        canonical = base64.urlsafe_b64encode(decoded).decode("ascii")
+        if encoded != canonical:
+            raise ValueError("runtime artifact data must be canonical base64url")
+        decoded_value = dict(value)
+        decoded_value["data"] = decoded
+        return decoded_value
 
     @model_validator(mode="after")
     def validate_path_digest_and_role(self) -> "ReplayRuntimeArtifact":

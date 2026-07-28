@@ -42,8 +42,12 @@ def test_apply_snapshot_keeps_immutable_chronological_history_and_deduplicates_s
 
     updated = apply_snapshot(apply_snapshot(original, first), second)
 
-    assert original.submission_ids == ["20260701000001"]
-    assert updated.submission_ids == ["20260701000001", "20260705000002", "20260710000003"]
+    assert original.submission_ids == ("20260701000001",)
+    assert updated.submission_ids == (
+        "20260701000001",
+        "20260705000002",
+        "20260710000003",
+    )
     assert updated.correction_count == 2
     assert apply_snapshot(updated, second) == updated
 

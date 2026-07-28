@@ -56,10 +56,10 @@ def test_t1_t2_and_same_t2_rerun_are_idempotent_with_unique_outputs(
         "20260710000002",
     ]
     assert len(registry.events) == 1
-    assert registry.events[0].submission_ids == [
+    assert registry.events[0].submission_ids == (
         "20260701000001",
         "20260710000002",
-    ]
+    )
 
 
 def test_t2_then_t1_is_rejected_without_reset_and_state_is_unchanged(

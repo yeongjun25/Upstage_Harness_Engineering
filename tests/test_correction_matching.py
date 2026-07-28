@@ -58,7 +58,10 @@ def test_exact_stable_keys_link_a_correction_to_its_unique_existing_event() -> N
     assert result.matched is True
     assert result.event is not None
     assert result.event.event_id == event.event_id
-    assert result.event.submission_ids == ["20260701000001", "20260710000002"]
+    assert result.event.submission_ids == (
+        "20260701000001",
+        "20260710000002",
+    )
 
 
 def test_one_shared_stable_key_is_enough_when_all_other_keys_are_missing() -> None:
