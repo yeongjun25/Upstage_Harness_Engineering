@@ -1725,7 +1725,7 @@ def _failed_event_analysis(
         corp_name=corp_name,
         latest_submission_id=event.latest_submission_id,
         filing_date=event.latest_snapshot.receipt_date,
-        review_priority=ReviewPriority.REVIEW,
+        review_priority=ReviewPriority.INFO,
         data_quality=DataQuality.FAILED,
         signals=signals,
         correction_count=event.correction_count,

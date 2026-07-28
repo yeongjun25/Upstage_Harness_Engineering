@@ -1293,10 +1293,12 @@ def test_committed_event_analysis_failure_is_reported_as_failed_data(
     assert result.run_status == "partial_success"
     assert len(result.failures) == 1
     assert len(reporting_bundle.results) == 2
-    assert sum(
-        item.data_quality == "FAILED"
+    failed_result = next(
+        item
         for item in reporting_bundle.results
-    ) == 1
+        if item.data_quality == "FAILED"
+    )
+    assert failed_result.review_priority == "INFO"
     assert portfolio.event_count == 2
     assert failed_metric.count == 1
     assert len(failed_metric.event_ids) == 1
