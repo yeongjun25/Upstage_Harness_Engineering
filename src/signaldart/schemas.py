@@ -28,6 +28,7 @@ from pydantic import (
     Field,
     JsonValue,
     StringConstraints,
+    ValidationInfo,
     model_validator,
 )
 
@@ -1422,7 +1423,11 @@ class ReplayRuntimeArtifact(StrictModel):
 
     @model_validator(mode="before")
     @classmethod
-    def validate_canonical_base64url_json(cls, value: Any) -> Any:
+    def validate_canonical_base64url_json(
+        cls,
+        value: Any,
+        info: ValidationInfo,
+    ) -> Any:
         """Reject alternate byte spellings before Pydantic decodes JSON.
 
         The exchange contract has one canonical representation: padded,
@@ -1430,6 +1435,8 @@ class ReplayRuntimeArtifact(StrictModel):
         standard Base64 or non-canonical padding would let identical bytes have
         multiple signed/checksummed JSON identities.
         """
+        if info.mode != "json":
+            return value
         if not isinstance(value, dict):
             return value
         encoded = value.get("data")

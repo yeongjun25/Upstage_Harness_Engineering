@@ -1391,6 +1391,21 @@ def test_replay_runtime_artifact_non_utf8_bytes_round_trip_as_base64url() -> Non
     assert restored.data == document_bytes
 
 
+def test_replay_runtime_artifact_rejects_base64_text_in_python_mode() -> None:
+    payload = {
+        "relative_path": "documents/20260710000002.pdf",
+        "sha256": hashlib.sha256(b"f").hexdigest(),
+        "data": "Zg==",
+        "role": "document",
+        "namespace": None,
+    }
+
+    with pytest.raises(ValidationError) as error:
+        ReplayRuntimeArtifact.model_validate(payload)
+
+    assert error.value.errors()[0]["type"] == "bytes_type"
+
+
 def test_replay_runtime_artifact_rejects_malformed_base64url_json() -> None:
     malformed = b"not-base64!"
     payload = {
