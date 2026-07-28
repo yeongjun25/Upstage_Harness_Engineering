@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from signaldart.evidence import make_evidence_id
 from signaldart.output_contracts import (
     EVIDENCE_HEADERS,
     OUTPUT_FILENAMES,
@@ -28,10 +29,12 @@ from signaldart.schemas import (
     DataQuality,
     DisclosureSummary,
     EvaluationStatus,
+    EvidenceCanonicalKey,
     EvidenceRecord,
     OcfStatus,
     PortfolioAnalysis,
     PortfolioMetric,
+    PortfolioSubmissionAnchor,
     ReportingBundle,
     ReviewPriority,
     RunContext,
@@ -78,6 +81,12 @@ REQUIRED_METRIC_CODES = (
     "data_failed_count",
 )
 
+_EVIDENCE_ALIASES: dict[str, str] = {}
+
+
+def eid(evidence_id: str) -> str:
+    return _EVIDENCE_ALIASES.get(evidence_id, evidence_id)
+
 
 def evidence_record(
     evidence_id: str,
@@ -90,7 +99,7 @@ def evidence_record(
     stage: str = STAGE,
 ) -> EvidenceRecord:
     phase = "calculation" if parent_evidence_ids else "source"
-    return EvidenceRecord(
+    return canonicalize_evidence_record(EvidenceRecord(
         evidence_id=evidence_id,
         run_id=run_id,
         corp_code="00126380",
@@ -113,7 +122,7 @@ def evidence_record(
         ),
         confidence=ConfidenceLevel.HIGH,
         parent_evidence_ids=parent_evidence_ids or [],
-    )
+    ))
 
 
 def portfolio_submission_evidence(
@@ -124,7 +133,7 @@ def portfolio_submission_evidence(
     event_id: str | None = EVENT_ID,
     corp_code: str = "00126380",
 ) -> EvidenceRecord:
-    return EvidenceRecord(
+    return canonicalize_evidence_record(EvidenceRecord(
         evidence_id=evidence_id,
         run_id=RUN_ID,
         corp_code=corp_code,
@@ -141,11 +150,215 @@ def portfolio_submission_evidence(
         source_submission_id=submission_id,
         field_or_account="submission_id",
         normalized_value=submission_id,
+    ))
+
+
+def canonical_evidence_id(record: EvidenceRecord) -> str:
+    return make_evidence_id(
+        EvidenceCanonicalKey(
+            claim_code=record.claim_code,
+            event_id=record.event_id,
+            submission_id=record.submission_id,
+            source_type=record.source_type,
+            source_submission_id=record.source_submission_id,
+            field_or_account=record.field_or_account,
+            normalized_value=record.normalized_value,
+            unit=record.unit,
+            formula=record.formula,
+            result=record.result,
+        )
+    )
+
+
+def canonicalize_evidence_record(record: EvidenceRecord) -> EvidenceRecord:
+    canonical_id = canonical_evidence_id(record)
+    _EVIDENCE_ALIASES[record.evidence_id] = canonical_id
+    _EVIDENCE_ALIASES[canonical_id] = canonical_id
+    return record.model_copy(
+        update={
+            "evidence_id": canonical_id,
+            "parent_evidence_ids": [
+                eid(parent_id) for parent_id in record.parent_evidence_ids
+            ],
+        }
+    )
+
+
+def canonicalize_bundle_evidence(bundle: ReportingBundle) -> ReportingBundle:
+    canonical_by_current_id = {
+        record.evidence_id: canonical_evidence_id(record)
+        for record in bundle.evidence
+    }
+    evidence_id_map = {
+        alias: canonical_by_current_id.get(current_id, current_id)
+        for alias, current_id in _EVIDENCE_ALIASES.items()
+    }
+    evidence_id_map.update(canonical_by_current_id)
+    _EVIDENCE_ALIASES.update(evidence_id_map)
+
+    def resolve(evidence_id: str) -> str:
+        return evidence_id_map.get(evidence_id, evidence_id)
+
+    evidence = [
+        record.model_copy(
+            update={
+                "evidence_id": evidence_id_map[record.evidence_id],
+                "parent_evidence_ids": [
+                    resolve(parent_id)
+                    for parent_id in record.parent_evidence_ids
+                ],
+            }
+        )
+        for record in bundle.evidence
+    ]
+    results = [
+        result.model_copy(
+            update={
+                "evidence_ids": [
+                    resolve(evidence_id)
+                    for evidence_id in result.evidence_ids
+                ],
+                "signals": [
+                    signal.model_copy(
+                        update={
+                            "evidence_ids": [
+                                resolve(evidence_id)
+                                for evidence_id in signal.evidence_ids
+                            ]
+                        }
+                    )
+                    for signal in result.signals
+                ],
+            }
+        )
+        for result in bundle.results
+    ]
+    portfolio_analyses = [
+        analysis.model_copy(
+            update={
+                "metrics": [
+                    metric.model_copy(
+                        update={
+                            "evidence_ids": [
+                                resolve(evidence_id)
+                                for evidence_id in metric.evidence_ids
+                            ]
+                        }
+                    )
+                    for metric in analysis.metrics
+                ]
+            }
+        )
+        for analysis in bundle.portfolio_analyses
+    ]
+    narratives = [
+        narrative.model_copy(
+            update={
+                "response": narrative.response.model_copy(
+                    update={
+                        "evidence_ids": [
+                            resolve(evidence_id)
+                            for evidence_id in narrative.response.evidence_ids
+                        ]
+                    }
+                )
+            }
+        )
+        for narrative in bundle.narratives
+    ]
+    return bundle.model_copy(
+        update={
+            "evidence": evidence,
+            "results": results,
+            "portfolio_analyses": portfolio_analyses,
+            "narratives": narratives,
+        }
+    )
+
+
+def replace_evidence_id(
+    bundle: ReportingBundle,
+    old_evidence_id: str,
+    new_evidence_id: str,
+) -> ReportingBundle:
+    def rewrite(evidence_ids: list[str]) -> list[str]:
+        return [
+            new_evidence_id if value == old_evidence_id else value
+            for value in evidence_ids
+        ]
+
+    return bundle.model_copy(
+        update={
+            "evidence": [
+                record.model_copy(
+                    update={
+                        "evidence_id": (
+                            new_evidence_id
+                            if record.evidence_id == old_evidence_id
+                            else record.evidence_id
+                        ),
+                        "parent_evidence_ids": rewrite(
+                            record.parent_evidence_ids
+                        ),
+                    }
+                )
+                for record in bundle.evidence
+            ],
+            "results": [
+                result.model_copy(
+                    update={
+                        "evidence_ids": rewrite(result.evidence_ids),
+                        "signals": [
+                            signal.model_copy(
+                                update={
+                                    "evidence_ids": rewrite(
+                                        signal.evidence_ids
+                                    )
+                                }
+                            )
+                            for signal in result.signals
+                        ],
+                    }
+                )
+                for result in bundle.results
+            ],
+            "portfolio_analyses": [
+                analysis.model_copy(
+                    update={
+                        "metrics": [
+                            metric.model_copy(
+                                update={
+                                    "evidence_ids": rewrite(
+                                        metric.evidence_ids
+                                    )
+                                }
+                            )
+                            for metric in analysis.metrics
+                        ]
+                    }
+                )
+                for analysis in bundle.portfolio_analyses
+            ],
+            "narratives": [
+                narrative.model_copy(
+                    update={
+                        "response": narrative.response.model_copy(
+                            update={
+                                "evidence_ids": rewrite(
+                                    narrative.response.evidence_ids
+                                )
+                            }
+                        )
+                    }
+                )
+                for narrative in bundle.narratives
+            ],
+        }
     )
 
 
 def f1_window_evidence() -> EvidenceRecord:
-    return EvidenceRecord(
+    return canonicalize_evidence_record(EvidenceRecord(
         evidence_id="EV-F1-WINDOW",
         run_id=RUN_ID,
         corp_code="00126380",
@@ -159,7 +372,7 @@ def f1_window_evidence() -> EvidenceRecord:
         field_or_account="recent_event_lookback_days",
         normalized_value=365,
         unit="days",
-    )
+    ))
 
 
 def f1_event_evidence(
@@ -169,7 +382,7 @@ def f1_event_evidence(
     submission_id: str,
     original_receipt_date: date,
 ) -> EvidenceRecord:
-    return EvidenceRecord(
+    return canonicalize_evidence_record(EvidenceRecord(
         evidence_id=evidence_id,
         run_id=RUN_ID,
         corp_code="00126380",
@@ -183,11 +396,11 @@ def f1_event_evidence(
         field_or_account="original_receipt_date",
         normalized_value=original_receipt_date,
         unit="date",
-    )
+    ))
 
 
 def f1_count_evidence() -> EvidenceRecord:
-    return EvidenceRecord(
+    return canonicalize_evidence_record(EvidenceRecord(
         evidence_id="EV-F1-COUNT",
         run_id=RUN_ID,
         corp_code="00126380",
@@ -206,7 +419,7 @@ def f1_count_evidence() -> EvidenceRecord:
             "EV-F1-HISTORY",
             "EV-F1-WINDOW",
         ],
-    )
+    ))
 
 
 def reporting_bundle_factory(
@@ -214,7 +427,8 @@ def reporting_bundle_factory(
     extra_sentence: str | None = None,
     scope: AnalysisScope = AnalysisScope.WATCHLIST,
 ) -> ReportingBundle:
-    submissions = [
+    _EVIDENCE_ALIASES.clear()
+    disclosures = [
         DisclosureSummary(
             submission_id=ORIGINAL_SUBMISSION_ID,
             corp_code="00126380",
@@ -235,6 +449,15 @@ def reporting_bundle_factory(
             is_correction=True,
             correction_kind=CorrectionKind.CONTENT,
         ),
+    ]
+    submissions = [
+        PortfolioSubmissionAnchor(
+            scope=scope,
+            disclosure=disclosure,
+            event_id=EVENT_ID,
+            is_new=disclosure.submission_id == SUBMISSION_ID,
+        )
+        for disclosure in disclosures
     ]
     evidence = [
         evidence_record(
@@ -527,7 +750,7 @@ def reporting_bundle_factory(
                 llm_fallback_count_increment=1,
             )
         ]
-    return ReportingBundle(
+    return canonicalize_bundle_evidence(ReportingBundle(
         run_context=run_context,
         submissions=submissions,
         results=[result],
@@ -535,7 +758,7 @@ def reporting_bundle_factory(
         evidence=evidence,
         narratives=narratives,
         run_log=run_log,
-    )
+    ))
 
 
 def replace_evidence(
@@ -543,7 +766,8 @@ def replace_evidence(
     evidence_id: str,
     **updates: object,
 ) -> ReportingBundle:
-    return bundle.model_copy(
+    evidence_id = eid(evidence_id)
+    rewritten = bundle.model_copy(
         update={
             "evidence": [
                 record.model_copy(update=updates)
@@ -553,6 +777,7 @@ def replace_evidence(
             ]
         }
     )
+    return canonicalize_bundle_evidence(rewritten)
 
 
 def rewrite_correction_metrics(
@@ -563,6 +788,9 @@ def rewrite_correction_metrics(
     correction_evidence_ids: list[str],
     events_with_correction: int,
 ) -> ReportingBundle:
+    correction_evidence_ids = [
+        eid(evidence_id) for evidence_id in correction_evidence_ids
+    ]
     analysis = bundle.portfolio_analyses[0]
     metrics = []
     for metric in analysis.metrics:
@@ -659,8 +887,16 @@ def eventless_correction_bundle() -> ReportingBundle:
     return bundle.model_copy(
         update={
             "submissions": [
-                *bundle.submissions,
-                unmatched_submission,
+                *[
+                    anchor.model_copy(update={"is_new": False})
+                    for anchor in bundle.submissions
+                ],
+                PortfolioSubmissionAnchor(
+                    scope=bundle.run_context.scope,
+                    disclosure=unmatched_submission,
+                    event_id=None,
+                    is_new=True,
+                ),
             ],
             "portfolio_analyses": [expanded],
             "evidence": [*bundle.evidence, unmatched_evidence],
@@ -958,7 +1194,7 @@ def test_triggered_signal_result_and_metric_evidence_ids_must_resolve() -> None:
             "evidence_ids": [
                 evidence_id
                 for evidence_id in bundle.results[0].evidence_ids
-                if evidence_id != "EV-F2-RATIO"
+                if evidence_id != eid("EV-F2-RATIO")
             ]
         }
     )
@@ -1021,36 +1257,44 @@ def test_result_and_signal_evidence_are_owned_by_the_same_event_and_company() ->
         record.model_copy(
             update={"event_id": "foreign-event", "corp_code": "00999999"}
         )
-        if record.evidence_id == "EV-F1-COUNT"
+        if record.evidence_id == eid("EV-F1-COUNT")
         else record
         for record in bundle.evidence
     ]
 
     with pytest.raises(OutputValidationError, match="event|company|corp"):
-        validate_reporting_bundle(bundle.model_copy(update={"evidence": foreign}))
+        validate_reporting_bundle(
+            canonicalize_bundle_evidence(
+                bundle.model_copy(update={"evidence": foreign})
+            )
+        )
 
     foreign_parent = [
         record.model_copy(
             update={"event_id": "foreign-event", "corp_code": "00999999"}
         )
-        if record.evidence_id == "EV-ASSETS"
+        if record.evidence_id == eid("EV-ASSETS")
         else record
         for record in bundle.evidence
     ]
     with pytest.raises(OutputValidationError, match="parent|owner|company|corp"):
         validate_reporting_bundle(
-            bundle.model_copy(update={"evidence": foreign_parent})
+            canonicalize_bundle_evidence(
+                bundle.model_copy(update={"evidence": foreign_parent})
+            )
         )
 
 
 def test_portfolio_calculation_closure_must_stay_with_metric_events() -> None:
     bundle = reporting_bundle_factory()
-    portfolio_root = evidence_record(
-        "EV-PORTFOLIO",
-        claim_code="PORTFOLIO_COUNT",
-        result=1,
-        parent_evidence_ids=["EV-SUBMISSION"],
-    ).model_copy(update={"event_id": None, "corp_code": None})
+    portfolio_root = canonicalize_evidence_record(
+        evidence_record(
+            "EV-PORTFOLIO",
+            claim_code="PORTFOLIO_COUNT",
+            result=1,
+            parent_evidence_ids=["EV-SUBMISSION"],
+        ).model_copy(update={"event_id": None, "corp_code": None})
+    )
     analysis = bundle.portfolio_analyses[0]
     metrics = list(analysis.metrics)
     metric_index = next(
@@ -1064,21 +1308,25 @@ def test_portfolio_calculation_closure_must_stay_with_metric_events() -> None:
             "evidence_ids": [portfolio_root.evidence_id],
         }
     )
-    valid = bundle.model_copy(
+    valid = canonicalize_bundle_evidence(bundle.model_copy(
         update={
             "portfolio_analyses": [
                 analysis.model_copy(update={"metrics": metrics})
             ],
             "evidence": [*bundle.evidence, portfolio_root],
         }
-    )
+    ))
     assert validate_reporting_bundle(valid) is valid
 
-    foreign_parent = evidence_record(
-        "EV-FOREIGN",
-        claim_code="FOREIGN_SOURCE",
-        normalized_value=1,
-    ).model_copy(update={"event_id": "foreign-event", "corp_code": "00999999"})
+    foreign_parent = canonicalize_evidence_record(
+        evidence_record(
+            "EV-FOREIGN",
+            claim_code="FOREIGN_SOURCE",
+            normalized_value=1,
+        ).model_copy(
+            update={"event_id": "foreign-event", "corp_code": "00999999"}
+        )
+    )
     invalid_root = portfolio_root.model_copy(
         update={"parent_evidence_ids": [foreign_parent.evidence_id]}
     )
@@ -1108,22 +1356,24 @@ def test_submission_evidence_cannot_back_non_submission_metric(
         if metric.metric_code == "event_count"
     )
     evidence = list(bundle.evidence)
-    evidence_id = "EV-PORTFOLIO-ORIGINAL"
+    evidence_id = eid("EV-PORTFOLIO-ORIGINAL")
     if indirect:
-        root = evidence_record(
-            "EV-LAUNDERED-SUBMISSION",
-            claim_code="PORTFOLIO_CALCULATION",
-            result=1,
-            parent_evidence_ids=[
-                "EV-PORTFOLIO-ORIGINAL",
-                "EV-SUBMISSION",
-            ],
-        ).model_copy(
-            update={
-                "event_id": None,
-                "corp_code": None,
-                "submission_id": None,
-            }
+        root = canonicalize_evidence_record(
+            evidence_record(
+                "EV-LAUNDERED-SUBMISSION",
+                claim_code="PORTFOLIO_CALCULATION",
+                result=1,
+                parent_evidence_ids=[
+                    "EV-PORTFOLIO-ORIGINAL",
+                    "EV-SUBMISSION",
+                ],
+            ).model_copy(
+                update={
+                    "event_id": None,
+                    "corp_code": None,
+                    "submission_id": None,
+                }
+            )
         )
         evidence.append(root)
         evidence_id = root.evidence_id
@@ -1203,12 +1453,12 @@ def test_malformed_submission_source_cannot_enable_consistent_undercount(
     malformed_update: dict[str, str],
 ) -> None:
     bundle = reporting_bundle_factory()
-    evidence = [
-        record.model_copy(update=malformed_update)
-        if record.evidence_id == "EV-PORTFOLIO-CORRECTION"
-        else record
-        for record in bundle.evidence
-    ]
+    bundle = replace_evidence(
+        bundle,
+        "EV-PORTFOLIO-CORRECTION",
+        **malformed_update,
+    )
+    evidence = list(bundle.evidence)
     analysis = bundle.portfolio_analyses[0]
     metrics = []
     for metric in analysis.metrics:
@@ -1216,7 +1466,7 @@ def test_malformed_submission_source_cannot_enable_consistent_undercount(
             metric = metric.model_copy(
                 update={
                     "count": 1,
-                    "evidence_ids": ["EV-PORTFOLIO-ORIGINAL"],
+                    "evidence_ids": [eid("EV-PORTFOLIO-ORIGINAL")],
                 }
             )
         elif metric.metric_code == "correction_submission_count":
@@ -1241,7 +1491,7 @@ def test_malformed_submission_source_cannot_enable_consistent_undercount(
                     "count": 0,
                     "denominator": 1,
                     "rate_pct": Decimal("0"),
-                    "evidence_ids": ["EV-PORTFOLIO-ORIGINAL"],
+                    "evidence_ids": [eid("EV-PORTFOLIO-ORIGINAL")],
                 }
             )
         metrics.append(metric)
@@ -1350,10 +1600,11 @@ def test_eventless_correction_evidence_cannot_be_omitted() -> None:
     analysis = bundle.portfolio_analyses[0]
     metrics = []
     for metric in analysis.metrics:
+        unmatched_evidence_id = eid("EV-PORTFOLIO-UNMATCHED")
         evidence_ids = [
             evidence_id
             for evidence_id in metric.evidence_ids
-            if evidence_id != "EV-PORTFOLIO-UNMATCHED"
+            if evidence_id != unmatched_evidence_id
         ]
         update: dict[str, object] = {"evidence_ids": evidence_ids}
         if metric.metric_code == "submission_count":
@@ -1382,8 +1633,7 @@ def test_eventless_correction_evidence_cannot_be_omitted() -> None:
             "evidence": [
                 record
                 for record in bundle.evidence
-                if record.evidence_id
-                != "EV-PORTFOLIO-UNMATCHED"
+                if record.evidence_id != unmatched_evidence_id
             ],
         }
     )
@@ -1392,6 +1642,128 @@ def test_eventless_correction_evidence_cannot_be_omitted() -> None:
         OutputValidationError,
         match="malformed portfolio submission provenance",
     ):
+        validate_reporting_bundle(forged)
+
+
+def test_new_eventless_submission_cannot_be_removed_with_its_provenance() -> None:
+    bundle = eventless_correction_bundle()
+    unmatched_evidence_id = eid("EV-PORTFOLIO-UNMATCHED")
+    analysis = bundle.portfolio_analyses[0]
+    metrics = []
+    for metric in analysis.metrics:
+        evidence_ids = [
+            evidence_id
+            for evidence_id in metric.evidence_ids
+            if evidence_id != unmatched_evidence_id
+        ]
+        update: dict[str, object] = {"evidence_ids": evidence_ids}
+        if metric.metric_code == "submission_count":
+            update["count"] = 2
+        elif metric.metric_code == "correction_submission_count":
+            update["count"] = 1
+        elif metric.metric_code == "submission_overcount_rate_pct":
+            update.update(
+                {
+                    "count": 1,
+                    "denominator": 2,
+                    "rate_pct": Decimal("50"),
+                }
+            )
+        metrics.append(metric.model_copy(update=update))
+    forged_analysis = analysis.model_copy(
+        update={
+            "submission_count": 2,
+            "correction_submission_count": 1,
+            "metrics": metrics,
+        }
+    )
+    forged = bundle.model_copy(
+        update={
+            "submissions": [
+                anchor
+                for anchor in bundle.submissions
+                if anchor.disclosure.submission_id
+                != UNMATCHED_SUBMISSION_ID
+            ],
+            "portfolio_analyses": [forged_analysis],
+            "evidence": [
+                record
+                for record in bundle.evidence
+                if record.evidence_id != unmatched_evidence_id
+            ],
+        }
+    )
+
+    with pytest.raises(OutputValidationError, match="new submissions"):
+        validate_reporting_bundle(forged)
+
+
+def test_correction_anchor_cannot_be_reclassified_against_report_name() -> None:
+    bundle = eventless_correction_bundle()
+    anchors = []
+    for anchor in bundle.submissions:
+        if anchor.disclosure.submission_id == UNMATCHED_SUBMISSION_ID:
+            disclosure = anchor.disclosure.model_copy(
+                update={
+                    "is_correction": False,
+                    "correction_kind": CorrectionKind.NONE,
+                }
+            )
+            anchor = anchor.model_copy(update={"disclosure": disclosure})
+        anchors.append(anchor)
+    forged = replace_evidence(
+        bundle.model_copy(update={"submissions": anchors}),
+        "EV-PORTFOLIO-UNMATCHED",
+        claim_code="PORTFOLIO_SUBMISSION",
+    )
+    forged = rewrite_correction_metrics(
+        forged,
+        correction_count=1,
+        correction_event_ids=[EVENT_ID],
+        correction_evidence_ids=["EV-PORTFOLIO-CORRECTION"],
+        events_with_correction=1,
+    )
+    forged = canonicalize_bundle_evidence(forged)
+
+    with pytest.raises(
+        OutputValidationError,
+        match="malformed portfolio submission provenance",
+    ):
+        validate_reporting_bundle(forged)
+
+
+def test_unanchored_portfolio_submission_evidence_is_rejected() -> None:
+    bundle = canonicalize_bundle_evidence(reporting_bundle_factory())
+    phantom = portfolio_submission_evidence(
+        "EV-PHANTOM",
+        "20260711000005",
+        correction=False,
+        event_id=None,
+    )
+    forged = canonicalize_bundle_evidence(
+        bundle.model_copy(
+            update={"evidence": [*bundle.evidence, phantom]}
+        )
+    )
+
+    with pytest.raises(
+        OutputValidationError,
+        match="malformed portfolio submission provenance",
+    ):
+        validate_reporting_bundle(forged)
+
+
+def test_noncanonical_evidence_id_is_rejected() -> None:
+    bundle = canonicalize_bundle_evidence(reporting_bundle_factory())
+    assert validate_reporting_bundle(bundle) is bundle
+    canonical_id = bundle.evidence[0].evidence_id
+    forged = replace_evidence_id(
+        bundle,
+        canonical_id,
+        "EV-NOT-CANONICAL",
+    )
+
+    with pytest.raises(OutputValidationError, match="canonical identity"):
         validate_reporting_bundle(forged)
 
 
@@ -1437,11 +1809,28 @@ def test_portfolio_company_count_bounds_eventless_submission_scope() -> None:
             "metrics": metrics,
         }
     )
+    extra_disclosure = DisclosureSummary(
+        submission_id="20260711000003",
+        corp_code="00999999",
+        corp_name="테스트기업",
+        receipt_date=date(2026, 7, 11),
+        raw_report_name="전환사채권발행결정",
+        normalized_type="convertible_bond_issuance_decision",
+        is_correction=False,
+        correction_kind=CorrectionKind.NONE,
+    )
+    extra_anchor = PortfolioSubmissionAnchor(
+        scope=bundle.run_context.scope,
+        disclosure=extra_disclosure,
+        event_id=None,
+        is_new=False,
+    )
 
     with pytest.raises(OutputValidationError, match="company_count"):
         validate_reporting_bundle(
             bundle.model_copy(
                 update={
+                    "submissions": [*bundle.submissions, extra_anchor],
                     "portfolio_analyses": [mixed],
                     "evidence": [*bundle.evidence, extra],
                 }
@@ -1459,7 +1848,7 @@ def test_evidence_ids_are_unique_and_parent_graph_resolves_without_cycles() -> N
     unresolved_index = next(
         index
         for index, record in enumerate(unresolved)
-        if record.evidence_id == "EV-F5"
+        if record.evidence_id == eid("EV-F5")
     )
     unresolved[unresolved_index] = unresolved[
         unresolved_index
@@ -1473,23 +1862,29 @@ def test_evidence_ids_are_unique_and_parent_graph_resolves_without_cycles() -> N
     submission_index = next(
         index
         for index, record in enumerate(cyclic)
-        if record.evidence_id == "EV-SUBMISSION"
+        if record.evidence_id == eid("EV-SUBMISSION")
     )
     f5_index = next(
-        index for index, record in enumerate(cyclic) if record.evidence_id == "EV-F5"
+        index
+        for index, record in enumerate(cyclic)
+        if record.evidence_id == eid("EV-F5")
     )
     cyclic[submission_index] = cyclic[submission_index].model_copy(
         update={
             "evidence_phase": "calculation",
             "formula": "cycle",
-            "parent_evidence_ids": ["EV-F5"],
+            "parent_evidence_ids": [eid("EV-F5")],
         }
     )
     cyclic[f5_index] = cyclic[f5_index].model_copy(
-        update={"parent_evidence_ids": ["EV-SUBMISSION"]}
+        update={"parent_evidence_ids": [eid("EV-SUBMISSION")]}
     )
     with pytest.raises(OutputValidationError, match="cycle"):
-        validate_reporting_bundle(bundle.model_copy(update={"evidence": cyclic}))
+        validate_reporting_bundle(
+            canonicalize_bundle_evidence(
+                bundle.model_copy(update={"evidence": cyclic})
+            )
+        )
 
 
 def test_scope_separation_rejects_mixing_but_allows_two_separate_analyses() -> None:
@@ -1513,15 +1908,17 @@ def test_scope_separation_rejects_mixing_but_allows_two_separate_analyses() -> N
         validate_reporting_bundle(both)
 
     pilot_event_id = "CB-PILOT-20260710-1"
-    pilot_evidence = evidence_record(
-        "EV-PILOT",
-        claim_code="PILOT_SOURCE",
-        normalized_value=1,
-    ).model_copy(
-        update={
-            "event_id": pilot_event_id,
-            "corp_code": "00999999",
-        }
+    pilot_evidence = canonicalize_evidence_record(
+        evidence_record(
+            "EV-PILOT",
+            claim_code="PILOT_SOURCE",
+            normalized_value=1,
+        ).model_copy(
+            update={
+                "event_id": pilot_event_id,
+                "corp_code": "00999999",
+            }
+        )
     )
     pilot_original = portfolio_submission_evidence(
         "EV-PILOT-ORIGINAL",
@@ -1566,8 +1963,40 @@ def test_scope_separation_rejects_mixing_but_allows_two_separate_analyses() -> N
             "representative_event_ids": [pilot_event_id],
         }
     )
-    distinct = bundle.model_copy(
+    pilot_disclosures = [
+        DisclosureSummary(
+            submission_id="20260701000003",
+            corp_code="00999999",
+            corp_name="파일럿기업",
+            receipt_date=date(2026, 7, 1),
+            raw_report_name="전환사채권발행결정",
+            normalized_type="convertible_bond_issuance_decision",
+            is_correction=False,
+            correction_kind=CorrectionKind.NONE,
+        ),
+        DisclosureSummary(
+            submission_id="20260710000004",
+            corp_code="00999999",
+            corp_name="파일럿기업",
+            receipt_date=date(2026, 7, 10),
+            raw_report_name="[기재정정]전환사채권발행결정",
+            normalized_type="convertible_bond_issuance_decision",
+            is_correction=True,
+            correction_kind=CorrectionKind.CONTENT,
+        ),
+    ]
+    pilot_anchors = [
+        PortfolioSubmissionAnchor(
+            scope=AnalysisScope.PILOT,
+            disclosure=disclosure,
+            event_id=pilot_event_id,
+            is_new=False,
+        )
+        for disclosure in pilot_disclosures
+    ]
+    distinct = canonicalize_bundle_evidence(bundle.model_copy(
         update={
+            "submissions": [*bundle.submissions, *pilot_anchors],
             "portfolio_analyses": [distinct_pilot, watchlist],
             "evidence": [
                 *bundle.evidence,
@@ -1576,7 +2005,7 @@ def test_scope_separation_rejects_mixing_but_allows_two_separate_analyses() -> N
                 pilot_correction,
             ],
         }
-    )
+    ))
     assert validate_reporting_bundle(distinct) is distinct
 
     with pytest.raises(OutputValidationError, match="duplicate scope"):
@@ -1614,13 +2043,17 @@ def test_narrative_fallback_count_and_event_provenance_must_match_run() -> None:
     ratio_index = next(
         index
         for index, record in enumerate(evidence)
-        if record.evidence_id == "EV-F2-RATIO"
+        if record.evidence_id == eid("EV-F2-RATIO")
     )
     evidence[ratio_index] = evidence[ratio_index].model_copy(
         update={"event_id": "another-event"}
     )
     with pytest.raises(OutputValidationError, match="narrative|owner"):
-        validate_reporting_bundle(bundle.model_copy(update={"evidence": evidence}))
+        validate_reporting_bundle(
+            canonicalize_bundle_evidence(
+                bundle.model_copy(update={"evidence": evidence})
+            )
+        )
 
 
 def test_scalar_and_list_serialization_are_explicit_and_lossless() -> None:

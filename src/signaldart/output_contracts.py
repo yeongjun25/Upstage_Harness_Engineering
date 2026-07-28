@@ -19,6 +19,7 @@ from typing import Any
 from pydantic import BaseModel, model_validator
 
 from signaldart.evidence import make_evidence_id
+from signaldart.disclosure_pipeline import normalize_report_name
 from signaldart.schemas import (
     AnalysisScope,
     EvidenceCanonicalKey,
@@ -92,7 +93,6 @@ EVIDENCE_HEADERS = (
 )
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
-_CANONICAL_EVIDENCE_ID_PATTERN = re.compile(r"^EV-[0-9a-f]{16}$")
 _SAFE_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
 _WINDOWS_RESERVED_NAMES = {
     "CON",
@@ -679,16 +679,42 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
         raise OutputValidationError("duplicate evidence_id in reporting bundle")
     known_evidence_ids = set(evidence_ids)
     typed_submission_ids = [
-        submission.submission_id for submission in bundle.submissions
+        anchor.disclosure.submission_id for anchor in bundle.submissions
     ]
     if len(typed_submission_ids) != len(set(typed_submission_ids)):
         raise OutputValidationError(
             "reporting bundle contains duplicate typed submissions"
         )
     typed_submissions = {
-        submission.submission_id: submission
-        for submission in bundle.submissions
+        anchor.disclosure.submission_id: anchor
+        for anchor in bundle.submissions
     }
+    new_submission_count = sum(
+        anchor.is_new for anchor in bundle.submissions
+    )
+    if new_submission_count != context.new_submissions_found:
+        raise OutputValidationError(
+            "typed submission anchors do not match the run's new submissions"
+        )
+    for anchor in bundle.submissions:
+        disclosure = anchor.disclosure
+        normalized_report = normalize_report_name(
+            disclosure.raw_report_name
+        )
+        if (
+            normalized_report is None
+            or normalized_report.normalized_type
+            != disclosure.normalized_type
+            or normalized_report.is_correction
+            != disclosure.is_correction
+            or normalized_report.correction_kind
+            is not disclosure.correction_kind
+        ):
+            raise OutputValidationError(
+                "malformed portfolio submission provenance: typed "
+                f"submission {disclosure.submission_id} classification "
+                "does not match its report name"
+            )
 
     evidence_by_id = {record.evidence_id: record for record in bundle.evidence}
     for record in bundle.evidence:
@@ -704,12 +730,7 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
             raise OutputValidationError(
                 f"evidence {record.evidence_id} stage does not match run context"
             )
-        if (
-            _CANONICAL_EVIDENCE_ID_PATTERN.fullmatch(
-                record.evidence_id
-            )
-            and record.evidence_id != _expected_evidence_id(record)
-        ):
+        if record.evidence_id != _expected_evidence_id(record):
             raise OutputValidationError(
                 f"evidence {record.evidence_id} does not match its "
                 "canonical identity"
@@ -722,7 +743,8 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                 f"evidence {record.evidence_id} has malformed portfolio "
                 "submission provenance"
             )
-    for submission_id, submission in typed_submissions.items():
+    for submission_id, anchor in typed_submissions.items():
+        submission = anchor.disclosure
         records = [
             record
             for record in bundle.evidence
@@ -740,11 +762,32 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
             len(records) != 1
             or records[0].corp_code != submission.corp_code
             or records[0].claim_code != expected_claim
+            or records[0].event_id != anchor.event_id
         ):
             raise OutputValidationError(
                 "malformed portfolio submission provenance: typed "
                 f"submission {submission_id} is not bound to exactly "
                 "one portfolio source evidence record"
+            )
+    for record in bundle.evidence:
+        if not _is_submission_metric_evidence(record):
+            continue
+        anchor = typed_submissions.get(record.submission_id)
+        if (
+            anchor is None
+            or anchor.disclosure.corp_code != record.corp_code
+            or anchor.event_id != record.event_id
+            or record.claim_code
+            != (
+                "PORTFOLIO_CORRECTION_SUBMISSION"
+                if anchor.disclosure.is_correction
+                else "PORTFOLIO_SUBMISSION"
+            )
+        ):
+            raise OutputValidationError(
+                "malformed portfolio submission provenance: portfolio "
+                f"source evidence {record.evidence_id} is not bound to "
+                "exactly one typed submission anchor"
             )
     _validate_parent_graph(bundle)
     evidence_event_corps = _validate_evidence_owner_graph(evidence_by_id)
@@ -839,6 +882,18 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
     if context.scope not in scopes:
         raise OutputValidationError(
             "portfolio analyses must include the current run scope"
+        )
+    unknown_anchor_scopes = sorted(
+        {
+            anchor.scope.value
+            for anchor in bundle.submissions
+            if anchor.scope not in scopes
+        }
+    )
+    if unknown_anchor_scopes:
+        raise OutputValidationError(
+            "typed submission anchors contain scopes without portfolio "
+            "analyses: " + ", ".join(unknown_anchor_scopes)
         )
     known_event_ids = set(result_event_ids) | {
         record.event_id
@@ -1046,10 +1101,12 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
             return by_submission
 
         submissions = submission_records(submission_metric)
-        if (
-            analysis.scope is context.scope
-            and set(submissions) != set(typed_submissions)
-        ):
+        scoped_typed_submission_ids = {
+            anchor.disclosure.submission_id
+            for anchor in bundle.submissions
+            if anchor.scope is analysis.scope
+        }
+        if set(submissions) != scoped_typed_submission_ids:
             raise OutputValidationError(
                 f"portfolio analysis {analysis.scope.value} submission "
                 "metric does not cover the typed submission scope"

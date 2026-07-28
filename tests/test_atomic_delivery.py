@@ -22,7 +22,7 @@ from signaldart.output_contracts import (
 )
 from signaldart.reporting import validate_outputs, write_outputs
 from signaldart.schemas import NarrativeResult, RunLog, SolarResponse
-from tests.test_output_contracts import RUN_ID, reporting_bundle_factory
+from tests.test_output_contracts import RUN_ID, eid, reporting_bundle_factory
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +52,7 @@ def bundle_with_narratives(count: int):
                 why_review=[],
                 next_checks=[],
                 limitations=[],
-                evidence_ids=["EV-F2-RATIO"],
+                evidence_ids=[eid("EV-F2-RATIO")],
             ),
             rendered_text="확인된 비율은 15.0%입니다.",
             source="deterministic_template",

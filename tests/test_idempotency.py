@@ -58,6 +58,7 @@ def _loader_with_two_distinct_events(
         return bundle
     latest_disclosure = bundle.disclosures[-1].model_copy(
         update={
+            "raw_report_name": "전환사채권발행결정",
             "is_correction": False,
             "correction_kind": CorrectionKind.NONE,
         }

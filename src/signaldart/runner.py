@@ -51,6 +51,7 @@ from signaldart.schemas import (
     EvaluationStatus,
     EventRegistry,
     NarrativeResult,
+    PortfolioSubmissionAnchor,
     ReplayBundle,
     ReplayRunRequest,
     ReplayState,
@@ -476,6 +477,20 @@ def _run_replay_locked(
             or query_start <= disclosure.receipt_date <= query_end
         )
     )
+    event_id_by_submission = {
+        submission_id: event.event_id
+        for event in analyzed_events
+        for submission_id in event.submission_ids
+    }
+    submission_anchors = [
+        PortfolioSubmissionAnchor(
+            scope=bundle.scope,
+            disclosure=disclosure,
+            event_id=event_id_by_submission.get(disclosure.submission_id),
+            is_new=disclosure.submission_id in new_ids,
+        )
+        for disclosure in scoped_disclosures
+    ]
     submission_evidence = _build_portfolio_submission_evidence(
         scoped_disclosures,
         analyzed_events,
@@ -612,7 +627,7 @@ def _run_replay_locked(
             watchlist_count=len(watchlist),
             new_submissions_found=len(new_ids),
         ),
-        submissions=list(scoped_disclosures),
+        submissions=submission_anchors,
         results=results,
         portfolio_analyses=[portfolio],
         evidence=evidence,

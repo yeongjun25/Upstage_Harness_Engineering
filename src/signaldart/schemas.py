@@ -218,6 +218,13 @@ class DisclosureSummary(StrictModel):
         return self
 
 
+class PortfolioSubmissionAnchor(StrictModel):
+    scope: AnalysisScope
+    disclosure: DisclosureSummary
+    event_id: str | None = None
+    is_new: bool
+
+
 class SourceLocation(StrictModel):
     source_type: str
     source_submission_id: SubmissionId | None = None
@@ -1933,7 +1940,7 @@ class RunContext(StrictModel):
 
 class ReportingBundle(StrictModel):
     run_context: RunContext
-    submissions: list[DisclosureSummary]
+    submissions: list[PortfolioSubmissionAnchor]
     results: list[AnalysisResult] = Field(default_factory=list)
     portfolio_analyses: list[PortfolioAnalysis] = Field(default_factory=list)
     evidence: list[EvidenceRecord] = Field(default_factory=list)

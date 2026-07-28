@@ -38,6 +38,8 @@ from tests.test_output_contracts import (
     EVENT_ID,
     RUN_ID,
     SUBMISSION_ID,
+    canonicalize_evidence_record,
+    eid,
     evidence_record,
     reporting_bundle_factory,
 )
@@ -282,10 +284,13 @@ def test_csv_renderers_preserve_aliases_sorted_lists_and_empty_nulls() -> None:
         row["evidence_id"]: row
         for row in csv_rows(render_evidence_csv(bundle.evidence))
     }
-    assert evidence["EV-F2-RATIO"]["source_rcept_no"] == SUBMISSION_ID
-    assert evidence["EV-F2-RATIO"]["parent_evidence_ids"] == "EV-AMOUNT|EV-ASSETS"
-    assert evidence["EV-F2-RATIO"]["normalized_value"] == ""
-    assert evidence["EV-F2-RATIO"]["result"] == "15.0"
+    ratio_id = eid("EV-F2-RATIO")
+    assert evidence[ratio_id]["source_rcept_no"] == SUBMISSION_ID
+    assert evidence[ratio_id]["parent_evidence_ids"] == "|".join(
+        sorted([eid("EV-AMOUNT"), eid("EV-ASSETS")])
+    )
+    assert evidence[ratio_id]["normalized_value"] == ""
+    assert evidence[ratio_id]["result"] == "15.0"
 
     portfolio = csv_rows(render_portfolio_csv(bundle.portfolio_analyses))
     assert portfolio[0]["run_id"] == RUN_ID
@@ -342,11 +347,11 @@ def test_claim_ledger_accepts_typed_sources_and_rejects_untraceable_number() -> 
 
     assert ledger.evidence_text(
         "확인된 비율은 15.0%입니다.",
-        ["EV-F2-RATIO"],
+        [eid("EV-F2-RATIO")],
     ) == "확인된 비율은 15.0%입니다."
     assert ledger.evidence_text(
         "동일한 비율은 15%입니다.",
-        ["EV-F2-RATIO"],
+        [eid("EV-F2-RATIO")],
     ) == "동일한 비율은 15%입니다."
     metric = next(
         item
@@ -370,7 +375,7 @@ def test_claim_ledger_accepts_typed_sources_and_rejects_untraceable_number() -> 
     with pytest.raises(OutputValidationError, match="77.7"):
         ledger.evidence_text(
             "근거 없는 비율은 77.7%입니다.",
-            ["EV-F2-RATIO"],
+            [eid("EV-F2-RATIO")],
         )
     with pytest.raises(OutputValidationError, match="77.7"):
         ledger.validate_document("새로 끼워 넣은 비율은 77.7%입니다.")
@@ -388,16 +393,16 @@ def test_claim_ledger_accepts_typed_sources_and_rejects_untraceable_number() -> 
 def test_claim_ledger_canonicalizes_complete_equivalent_numeric_tokens(
     text: str,
 ) -> None:
+    parent = evidence_record(
+        "EV-PARENT",
+        claim_code="DECIMAL_SOURCE",
+        normalized_value=Decimal("15.5"),
+    )
     record = evidence_record(
         "EV-DECIMAL",
         claim_code="DECIMAL",
         result=Decimal("15.5"),
         parent_evidence_ids=["EV-PARENT"],
-    )
-    parent = evidence_record(
-        "EV-PARENT",
-        claim_code="DECIMAL_SOURCE",
-        normalized_value=Decimal("15.5"),
     )
     ledger = ClaimLedger([parent, record])
 
@@ -440,7 +445,7 @@ def test_claim_ledger_never_partially_matches_or_ignores_digit_bearing_tokens(
     ledger = ClaimLedger(bundle.evidence)
 
     with pytest.raises(OutputValidationError, match="dynamic value"):
-        ledger.evidence_text(text, ["EV-F2-RATIO"])
+        ledger.evidence_text(text, [eid("EV-F2-RATIO")])
 
 
 def test_claim_ledger_validates_dates_after_nfkc_normalization() -> None:
@@ -474,22 +479,22 @@ def test_portfolio_text_registers_numeric_bearing_scope_value() -> None:
 
 
 def test_claim_ledger_resolves_nested_f5_calculation_values() -> None:
+    parent = evidence_record(
+        "EV-PARENT",
+        claim_code="F5_BEFORE:payment_date",
+        normalized_value=date(2026, 8, 1),
+    )
     record = evidence_record(
         "EV-F5-DIFF",
         claim_code="F5_DIFF",
         result={"delta_days": 45, "material": True},
         parent_evidence_ids=["EV-PARENT"],
     )
-    parent = evidence_record(
-        "EV-PARENT",
-        claim_code="F5_BEFORE:payment_date",
-        normalized_value=date(2026, 8, 1),
-    )
     ledger = ClaimLedger([parent, record])
 
     assert ledger.evidence_text(
         "납입일이 45일 변경됐습니다.",
-        ["EV-F5-DIFF"],
+        [record.evidence_id],
     ) == "납입일이 45일 변경됐습니다."
     ledger.validate()
 
@@ -556,28 +561,32 @@ def test_daily_renderer_traces_real_signal_engine_calculation_roots_to_sources()
 
 def test_daily_review_renders_f5_before_after_values_with_evidence_ids() -> None:
     bundle = reporting_bundle_factory()
-    before = evidence_record(
-        "EV-F5-BEFORE-DATE",
-        claim_code="F5_BEFORE:payment_date",
-        normalized_value=date(2026, 8, 1),
-    ).model_copy(
-        update={
-            "submission_id": "20260701000001",
-            "source_type": "document_ai",
-            "source_submission_id": SUBMISSION_ID,
-        }
+    before = canonicalize_evidence_record(
+        evidence_record(
+            "EV-F5-BEFORE-DATE",
+            claim_code="F5_BEFORE:payment_date",
+            normalized_value=date(2026, 8, 1),
+        ).model_copy(
+            update={
+                "submission_id": "20260701000001",
+                "source_type": "document_ai",
+                "source_submission_id": SUBMISSION_ID,
+            }
+        )
     )
     after = evidence_record(
         "EV-F5-AFTER-DATE",
         claim_code="F5_AFTER:payment_date",
         normalized_value=date(2026, 9, 15),
     )
-    diff = evidence_record(
-        "EV-F5-DIFF-DATE",
-        claim_code="F5_DIFF",
-        result={"delta_days": 45, "material": True},
-        parent_evidence_ids=[before.evidence_id, after.evidence_id],
-    ).model_copy(update={"field_or_account": "payment_date"})
+    diff = canonicalize_evidence_record(
+        evidence_record(
+            "EV-F5-DIFF-DATE",
+            claim_code="F5_DIFF",
+            result={"delta_days": 45, "material": True},
+            parent_evidence_ids=[before.evidence_id, after.evidence_id],
+        ).model_copy(update={"field_or_account": "payment_date"})
+    )
 
     text = generate_daily_review(
         bundle.results,
@@ -591,4 +600,6 @@ def test_daily_review_renders_f5_before_after_values_with_evidence_ids() -> None
         "접수번호 20260701000001 → 20260710000002"
         in text
     )
-    assert "EV-F5-AFTER-DATE|EV-F5-BEFORE-DATE|EV-F5-DIFF-DATE" in text
+    assert "|".join(
+        sorted([before.evidence_id, after.evidence_id, diff.evidence_id])
+    ) in text
