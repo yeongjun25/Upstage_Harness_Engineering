@@ -27,7 +27,11 @@ from signaldart.financial_pipeline import (
     load_account_mapping,
     select_latest_financial_report,
 )
-from signaldart.output_contracts import OutputManifest, validate_safe_run_id
+from signaldart.output_contracts import (
+    OutputManifest,
+    portfolio_submission_anchor_sha256,
+    validate_safe_run_id,
+)
 from signaldart.portfolio_analysis import (
     PortfolioAggregationContext,
     aggregate_portfolio_findings,
@@ -626,6 +630,12 @@ def _run_replay_locked(
             scope=bundle.scope,
             watchlist_count=len(watchlist),
             new_submissions_found=len(new_ids),
+            new_submission_ids=sorted(new_ids),
+            submission_anchor_sha256_by_id={
+                anchor.disclosure.submission_id:
+                portfolio_submission_anchor_sha256(anchor)
+                for anchor in submission_anchors
+            },
         ),
         submissions=submission_anchors,
         results=results,

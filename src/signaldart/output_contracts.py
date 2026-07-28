@@ -7,6 +7,7 @@ scope coherence, safe manifest paths, and stable scalar serialization.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -18,13 +19,14 @@ from typing import Any
 
 from pydantic import BaseModel, model_validator
 
-from signaldart.evidence import make_evidence_id
 from signaldart.disclosure_pipeline import normalize_report_name
+from signaldart.evidence import make_evidence_id
 from signaldart.schemas import (
     AnalysisScope,
     EvidenceCanonicalKey,
     EvaluationStatus,
     OutputManifest as SchemaOutputManifest,
+    PortfolioSubmissionAnchor,
     ReportingBundle,
 )
 
@@ -231,6 +233,15 @@ def canonical_json(value: Any, *, indent: int | None = None) -> str:
         indent=indent,
         allow_nan=False,
     )
+
+
+def portfolio_submission_anchor_sha256(
+    anchor: PortfolioSubmissionAnchor,
+) -> str:
+    payload = canonical_json(anchor.model_dump(mode="json")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(payload).hexdigest()
 
 
 def csv_scalar(value: Any) -> str:
@@ -692,9 +703,34 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
     new_submission_count = sum(
         anchor.is_new for anchor in bundle.submissions
     )
-    if new_submission_count != context.new_submissions_found:
+    typed_new_submission_ids = {
+        anchor.disclosure.submission_id
+        for anchor in bundle.submissions
+        if anchor.is_new
+    }
+    if (
+        len(context.new_submission_ids)
+        != context.new_submissions_found
+        or len(context.new_submission_ids)
+        != len(set(context.new_submission_ids))
+        or new_submission_count != context.new_submissions_found
+        or typed_new_submission_ids != set(context.new_submission_ids)
+    ):
         raise OutputValidationError(
             "typed submission anchors do not match the run's new submissions"
+        )
+    expected_anchor_digests = {
+        anchor.disclosure.submission_id:
+        portfolio_submission_anchor_sha256(anchor)
+        for anchor in bundle.submissions
+    }
+    if (
+        context.submission_anchor_sha256_by_id
+        != expected_anchor_digests
+    ):
+        raise OutputValidationError(
+            "malformed portfolio submission provenance: typed submission "
+            "anchors do not match the run context identity root"
         )
     for anchor in bundle.submissions:
         disclosure = anchor.disclosure

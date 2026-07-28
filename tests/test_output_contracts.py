@@ -17,6 +17,7 @@ from signaldart.output_contracts import (
     OutputValidationError,
     csv_scalar,
     pipe_join,
+    portfolio_submission_anchor_sha256,
     validate_reporting_bundle,
     validate_safe_run_id,
 )
@@ -707,6 +708,12 @@ def reporting_bundle_factory(
         scope=scope,
         watchlist_count=8,
         new_submissions_found=1,
+        new_submission_ids=[SUBMISSION_ID],
+        submission_anchor_sha256_by_id={
+            anchor.disclosure.submission_id:
+            portfolio_submission_anchor_sha256(anchor)
+            for anchor in submissions
+        },
     )
     run_log = RunLog(
         run_id=RUN_ID,
@@ -884,20 +891,31 @@ def eventless_correction_bundle() -> ReportingBundle:
             "metrics": metrics,
         }
     )
+    submission_anchors = [
+        *[
+            anchor.model_copy(update={"is_new": False})
+            for anchor in bundle.submissions
+        ],
+        PortfolioSubmissionAnchor(
+            scope=bundle.run_context.scope,
+            disclosure=unmatched_submission,
+            event_id=None,
+            is_new=True,
+        ),
+    ]
     return bundle.model_copy(
         update={
-            "submissions": [
-                *[
-                    anchor.model_copy(update={"is_new": False})
-                    for anchor in bundle.submissions
-                ],
-                PortfolioSubmissionAnchor(
-                    scope=bundle.run_context.scope,
-                    disclosure=unmatched_submission,
-                    event_id=None,
-                    is_new=True,
-                ),
-            ],
+            "run_context": bundle.run_context.model_copy(
+                update={
+                    "new_submission_ids": [UNMATCHED_SUBMISSION_ID],
+                    "submission_anchor_sha256_by_id": {
+                        anchor.disclosure.submission_id:
+                        portfolio_submission_anchor_sha256(anchor)
+                        for anchor in submission_anchors
+                    },
+                }
+            ),
+            "submissions": submission_anchors,
             "portfolio_analyses": [expanded],
             "evidence": [*bundle.evidence, unmatched_evidence],
         }
@@ -1680,7 +1698,14 @@ def test_new_eventless_submission_cannot_be_removed_with_its_provenance() -> Non
     forged = bundle.model_copy(
         update={
             "submissions": [
-                anchor
+                anchor.model_copy(
+                    update={
+                        "is_new": (
+                            anchor.disclosure.submission_id
+                            == ORIGINAL_SUBMISSION_ID
+                        )
+                    }
+                )
                 for anchor in bundle.submissions
                 if anchor.disclosure.submission_id
                 != UNMATCHED_SUBMISSION_ID
@@ -1705,6 +1730,7 @@ def test_correction_anchor_cannot_be_reclassified_against_report_name() -> None:
         if anchor.disclosure.submission_id == UNMATCHED_SUBMISSION_ID:
             disclosure = anchor.disclosure.model_copy(
                 update={
+                    "raw_report_name": "전환사채권발행결정",
                     "is_correction": False,
                     "correction_kind": CorrectionKind.NONE,
                 }
@@ -1825,12 +1851,23 @@ def test_portfolio_company_count_bounds_eventless_submission_scope() -> None:
         event_id=None,
         is_new=False,
     )
+    expanded_anchors = [*bundle.submissions, extra_anchor]
+    expanded_context = bundle.run_context.model_copy(
+        update={
+            "submission_anchor_sha256_by_id": {
+                anchor.disclosure.submission_id:
+                portfolio_submission_anchor_sha256(anchor)
+                for anchor in expanded_anchors
+            }
+        }
+    )
 
     with pytest.raises(OutputValidationError, match="company_count"):
         validate_reporting_bundle(
             bundle.model_copy(
                 update={
-                    "submissions": [*bundle.submissions, extra_anchor],
+                    "run_context": expanded_context,
+                    "submissions": expanded_anchors,
                     "portfolio_analyses": [mixed],
                     "evidence": [*bundle.evidence, extra],
                 }
@@ -1994,9 +2031,20 @@ def test_scope_separation_rejects_mixing_but_allows_two_separate_analyses() -> N
         )
         for disclosure in pilot_disclosures
     ]
+    distinct_anchors = [*bundle.submissions, *pilot_anchors]
+    distinct_context = bundle.run_context.model_copy(
+        update={
+            "submission_anchor_sha256_by_id": {
+                anchor.disclosure.submission_id:
+                portfolio_submission_anchor_sha256(anchor)
+                for anchor in distinct_anchors
+            }
+        }
+    )
     distinct = canonicalize_bundle_evidence(bundle.model_copy(
         update={
-            "submissions": [*bundle.submissions, *pilot_anchors],
+            "run_context": distinct_context,
+            "submissions": distinct_anchors,
             "portfolio_analyses": [distinct_pilot, watchlist],
             "evidence": [
                 *bundle.evidence,

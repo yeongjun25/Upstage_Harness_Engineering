@@ -1936,6 +1936,33 @@ class RunContext(StrictModel):
     scope: AnalysisScope
     watchlist_count: NonNegativeInt
     new_submissions_found: NonNegativeInt
+    new_submission_ids: list[SubmissionId]
+    submission_anchor_sha256_by_id: dict[SubmissionId, str]
+
+    @model_validator(mode="after")
+    def validate_new_submission_ids(self) -> "RunContext":
+        if len(self.new_submission_ids) != len(
+            set(self.new_submission_ids)
+        ):
+            raise ValueError("new_submission_ids cannot contain duplicates")
+        if len(self.new_submission_ids) != self.new_submissions_found:
+            raise ValueError(
+                "new_submission_ids must match new_submissions_found"
+            )
+        if not set(self.new_submission_ids).issubset(
+            self.submission_anchor_sha256_by_id
+        ):
+            raise ValueError(
+                "new_submission_ids must have submission anchor digests"
+            )
+        if any(
+            re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            for digest in self.submission_anchor_sha256_by_id.values()
+        ):
+            raise ValueError(
+                "submission anchor digests must be lowercase 64-hex"
+            )
+        return self
 
 
 class ReportingBundle(StrictModel):
