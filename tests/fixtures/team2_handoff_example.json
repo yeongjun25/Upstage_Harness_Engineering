@@ -1,0 +1,123 @@
+{
+  "event": {
+    "event_id": "CB-00469799-2022-05-30-20",
+    "corp_code": "00469799",
+    "original_rcept_no": "20220530000758",
+    "latest_rcept_no": "20220603000364",
+    "submission_ids": ["20220530000758", "20220603000364"],
+    "correction_count": 1,
+    "status": "ACTIVE"
+  },
+  "current_cb_snapshot": {
+    "submission_id": "20220603000364",
+    "corp_code": "00469799",
+    "bond_round": "20",
+    "amount_krw": 5500000000,
+    "payment_date": "2022-06-03",
+    "maturity_date": "2025-06-03",
+    "conversion_price_krw": 3790,
+    "conversion_start_date": "2023-06-03",
+    "conversion_end_date": "2025-05-02",
+    "counterparty_entity": null,
+    "board_decision_date": "2022-05-30",
+    "use_of_proceeds": {
+      "other_securities_krw": 5500000000
+    }
+  },
+  "previous_cb_snapshot": {
+    "submission_id": "20220530000758",
+    "corp_code": "00469799",
+    "bond_round": "20",
+    "amount_krw": 5500000000,
+    "payment_date": "2022-05-30",
+    "maturity_date": "2025-06-03",
+    "conversion_price_krw": 3790,
+    "conversion_start_date": "2023-06-03",
+    "conversion_end_date": "2025-05-02",
+    "counterparty_entity": null,
+    "board_decision_date": "2022-05-30",
+    "use_of_proceeds": {
+      "other_securities_krw": 5500000000
+    }
+  },
+  "financial_snapshot": {
+    "corp_code": "00469799",
+    "as_of_filing_date": "2022-06-03",
+    "financial_rcept_no": "20220331003484",
+    "fs_div": "CFS",
+    "total_assets": 102809878473,
+    "total_liabilities": 30435535805,
+    "total_equity": 72374342668,
+    "operating_cash_flow_current": -25746107349,
+    "operating_cash_flow_prior": -7827641487,
+    "warnings": []
+  },
+  "signal_results": {
+    "event_id": "CB-00469799-2022-05-30-20",
+    "review_priority": "WATCH",
+    "data_quality": "PARTIAL",
+    "signals": [
+      {
+        "code": "F1",
+        "evaluation_status": "not_triggered",
+        "value": 1,
+        "threshold": 2,
+        "evidence_ids": ["EV-EXAMPLE-001"]
+      },
+      {
+        "code": "F2",
+        "evaluation_status": "not_triggered",
+        "value": 5.35,
+        "threshold": 10.0,
+        "evidence_ids": ["EV-EXAMPLE-002"]
+      },
+      {
+        "code": "F3",
+        "evaluation_status": "triggered",
+        "value": null,
+        "threshold": null,
+        "evidence_ids": ["EV-EXAMPLE-003"]
+      },
+      {
+        "code": "F4",
+        "evaluation_status": "not_evaluated",
+        "value": null,
+        "threshold": 20.0,
+        "evidence_ids": []
+      },
+      {
+        "code": "F5",
+        "evaluation_status": "not_triggered",
+        "value": 4,
+        "threshold": 30,
+        "evidence_ids": ["EV-EXAMPLE-004"]
+      }
+    ],
+    "warnings": []
+  },
+  "change_vector": {
+    "event_id": "CB-00469799-2022-05-30-20",
+    "from_submission_id": "20220530000758",
+    "to_submission_id": "20220603000364",
+    "amount_changed": false,
+    "schedule_changed": true,
+    "purpose_changed": false,
+    "maturity_or_option_changed": false,
+    "counterparty_entity_changed": false,
+    "counterparty_metadata_changed": false,
+    "collateral_changed": false,
+    "changed_dimension_count": 1,
+    "evidence_ids": ["EV-EXAMPLE-005"]
+  },
+  "portfolio_summary": {
+    "run_id": "EXAMPLE-RUN-001",
+    "scope": "watchlist_8_companies",
+    "metric_code": "submission_overcount_rate_pct",
+    "count": 2,
+    "denominator": 1,
+    "rate_pct": 100.0,
+    "event_ids": ["CB-00469799-2022-05-30-20"],
+    "evidence_ids": ["EV-EXAMPLE-006"]
+  },
+  "warnings": []
+}
