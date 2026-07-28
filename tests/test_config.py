@@ -137,6 +137,10 @@ def test_approved_config_loads_as_replay_only_contract() -> None:
     assert settings.execution.mode == "replay"
     assert settings.monitoring.required_active_company_count == 8
     assert settings.signals.f5_amount_change_krw == 500000000
+    assert (
+        settings.document_ai.adapter_version
+        == "upstage-document-parse-v2"
+    )
 
 
 def test_settings_and_watchlist_parse_from_retained_bytes() -> None:

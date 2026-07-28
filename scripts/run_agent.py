@@ -38,8 +38,10 @@ from signaldart.state_store import ReplayStateStore, StateValidationError
 
 
 class _UnavailableDocumentExtractor:
-    adapter_version = "upstage-document-parse-v1"
     network_capable = False
+
+    def __init__(self, adapter_version: str) -> None:
+        self.adapter_version = adapter_version
 
     def extract(self, request: DocumentExtractionRequest) -> Any:
         raise DocumentExtractionError("Document AI credential is unavailable")
@@ -82,7 +84,9 @@ def build_dependencies(config_path: Path) -> RunnerDependencies:
             document_kwargs["endpoint"] = document_endpoint
         document_extractor: Any = UpstageDocumentExtractor(**document_kwargs)
     else:
-        document_extractor = _UnavailableDocumentExtractor()
+        document_extractor = _UnavailableDocumentExtractor(
+            settings.document_ai.adapter_version
+        )
 
     solar_endpoint = os.environ.get("UPSTAGE_SOLAR_URL")
     if settings.solar.mode == "prefer_live" and solar_endpoint:

@@ -36,9 +36,10 @@ def test_real_document_ai_response_validates_canonical_extraction() -> None:
         max_attempts=3,
     )
     extraction = adapter.extract(request)
+    assert adapter.adapter_version == "upstage-document-parse-v2"
     assert extraction.submission_id == request.submission_id
-    assert extraction.changed_fields
+    assert extraction.changed_fields or extraction.snapshot_fields
     assert all(
         item.source_page is not None or item.source_section
-        for item in extraction.changed_fields
+        for item in [*extraction.changed_fields, *extraction.snapshot_fields]
     )

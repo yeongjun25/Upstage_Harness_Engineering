@@ -39,7 +39,7 @@ open_dart:
 document_ai:
   mode: prefer_live
   extraction_schema_version: "1.0"
-  adapter_version: upstage-document-parse-v1
+  adapter_version: upstage-document-parse-v2
   require_source_location: true
   fail_open_with_warning: true
 solar:

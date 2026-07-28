@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import io
 from pathlib import Path
 import os
 import subprocess
 import sys
+import zipfile
+from datetime import date
+from decimal import Decimal
 
 import pytest
 from jsonschema import ValidationError as JsonSchemaValidationError
@@ -15,6 +19,7 @@ from signaldart.ai_cache import ValidatedJsonCache
 from signaldart.document_ai import (
     UpstageDocumentExtractor,
     extract_with_cache,
+    normalise_document_extraction,
     parse_upstage_document_response,
     validate_document_extraction,
 )
@@ -23,7 +28,9 @@ from signaldart.schemas import (
     ConfidenceLevel,
     DocumentChangedField,
     DocumentExtraction,
+    DocumentOriginalReference,
     DocumentExtractionRequest,
+    DocumentSnapshotField,
 )
 from tests.factories import snapshot_factory
 
@@ -70,6 +77,20 @@ def extraction_factory(*, field: str = "payment_date", after: object = "2026-10-
         ],
         extraction_confidence=ConfidenceLevel.HIGH,
     )
+
+
+def _document_zip(submission_id: str) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            f"{submission_id}.xml",
+            (
+                "<DOCUMENT><TABLE><TR><TD>회차</TD><TD>20</TD></TR>"
+                "<TR><TD>이사회결의일</TD><TD>2026-05-26</TD></TR>"
+                "</TABLE></DOCUMENT>"
+            ),
+        )
+    return buffer.getvalue()
 
 
 def test_structured_data_sufficient_skips_document_ai(tmp_path: Path) -> None:
@@ -252,7 +273,7 @@ def test_default_pytest_deselects_integration_and_explicit_marker_opts_in() -> N
     assert "test_real_document_ai_response_validates_canonical_extraction" in explicit.stdout
 
 
-def test_same_bytes_other_submission_is_live_but_not_claimed_cached(
+def test_same_bytes_other_submission_preserves_invalid_cache_without_overwrite(
     tmp_path: Path,
 ) -> None:
     cache = ValidatedJsonCache(tmp_path)
@@ -262,9 +283,11 @@ def test_same_bytes_other_submission_is_live_but_not_claimed_cached(
 
     request_b = request_a.model_copy(update={"submission_id": "20260710000003"})
     extraction_b = extraction_factory().model_copy(update={"submission_id": request_b.submission_id})
-    result_b = extract_with_cache(request_b, FakeExtractor(extraction_b), cache)
-    assert result_b.source == "live"
-    assert result_b.usable_changes is True
+    adapter_b = FakeExtractor(extraction_b)
+    result_b = extract_with_cache(request_b, adapter_b, cache)
+    assert result_b.source == "unavailable"
+    assert result_b.usable_changes is False
+    assert adapter_b.call_count == 0
     assert "AI_CACHE_INVALID" in {warning.value for warning in result_b.warning_codes}
 
     offline_b = request_b.model_copy(update={"mode": AiMode.OFFLINE})
@@ -286,6 +309,88 @@ def test_versioned_provider_parser_binds_submission_from_document_envelope() -> 
     assert parsed.submission_id == "20260710000002"
     assert parsed.changed_fields[0].field == "payment_date"
     assert parsed.changed_fields[0].source_page == 2
+
+
+def test_v2_parser_extracts_snapshot_fields_and_original_reference() -> None:
+    payload = {
+        "content": {
+            "markdown": """
+| 항목 | 값 | 근거 | 섹션 |
+| --- | --- | --- | --- |
+| 회차 | 20 | 회차 20 | 사채 발행결정 본문 |
+| 이사회결의일 | 2026-05-26 | 이사회결의일 2026-05-26 | 사채 발행결정 본문 |
+| 납입일 | 2026-06-04 | 납입일 2026-06-04 | 사채 발행결정 본문 |
+| 최초제출일 | 2026-05-26 | 최초제출일 2026-05-26 | 정정신고 2번 |
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "20"),
+        ("board_decision_date", date(2026, 5, 26)),
+        ("payment_date", date(2026, 6, 4)),
+    ]
+    assert parsed.original_reference is not None
+    assert parsed.original_reference.first_submission_date == date(2026, 5, 26)
+    assert all(item.source_section for item in parsed.snapshot_fields)
+
+
+def test_v2_parser_accepts_realistic_html_snapshot_table() -> None:
+    payload = {
+        "content": {
+            "html": """
+<table><tr><th>항목</th><th>값</th><th>근거</th><th>섹션</th></tr>
+<tr><td>회차</td><td>20</td><td>회차 20</td><td>사채 발행결정 본문</td></tr>
+<tr><td>납입일</td><td>2026-06-04</td><td>납입일 2026-06-04</td><td>본문</td></tr>
+</table>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [item.field for item in parsed.snapshot_fields] == [
+        "bond_round",
+        "payment_date",
+    ]
+
+
+def test_snapshot_normalisation_rejects_invalid_field_instead_of_dropping() -> None:
+    valid = DocumentExtraction(
+        submission_id="20260710000002",
+        snapshot_fields=(
+            DocumentSnapshotField(
+                field="amount_krw",
+                value="1200000000",
+                evidence_text="사채의 권면총액 1,200,000,000",
+                source_page=None,
+                source_section="사채 발행결정 본문",
+            ),
+        ),
+        original_reference=DocumentOriginalReference(
+            first_submission_date=date(2026, 5, 26),
+            evidence_text="최초제출일 2026-05-26",
+            source_page=None,
+            source_section="정정신고 2번",
+        ),
+    )
+    normalized = normalise_document_extraction(valid)
+    assert normalized.snapshot_fields[0].value == Decimal("1200000000")
+
+    payload = valid.model_dump(mode="json")
+    payload["snapshot_fields"][0]["field"] = "unsupported"
+    with pytest.raises(Exception, match="contract|canonical|invalid"):
+        normalise_document_extraction(payload)
 
 
 def test_upstage_adapter_uses_versioned_provider_parser_and_three_attempt_cap() -> None:
@@ -329,3 +434,64 @@ def test_upstage_adapter_uses_versioned_provider_parser_and_three_attempt_cap() 
     assert parsed.submission_id == "20260710000002"
     assert adapter.max_attempts == 3
     assert len(session.calls) == 1
+
+
+def test_v2_upstage_adapter_uploads_derived_pdf_for_opendart_zip() -> None:
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {
+                "content": {
+                    "markdown": (
+                        "| 항목 | 값 | 근거 | 섹션 |\n"
+                        "| --- | --- | --- | --- |\n"
+                        "| 회차 | 20 | 회차 20 | 사채 발행결정 본문 |"
+                    )
+                }
+            }
+
+    class Session:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def post(self, endpoint: str, **kwargs: object) -> Response:
+            self.calls.append({"endpoint": endpoint, **kwargs})
+            return Response()
+
+    submission_id = "20260710000002"
+    raw_archive = _document_zip(submission_id)
+    session = Session()
+    adapter = UpstageDocumentExtractor(
+        api_key="secret",
+        session=session,
+    )
+    request = request_factory(
+        mode=AiMode.PREFER_LIVE,
+        document_bytes=raw_archive,
+    )
+
+    extraction = adapter.extract(request)
+
+    assert extraction.snapshot_fields[0].field == "bond_round"
+    uploaded = session.calls[0]["files"]["document"]
+    assert uploaded[0] == f"{submission_id}.pdf"
+    assert uploaded[1].startswith(b"%PDF")
+    assert uploaded[2] == "application/pdf"
+    assert raw_archive not in uploaded[1]
+
+
+def test_prefer_live_valid_cache_hit_makes_zero_adapter_calls(
+    tmp_path: Path,
+) -> None:
+    request = request_factory(mode=AiMode.PREFER_LIVE)
+    cache = ValidatedJsonCache(tmp_path)
+    first = FakeExtractor(extraction_factory())
+    assert extract_with_cache(request, first, cache).source == "live"
+
+    second = FakeExtractor(RuntimeError("cache hit must skip adapter"))
+    result = extract_with_cache(request, second, cache)
+
+    assert result.source == "cache"
+    assert second.call_count == 0

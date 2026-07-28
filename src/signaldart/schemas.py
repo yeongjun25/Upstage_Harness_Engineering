@@ -179,6 +179,7 @@ class WarningCode(StrEnum):
     EVIDENCE_COVERAGE_MISSING = "EVIDENCE_COVERAGE_MISSING"
     AI_CACHE_INVALID = "AI_CACHE_INVALID"
     SOLAR_VALIDATION_FAILED = "SOLAR_VALIDATION_FAILED"
+    DOCUMENT_BACKED_SPARSE_INPUT = "DOCUMENT_BACKED_SPARSE_INPUT"
 
 
 class ConfidenceLevel(StrEnum):
@@ -1439,7 +1440,7 @@ class OpenDartSettings(StrictModel):
 class DocumentAiSettings(StrictModel):
     mode: Literal["prefer_live", "offline", "fake"]
     extraction_schema_version: Literal["1.0"]
-    adapter_version: Literal["upstage-document-parse-v1"]
+    adapter_version: Literal["upstage-document-parse-v2"]
     require_source_location: bool
     fail_open_with_warning: bool
 
@@ -1788,6 +1789,47 @@ class DocumentChangedField(StrictModel):
         return self
 
 
+class DocumentSnapshotField(StrictModel):
+    field: NonBlankString
+    value: ExchangeValue
+    evidence_text: NonBlankString
+    source_page: NonNegativeInt | None
+    source_section: str | None
+
+    @model_validator(mode="after")
+    def validate_snapshot_field(self) -> "DocumentSnapshotField":
+        if self.field not in F5_CANONICAL_PATHS:
+            raise ValueError(
+                "document snapshot field must use a canonical F5 path"
+            )
+        if self.value is None:
+            raise ValueError("document snapshot field value cannot be null")
+        if self.source_section is not None and not self.source_section.strip():
+            raise ValueError("source_section cannot be blank when supplied")
+        if self.source_page is None and self.source_section is None:
+            raise ValueError(
+                "document snapshot field requires a page or section locator"
+            )
+        return self
+
+
+class DocumentOriginalReference(StrictModel):
+    first_submission_date: date
+    evidence_text: NonBlankString
+    source_page: NonNegativeInt | None
+    source_section: str | None
+
+    @model_validator(mode="after")
+    def validate_original_reference(self) -> "DocumentOriginalReference":
+        if self.source_section is not None and not self.source_section.strip():
+            raise ValueError("source_section cannot be blank when supplied")
+        if self.source_page is None and self.source_section is None:
+            raise ValueError(
+                "document original reference requires a page or section locator"
+            )
+        return self
+
+
 class DocumentExtractionRequest(StrictModel):
     case_id: str
     mode: AiMode
@@ -1802,10 +1844,21 @@ class DocumentExtraction(StrictModel):
     submission_id: SubmissionId
     correction_reason: str | None = None
     changed_fields: list[DocumentChangedField] = Field(default_factory=list)
+    snapshot_fields: tuple[DocumentSnapshotField, ...] = ()
+    original_reference: DocumentOriginalReference | None = None
     collateral_change: bool | None = None
     put_option_change: bool | None = None
     call_option_change: bool | None = None
     extraction_confidence: ConfidenceLevel | None = None
+
+    @model_validator(mode="after")
+    def validate_unique_snapshot_fields(self) -> "DocumentExtraction":
+        field_paths = [item.field for item in self.snapshot_fields]
+        if len(field_paths) != len(set(field_paths)):
+            raise ValueError(
+                "document snapshot fields must use unique canonical paths"
+            )
+        return self
 
 
 class DocumentExtractionResult(StrictModel):

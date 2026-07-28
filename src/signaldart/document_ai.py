@@ -24,6 +24,7 @@ from jsonschema import validate as validate_json_schema
 from pydantic import ValidationError
 
 from .ai_cache import ValidatedJsonCache
+from .document_source import DocumentSourceError, prepare_opendart_document
 from .schemas import (
     DATE_CHANGE_FIELDS,
     F5_CANONICAL_PATHS,
@@ -33,8 +34,10 @@ from .schemas import (
     ConflictCandidate,
     DocumentChangedField,
     DocumentExtraction,
+    DocumentOriginalReference,
     DocumentExtractionRequest,
     DocumentExtractionResult,
+    DocumentSnapshotField,
     SourceLocation,
     StructuredDocumentConflict,
     WarningCode,
@@ -125,6 +128,25 @@ def _coerce_changed_field(changed: DocumentChangedField) -> DocumentChangedField
     return changed.model_copy(update={"before": before, "after": after})
 
 
+def _coerce_snapshot_field(
+    snapshot: DocumentSnapshotField,
+) -> DocumentSnapshotField:
+    if snapshot.field not in F5_CANONICAL_PATHS:
+        raise DocumentExtractionError(
+            "document snapshot field is not a canonical F5 path"
+        )
+    value = snapshot.value
+    if snapshot.field in DATE_CHANGE_FIELDS:
+        value = _parse_date(value)
+    elif snapshot.field in NUMERIC_CHANGE_FIELDS:
+        value = _parse_number(value)
+    if value is None:
+        raise DocumentExtractionError(
+            "document snapshot field cannot have a null value"
+        )
+    return snapshot.model_copy(update={"value": value})
+
+
 def _parse_date(value: Any) -> Any:
     if value is None or isinstance(value, date):
         return value
@@ -182,13 +204,25 @@ def normalise_document_extraction(value: DocumentExtraction | dict[str, Any]) ->
             _coerce_changed_field(item)
             for item in extraction.changed_fields
         ]
+        snapshot_fields = tuple(
+            _coerce_snapshot_field(item)
+            for item in extraction.snapshot_fields
+        )
         field_paths = [item.field for item in changed_fields]
         if len(field_paths) != len(set(field_paths)):
             raise DocumentExtractionError(
                 "document changed fields must use unique canonical paths"
             )
+        snapshot_paths = [item.field for item in snapshot_fields]
+        if len(snapshot_paths) != len(set(snapshot_paths)):
+            raise DocumentExtractionError(
+                "document snapshot fields must use unique canonical paths"
+            )
         return extraction.model_copy(
-            update={"changed_fields": changed_fields}
+            update={
+                "changed_fields": changed_fields,
+                "snapshot_fields": snapshot_fields,
+            }
         )
     except (TypeError, ValueError, ValidationError) as error:
         if isinstance(error, DocumentExtractionError):
@@ -203,6 +237,8 @@ _HEADER_ALIASES = {
     "항목": "field",
     "변경항목": "field",
     "정정항목": "field",
+    "value": "value",
+    "값": "value",
     "before": "before",
     "변경전": "before",
     "정정전": "before",
@@ -219,9 +255,18 @@ _HEADER_ALIASES = {
     "섹션": "source_section",
 }
 _FIELD_ALIASES = {
+    "회차": "bond_round",
+    "사채의종류": "bond_kind",
+    "사채의 종류": "bond_kind",
+    "이사회결의일": "board_decision_date",
+    "이사회결의일(결정일)": "board_decision_date",
     "납입일": "payment_date",
     "만기일": "maturity_date",
+    "사채만기일": "maturity_date",
+    "전환청구기간시작일": "conversion_start_date",
+    "전환청구기간종료일": "conversion_end_date",
     "발행금액": "amount_krw",
+    "사채의 권면(전자등록)총액": "amount_krw",
     "사채의권면총액": "amount_krw",
     "전환가액": "conversion_price_krw",
     "표면이자율": "coupon_rate_pct",
@@ -230,6 +275,13 @@ _FIELD_ALIASES = {
     "콜옵션": "call_option",
     "상환방법": "repayment_method",
 }
+_ORIGINAL_REFERENCE_ALIASES = frozenset(
+    {
+        "최초제출일",
+        "정정대상공시서류의최초제출일",
+        "정정대상 공시서류의 최초제출일",
+    }
+)
 
 
 class _HtmlTableParser(HTMLParser):
@@ -314,6 +366,114 @@ def _table_candidate(text: str, page: int | None) -> dict[str, Any] | None:
     return {"changed_fields": changes} if changes else None
 
 
+def _markup_rows(text: str) -> list[list[str]]:
+    if "<table" in text.lower():
+        parser = _HtmlTableParser()
+        parser.feed(text)
+        if parser.rows:
+            return parser.rows
+    rows: list[list[str]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|") or stripped.count("|") < 2:
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if cells and not all(
+            re.fullmatch(r":?-{3,}:?", cell.replace(" ", ""))
+            for cell in cells
+        ):
+            rows.append(cells)
+    return rows
+
+
+def _snapshot_candidate(
+    text: str,
+    page: int | None,
+) -> dict[str, Any] | None:
+    rows = _markup_rows(text)
+    if not rows:
+        return None
+    headers = [
+        _HEADER_ALIASES.get(cell.strip().lower(), "")
+        for cell in rows[0]
+    ]
+    has_header = {"field", "value"}.issubset(headers)
+    data_rows = rows[1:] if has_header else rows
+    snapshot_fields: list[dict[str, Any]] = []
+    original_reference: dict[str, Any] | None = None
+    for row in data_rows:
+        if has_header:
+            mapped = {
+                header: row[index].strip()
+                for index, header in enumerate(headers)
+                if header and index < len(row)
+            }
+        elif len(row) >= 2:
+            mapped = {
+                "field": row[0].strip(),
+                "value": row[1].strip(),
+                "evidence_text": row[2].strip() if len(row) > 2 else "",
+                "source_section": row[3].strip() if len(row) > 3 else "",
+            }
+        else:
+            continue
+        raw_label = mapped.get("field")
+        raw_value = mapped.get("value")
+        if not raw_label or not raw_value:
+            continue
+        compact_label = re.sub(r"\s+", "", raw_label)
+        evidence = mapped.get("evidence_text") or None
+        section = mapped.get("source_section") or None
+        source_page = mapped.get("source_page")
+        if isinstance(source_page, str) and source_page.isdigit():
+            source_page = int(source_page)
+        elif not isinstance(source_page, int) or isinstance(source_page, bool):
+            source_page = page
+        if raw_label in _ORIGINAL_REFERENCE_ALIASES or compact_label in {
+            re.sub(r"\s+", "", item)
+            for item in _ORIGINAL_REFERENCE_ALIASES
+        }:
+            original_reference = {
+                "schema_version": "1.0",
+                "first_submission_date": raw_value,
+                "evidence_text": evidence,
+                "source_page": source_page,
+                "source_section": section,
+            }
+            continue
+        canonical_field = _FIELD_ALIASES.get(
+            raw_label,
+            _FIELD_ALIASES.get(compact_label),
+        )
+        if canonical_field is None:
+            continue
+        snapshot_fields.append(
+            {
+                "schema_version": "1.0",
+                "field": canonical_field,
+                "value": raw_value,
+                "evidence_text": evidence,
+                "source_page": source_page,
+                "source_section": section,
+            }
+        )
+    if not snapshot_fields and original_reference is None:
+        return None
+    return {
+        "snapshot_fields": snapshot_fields,
+        "original_reference": original_reference,
+    }
+
+
+def _is_provider_candidate(candidate: dict[str, Any]) -> bool:
+    return (
+        isinstance(candidate.get("changed_fields"), list)
+        or isinstance(candidate.get("snapshot_fields"), list)
+        or isinstance(candidate.get("original_reference"), dict)
+        or isinstance(candidate.get("extraction"), dict)
+    )
+
+
 def _canonical_provider_candidate(
     candidate: dict[str, Any], request: DocumentExtractionRequest, *, page: int | None = None
 ) -> dict[str, Any]:
@@ -323,9 +483,9 @@ def _canonical_provider_candidate(
     provided_submission = candidate.get("submission_id")
     if provided_submission is not None and provided_submission != request.submission_id:
         raise DocumentExtractionError("provider submission_id does not match request")
-    changed_fields = candidate.get("changed_fields")
+    changed_fields = candidate.get("changed_fields", [])
     if not isinstance(changed_fields, list):
-        raise DocumentExtractionError("provider content has no recognized correction fields")
+        raise DocumentExtractionError("provider changed_fields must be a list")
     normalized_fields: list[dict[str, Any]] = []
     for raw in changed_fields:
         if not isinstance(raw, dict):
@@ -339,11 +499,44 @@ def _canonical_provider_candidate(
         if isinstance(field, str):
             item["field"] = _FIELD_ALIASES.get(field.strip(), field.strip())
         normalized_fields.append(item)
+    snapshot_fields = candidate.get("snapshot_fields", [])
+    if not isinstance(snapshot_fields, list):
+        raise DocumentExtractionError("provider snapshot_fields must be a list")
+    normalized_snapshots: list[dict[str, Any]] = []
+    for raw in snapshot_fields:
+        if not isinstance(raw, dict):
+            raise DocumentExtractionError(
+                "provider snapshot field is not an object"
+            )
+        item = dict(raw)
+        item.setdefault("schema_version", "1.0")
+        item.setdefault("source_page", page)
+        item.setdefault("source_section", None)
+        field = item.get("field")
+        if isinstance(field, str):
+            stripped = field.strip()
+            item["field"] = _FIELD_ALIASES.get(
+                stripped,
+                _FIELD_ALIASES.get(re.sub(r"\s+", "", stripped), stripped),
+            )
+        normalized_snapshots.append(item)
+    original_reference = candidate.get("original_reference")
+    if original_reference is not None:
+        if not isinstance(original_reference, dict):
+            raise DocumentExtractionError(
+                "provider original_reference is not an object"
+            )
+        original_reference = dict(original_reference)
+        original_reference.setdefault("schema_version", "1.0")
+        original_reference.setdefault("source_page", page)
+        original_reference.setdefault("source_section", None)
     return {
         "schema_version": "1.0",
         "submission_id": request.submission_id,
         "correction_reason": candidate.get("correction_reason"),
         "changed_fields": normalized_fields,
+        "snapshot_fields": normalized_snapshots,
+        "original_reference": original_reference,
         "collateral_change": candidate.get("collateral_change"),
         "put_option_change": candidate.get("put_option_change"),
         "call_option_change": candidate.get("call_option_change"),
@@ -355,22 +548,24 @@ def parse_upstage_document_response(
     payload: dict[str, Any],
     request: DocumentExtractionRequest,
     *,
-    parser_version: str = "upstage-document-parse-v1",
+    parser_version: str = "upstage-document-parse-v2",
 ) -> DocumentExtraction:
     """Parse the versioned Document Parse content/text/HTML/table envelope."""
-    if parser_version != "upstage-document-parse-v1":
+    if parser_version not in {
+        "upstage-document-parse-v1",
+        "upstage-document-parse-v2",
+    }:
         raise DocumentExtractionError("unsupported Document Parse parser version")
     if not isinstance(payload, dict):
         raise DocumentExtractionError("Document Parse response must be an object")
 
     candidates: list[tuple[dict[str, Any], int | None]] = []
-    if isinstance(payload.get("changed_fields"), list) or isinstance(payload.get("extraction"), dict):
+    if _is_provider_candidate(payload):
         candidates.append((payload, None))
     for wrapper_name in ("result", "content"):
         wrapper = payload.get(wrapper_name)
         if isinstance(wrapper, dict) and (
-            isinstance(wrapper.get("changed_fields"), list)
-            or isinstance(wrapper.get("extraction"), dict)
+            _is_provider_candidate(wrapper)
         ):
             candidates.append((wrapper, None))
 
@@ -393,15 +588,19 @@ def parse_upstage_document_response(
     for text, page in fragments:
         decoded = html.unescape(text)
         for candidate in _json_objects(decoded):
-            if isinstance(candidate.get("changed_fields"), list) or isinstance(candidate.get("extraction"), dict):
+            if _is_provider_candidate(candidate):
                 candidates.append((candidate, page))
         table = _table_candidate(decoded, page)
         if table is not None:
             candidates.append((table, page))
+        if parser_version == "upstage-document-parse-v2":
+            snapshot = _snapshot_candidate(decoded, page)
+            if snapshot is not None:
+                candidates.append((snapshot, page))
         plain = _HTML_TAG.sub(" ", decoded)
         if plain != decoded:
             for candidate in _json_objects(plain):
-                if isinstance(candidate.get("changed_fields"), list):
+                if _is_provider_candidate(candidate):
                     candidates.append((candidate, page))
 
     last_error: Exception | None = None
@@ -411,7 +610,9 @@ def parse_upstage_document_response(
             return normalise_document_extraction(canonical)
         except (DocumentExtractionError, ValidationError, ValueError, TypeError) as error:
             last_error = error
-    raise DocumentExtractionError("Document Parse content has no valid correction extraction") from last_error
+    raise DocumentExtractionError(
+        "Document Parse content has no valid canonical extraction"
+    ) from last_error
 
 
 def validate_document_extraction(
@@ -482,8 +683,6 @@ def extract_with_cache(
         return DocumentExtractionResult(
             extraction=None, usable_changes=False, warning_codes=[], source="not_required"
         )
-    if request.mode is AiMode.FAKE and getattr(adapter, "network_capable", None) is not False:
-        return _warning_result()
     document_bytes = _document_bytes(request)
     if document_bytes is None:
         return _warning_result()
@@ -513,9 +712,16 @@ def extract_with_cache(
             return _warning_result((WarningCode.AI_CACHE_INVALID,))
         return result
 
+    hit = cached()
+    if hit is not None:
+        return hit
     if request.mode is AiMode.OFFLINE:
-        hit = cached()
-        return hit if hit is not None else _warning_result()
+        return _warning_result()
+    if (
+        request.mode is AiMode.FAKE
+        and getattr(adapter, "network_capable", None) is not False
+    ):
+        return _warning_result()
 
     try:
         candidate = normalise_document_extraction(adapter.extract(request))
@@ -544,18 +750,20 @@ def extract_with_cache(
                 }
             )
         return result
-    except (DocumentExtractionError, ValidationError, JsonSchemaValidationError, OSError, requests.RequestException):
-        if request.mode is AiMode.PREFER_LIVE:
-            hit = cached()
-            if hit is not None:
-                return hit
+    except (
+        DocumentExtractionError,
+        ValidationError,
+        JsonSchemaValidationError,
+        OSError,
+        requests.RequestException,
+    ):
         return _warning_result()
 
 
 class UpstageDocumentExtractor:
     """Injected-session Upstage Document Parse adapter; no Solar dependency exists here."""
 
-    adapter_version = "upstage-document-parse-v1"
+    adapter_version = "upstage-document-parse-v2"
     network_capable = True
 
     def __init__(
@@ -579,13 +787,33 @@ class UpstageDocumentExtractor:
         document_bytes = _document_bytes(request)
         if document_bytes is None:
             raise DocumentExtractionError("Document bytes are unavailable")
+        upload = (
+            "document.bin",
+            document_bytes,
+            "application/octet-stream",
+        )
+        if document_bytes.startswith(b"PK\x03\x04"):
+            try:
+                prepared = prepare_opendart_document(
+                    document_bytes,
+                    request.submission_id,
+                )
+            except DocumentSourceError as error:
+                raise DocumentExtractionError(
+                    "OpenDART document archive is unavailable"
+                ) from error
+            upload = (
+                prepared.filename,
+                prepared.content,
+                prepared.media_type,
+            )
         last_error: Exception | None = None
         for _ in range(self.max_attempts):
             try:
                 response = self.session.post(
                     self.endpoint,
                     headers={"Authorization": f"Bearer {self.api_key}"},
-                    files={"document": ("document.bin", document_bytes, "application/octet-stream")},
+                    files={"document": upload},
                     data={
                         "ocr": "force",
                         "base64_encoding": json.dumps(["table"]),

@@ -210,7 +210,7 @@ DOCUMENT_SEED_BYTES = canonical_json_bytes(
     {
         "cache_key": DOCUMENT_CACHE_KEY,
         "schema_version": "1.0",
-        "adapter_version": "upstage-document-parse-v1",
+        "adapter_version": "upstage-document-parse-v2",
         "payload_sha256": payload_sha256(DOCUMENT_PAYLOAD),
         "validated_at": "2026-07-28T00:00:00+00:00",
         "payload": DOCUMENT_PAYLOAD,
