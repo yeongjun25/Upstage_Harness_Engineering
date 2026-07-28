@@ -3,6 +3,9 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -33,6 +36,10 @@ def read_header(path: Path) -> tuple[str, ...]:
 
 def staging_paths(output_root: Path) -> list[Path]:
     return list(output_root.glob(f".{RUN_ID}-*")) if output_root.exists() else []
+
+
+def reservation_path(output_root: Path) -> Path:
+    return output_root / f".{RUN_ID}.publish.lock"
 
 
 def bundle_with_narratives(count: int):
@@ -163,6 +170,29 @@ def test_manifest_hashes_cover_reopened_file_bytes(tmp_path: Path) -> None:
         )
 
 
+def test_portfolio_csv_hash_is_stable_for_permuted_metric_inputs(
+    tmp_path: Path,
+) -> None:
+    original = reporting_bundle_factory()
+    analysis = original.portfolio_analyses[0]
+    permuted = original.model_copy(
+        update={
+            "portfolio_analyses": [
+                analysis.model_copy(
+                    update={"metrics": list(reversed(analysis.metrics))}
+                )
+            ]
+        }
+    )
+
+    first = write_outputs(original, tmp_path / "first")
+    second = write_outputs(permuted, tmp_path / "second")
+
+    assert first.sha256_by_name["portfolio_summary.csv"] == (
+        second.sha256_by_name["portfolio_summary.csv"]
+    )
+
+
 def test_run_log_uses_final_path_and_passes_closed_json_schema(
     tmp_path: Path,
 ) -> None:
@@ -196,6 +226,66 @@ def test_existing_final_directory_is_never_overwritten_or_deleted(
     assert staging_paths(output_root) == []
 
 
+def test_dangling_final_symlink_is_never_replaced(tmp_path: Path) -> None:
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    final = output_root / RUN_ID
+    try:
+        final.symlink_to(tmp_path / "missing-target", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink unavailable: {exc}")
+
+    with pytest.raises(OutputExistsError):
+        write_outputs(reporting_bundle_factory(), output_root)
+
+    assert os.path.lexists(final)
+    assert final.is_symlink()
+    assert staging_paths(output_root) == []
+    assert not reservation_path(output_root).exists()
+
+
+def test_publish_reservation_makes_first_writer_win_without_clobber(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_root = tmp_path / "outputs"
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    original = reporting._render_all
+    call_lock = threading.Lock()
+    call_count = 0
+
+    def block_first(bundle):
+        nonlocal call_count
+        with call_lock:
+            call_count += 1
+            position = call_count
+        if position == 1:
+            first_entered.set()
+            assert release_first.wait(timeout=10)
+        return original(bundle)
+
+    monkeypatch.setattr(reporting, "_render_all", block_first)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(
+            write_outputs,
+            reporting_bundle_factory(),
+            output_root,
+        )
+        assert first_entered.wait(timeout=10)
+        try:
+            with pytest.raises(OutputExistsError):
+                write_outputs(reporting_bundle_factory(), output_root)
+        finally:
+            release_first.set()
+        manifest = first.result(timeout=10)
+
+    assert Path(manifest.root) == output_root.resolve() / RUN_ID
+    assert call_count == 1
+    assert not reservation_path(output_root).exists()
+    assert staging_paths(output_root) == []
+
+
 @pytest.mark.parametrize("fault_after_file", range(1, 6))
 def test_each_mid_render_fault_leaves_no_final_or_staging_directory(
     tmp_path: Path,
@@ -212,6 +302,7 @@ def test_each_mid_render_fault_leaves_no_final_or_staging_directory(
 
     assert not (output_root / RUN_ID).exists()
     assert staging_paths(output_root) == []
+    assert not reservation_path(output_root).exists()
 
 
 def test_untraceable_number_rejects_bundle_without_partial_publication(
@@ -230,8 +321,44 @@ def test_untraceable_number_rejects_bundle_without_partial_publication(
 
 
 @pytest.mark.parametrize(
+    "unsupported_claim",
+    (".15%", "15e10%", "0x0F%", "１５．９９９％"),
+)
+def test_alternate_unsupported_numeric_claim_never_reaches_promotion(
+    tmp_path: Path,
+    unsupported_claim: str,
+) -> None:
+    output_root = tmp_path / "outputs"
+    bundle = reporting_bundle_factory(
+        extra_sentence=f"근거와 다른 비율은 {unsupported_claim}입니다."
+    )
+
+    with pytest.raises(OutputValidationError, match="dynamic value"):
+        write_outputs(bundle, output_root)
+
+    assert not (output_root / RUN_ID).exists()
+    assert staging_paths(output_root) == []
+
+
+@pytest.mark.parametrize(
     "unsafe_run_id",
-    ("../escape", "nested/run", r"nested\\run", ".", "CON", "run:bad"),
+    (
+        "../escape",
+        "nested/run",
+        r"nested\\run",
+        ".",
+        "..",
+        ".hidden",
+        "CON",
+        "run:bad",
+        "run\nname",
+        "run\tname",
+        "run\x01name",
+        "run name",
+        "실행-1",
+        "run\u200bname",
+        "r" * 129,
+    ),
 )
 def test_unsafe_run_id_is_rejected_before_path_composition(
     tmp_path: Path,
@@ -267,6 +394,24 @@ def test_unsafe_run_id_is_rejected_before_path_composition(
         write_outputs(bundle, tmp_path / "outputs")
 
     assert not (tmp_path / "escape").exists()
+
+
+def test_staging_creation_os_error_is_wrapped_and_releases_reservation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_root = tmp_path / "outputs"
+
+    def fail_mkdtemp(*args, **kwargs):
+        raise OSError("injected staging failure")
+
+    monkeypatch.setattr(reporting.tempfile, "mkdtemp", fail_mkdtemp)
+
+    with pytest.raises(OutputValidationError, match="staging"):
+        write_outputs(reporting_bundle_factory(), output_root)
+
+    assert not (output_root / RUN_ID).exists()
+    assert not reservation_path(output_root).exists()
 
 
 def test_reopen_validation_detects_tampering_without_deleting_final(

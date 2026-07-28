@@ -90,6 +90,7 @@ EVIDENCE_HEADERS = (
 )
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
 _WINDOWS_RESERVED_NAMES = {
     "CON",
     "PRN",
@@ -126,12 +127,11 @@ def validate_safe_run_id(run_id: str) -> str:
     one OS and published on another.
     """
 
-    if not run_id or run_id in {".", ".."} or run_id != run_id.strip():
-        raise OutputValidationError("run_id must be a non-blank single directory name")
-    if any(character in run_id for character in '\0<>:"/\\|?*'):
-        raise OutputValidationError("run_id must be a safe single directory name")
-    if run_id.endswith((".", " ")):
-        raise OutputValidationError("run_id must not end with a dot or space")
+    if not _SAFE_RUN_ID_PATTERN.fullmatch(run_id) or run_id.endswith("."):
+        raise OutputValidationError(
+            "run_id must be 1-128 portable ASCII letters, digits, dots, "
+            "underscores, plus signs, or hyphens and start with a letter or digit"
+        )
     if run_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
         raise OutputValidationError("run_id uses a reserved directory name")
     return run_id
@@ -303,6 +303,79 @@ def _validate_parent_graph(bundle: ReportingBundle) -> None:
         visit(evidence_id, ())
 
 
+def _evidence_closure_ids(
+    references: list[str],
+    evidence_by_id: dict[str, Any],
+) -> set[str]:
+    closure: set[str] = set()
+
+    def visit(evidence_id: str) -> None:
+        if evidence_id in closure:
+            return
+        closure.add(evidence_id)
+        for parent_id in evidence_by_id[evidence_id].parent_evidence_ids:
+            visit(parent_id)
+
+    for evidence_id in references:
+        visit(evidence_id)
+    return closure
+
+
+def _validate_evidence_owner_graph(
+    evidence_by_id: dict[str, Any],
+) -> dict[str, str]:
+    event_corps: dict[str, str] = {}
+    for record in evidence_by_id.values():
+        if (record.event_id is None) != (record.corp_code is None):
+            raise OutputValidationError(
+                f"evidence {record.evidence_id} has an incomplete event/company owner"
+            )
+        if record.event_id is not None:
+            previous = event_corps.setdefault(record.event_id, record.corp_code)
+            if previous != record.corp_code:
+                raise OutputValidationError(
+                    f"event {record.event_id} has inconsistent company ownership"
+                )
+        if record.evidence_phase != "calculation":
+            continue
+        for parent_id in record.parent_evidence_ids:
+            parent = evidence_by_id[parent_id]
+            if record.event_id is None:
+                continue
+            same_owner = (
+                parent.event_id == record.event_id
+                and parent.corp_code == record.corp_code
+            )
+            valid_f1_history = (
+                record.claim_code == "F1_COUNT"
+                and parent.claim_code == "F1_EVENT"
+                and parent.event_id is not None
+                and parent.corp_code == record.corp_code
+            )
+            if not same_owner and not valid_f1_history:
+                raise OutputValidationError(
+                    f"evidence {record.evidence_id} parent {parent_id} "
+                    "does not preserve its event/company owner"
+                )
+    return event_corps
+
+
+def _require_owned_references(
+    *,
+    owner: str,
+    references: list[str],
+    evidence_by_id: dict[str, Any],
+    event_id: str,
+    corp_code: str,
+) -> None:
+    for evidence_id in references:
+        record = evidence_by_id[evidence_id]
+        if record.event_id != event_id or record.corp_code != corp_code:
+            raise OutputValidationError(
+                f"{owner} evidence {evidence_id} does not match event/company owner"
+            )
+
+
 def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
     """Validate cross-record invariants required before any rendering."""
 
@@ -336,16 +409,22 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
         raise OutputValidationError("duplicate evidence_id in reporting bundle")
     known_evidence_ids = set(evidence_ids)
 
+    evidence_by_id = {record.evidence_id: record for record in bundle.evidence}
     for record in bundle.evidence:
         if record.run_id != context.run_id:
             raise OutputValidationError(
                 f"evidence {record.evidence_id} run_id does not match run context"
             )
-        if record.stage is not None and record.stage != context.stage:
+        if (
+            not isinstance(record.stage, str)
+            or not record.stage.strip()
+            or record.stage != context.stage
+        ):
             raise OutputValidationError(
                 f"evidence {record.evidence_id} stage does not match run context"
             )
     _validate_parent_graph(bundle)
+    evidence_event_corps = _validate_evidence_owner_graph(evidence_by_id)
 
     result_event_ids = [result.event_id for result in bundle.results]
     if len(result_event_ids) != len(set(result_event_ids)):
@@ -360,13 +439,51 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
             references=result.evidence_ids,
             known_evidence_ids=known_evidence_ids,
         )
+        if len(result.evidence_ids) != len(set(result.evidence_ids)):
+            raise OutputValidationError(
+                f"result {result.event_id} has duplicate evidence IDs"
+            )
+        _require_owned_references(
+            owner=f"result {result.event_id}",
+            references=result.evidence_ids,
+            evidence_by_id=evidence_by_id,
+            event_id=result.event_id,
+            corp_code=result.corp_code,
+        )
         for signal in result.signals:
-            if signal.evaluation_status is EvaluationStatus.TRIGGERED:
-                _require_references(
-                    owner=f"result {result.event_id} triggered signal {signal.code}",
-                    references=signal.evidence_ids,
-                    known_evidence_ids=known_evidence_ids,
+            signal_owner = f"result {result.event_id} signal {signal.code}"
+            if (
+                signal.evaluation_status is EvaluationStatus.TRIGGERED
+                and not signal.evidence_ids
+            ):
+                raise OutputValidationError(
+                    f"result {result.event_id} triggered signal {signal.code} "
+                    "requires direct evidence"
                 )
+            _require_references(
+                owner=signal_owner,
+                references=signal.evidence_ids,
+                known_evidence_ids=known_evidence_ids,
+            )
+            if not set(signal.evidence_ids).issubset(result.evidence_ids):
+                raise OutputValidationError(
+                    f"{signal_owner} evidence coverage is absent from result evidence"
+                )
+            _require_owned_references(
+                owner=signal_owner,
+                references=signal.evidence_ids,
+                evidence_by_id=evidence_by_id,
+                event_id=result.event_id,
+                corp_code=result.corp_code,
+            )
+
+    result_event_corps = {result.event_id: result.corp_code for result in bundle.results}
+    for event_id, corp_code in evidence_event_corps.items():
+        previous = result_event_corps.get(event_id)
+        if previous is not None and previous != corp_code:
+            raise OutputValidationError(
+                f"event {event_id} has inconsistent result/evidence company ownership"
+            )
 
     if not bundle.portfolio_analyses:
         raise OutputValidationError("at least one portfolio analysis is required")
@@ -384,6 +501,8 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
         for record in bundle.evidence
         if record.event_id is not None
     }
+    scope_by_event_id: dict[str, AnalysisScope] = {}
+    scope_by_evidence_id: dict[str, AnalysisScope] = {}
     for analysis in bundle.portfolio_analyses:
         if analysis.run_id != context.run_id:
             raise OutputValidationError(
@@ -398,6 +517,17 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                 f"portfolio analysis {analysis.scope.value} must have at most "
                 "three unique representative events"
             )
+        analysis_event_ids = set(analysis.representative_event_ids) | {
+            event_id
+            for metric in analysis.metrics
+            for event_id in metric.event_ids
+        }
+        for event_id in sorted(analysis_event_ids):
+            previous_scope = scope_by_event_id.setdefault(event_id, analysis.scope)
+            if previous_scope is not analysis.scope:
+                raise OutputValidationError(
+                    f"event {event_id} is shared across portfolio scopes"
+                )
         known_analysis_events = known_event_ids
         unknown_representatives = sorted(
             set(analysis.representative_event_ids) - known_analysis_events
@@ -434,6 +564,53 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                 references=metric.evidence_ids,
                 known_evidence_ids=known_evidence_ids,
             )
+            metric_event_ids = set(metric.event_ids)
+            closure_ids = _evidence_closure_ids(
+                metric.evidence_ids,
+                evidence_by_id,
+            )
+            for evidence_id in sorted(closure_ids):
+                previous_scope = scope_by_evidence_id.setdefault(
+                    evidence_id,
+                    analysis.scope,
+                )
+                if previous_scope is not analysis.scope:
+                    raise OutputValidationError(
+                        f"evidence {evidence_id} is shared across portfolio scopes"
+                    )
+            for evidence_id in metric.evidence_ids:
+                record = evidence_by_id[evidence_id]
+                if record.event_id is not None:
+                    if record.event_id not in metric_event_ids:
+                        raise OutputValidationError(
+                            f"portfolio metric {analysis.scope.value}/"
+                            f"{metric.metric_code} evidence {evidence_id} "
+                            "belongs to another event"
+                        )
+                    expected_corp = result_event_corps.get(
+                        record.event_id,
+                        evidence_event_corps.get(record.event_id),
+                    )
+                    if expected_corp is None or record.corp_code != expected_corp:
+                        raise OutputValidationError(
+                            f"portfolio metric {analysis.scope.value}/"
+                            f"{metric.metric_code} evidence {evidence_id} "
+                            "has inconsistent company ownership"
+                        )
+                    continue
+                closure_event_ids = {
+                    evidence_by_id[closure_id].event_id
+                    for closure_id in closure_ids
+                    if evidence_by_id[closure_id].event_id is not None
+                }
+                if not closure_event_ids or not closure_event_ids.issubset(
+                    metric_event_ids
+                ):
+                    raise OutputValidationError(
+                        f"portfolio metric {analysis.scope.value}/"
+                        f"{metric.metric_code} portfolio calculation "
+                        "does not belong to its event IDs"
+                    )
 
     fallback_count = sum(
         narrative.llm_fallback_count_increment for narrative in bundle.narratives

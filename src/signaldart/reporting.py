@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -109,13 +112,32 @@ REQUIRED_METRIC_CODES = (
     "data_partial_count",
     "data_failed_count",
 )
+_METRIC_ORDER = {
+    metric_code: index
+    for index, metric_code in enumerate(REQUIRED_METRIC_CODES)
+}
+_DIMENSION_ORDER = {
+    dimension: index
+    for index, dimension in enumerate(ChangeDimension)
+}
 
 _ASSET_ROOT = Path(__file__).resolve().parents[2] / "assets"
 _DYNAMIC_TOKEN = re.compile(
     r"(?<![A-Za-z0-9_])("
     r"\d{4}-\d{2}-\d{2}"
-    r"|[+-]?\d[\d,]*(?:\.\d+)?[%％]?"
+    r"(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?"
+    r"|[+-]?0[xX][0-9A-Fa-f]+%?"
+    r"|[+-]?(?:\d[\d,]*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?%?"
     r")(?=(?:건|개|원|일|회|배)?(?:\s|[.,:;)\]}]|[가-힣]|$))"
+)
+_EVIDENCE_ID_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_])(EV-[A-Za-z0-9][A-Za-z0-9._-]*)(?![A-Za-z0-9_])"
+)
+_STATIC_SIGNAL_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_])F[1-5](?![A-Za-z0-9_])"
+)
+_SUSPICIOUS_DIGIT_TOKEN = re.compile(
+    r"[A-Za-z0-9_./+-]*\d[A-Za-z0-9_./+-]*"
 )
 _PRIORITY_RANK = {
     ReviewPriority.INFO: 0,
@@ -165,21 +187,112 @@ def _value_key(value: Any) -> tuple[str, str]:
     return (type(value).__name__, csv_scalar(value))
 
 
-def _normalized_token(token: str) -> str:
-    normalized = token.removesuffix("%").removesuffix("％").replace(",", "")
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", normalized):
-        return normalized
+def _normalized_number(value: Decimal) -> str:
+    return "0" if value == 0 else format(value.normalize(), "f")
+
+
+def _dynamic_token_key(token: str) -> tuple[str, str]:
+    normalized = unicodedata.normalize("NFKC", token)
+    value_text = normalized.removesuffix("%")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value_text):
+        try:
+            return ("date", date.fromisoformat(value_text).isoformat())
+        except ValueError:
+            return ("unsupported", normalized.casefold())
+    if "T" in value_text and re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
+        r"(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",
+        value_text,
+    ):
+        try:
+            parsed = datetime.fromisoformat(value_text.replace("Z", "+00:00"))
+        except ValueError:
+            return ("unsupported", normalized.casefold())
+        return ("datetime", parsed.isoformat())
+    if re.fullmatch(r"[+-]?0[xX][0-9A-Fa-f]+", value_text):
+        return ("unsupported", normalized.casefold())
+
+    exponent_parts = re.split(r"[eE]", value_text, maxsplit=1)
+    mantissa = exponent_parts[0].removeprefix("+").removeprefix("-")
+    integer_part = mantissa.split(".", 1)[0]
+    if "," in mantissa and not re.fullmatch(r"\d{1,3}(?:,\d{3})+", integer_part):
+        return ("unsupported", normalized.casefold())
+    if "," in mantissa.split(".", 1)[-1] and "." in mantissa:
+        return ("unsupported", normalized.casefold())
     try:
-        number = Decimal(normalized)
+        number = Decimal(value_text.replace(",", ""))
     except InvalidOperation:
-        return normalized
+        return ("unsupported", normalized.casefold())
     if not number.is_finite():
-        return normalized
-    return "0" if number == 0 else format(number.normalize(), "f")
+        return ("unsupported", normalized.casefold())
+    return ("number", _normalized_number(number))
 
 
-def _dynamic_tokens(text: str) -> list[str]:
-    return [match.group(1) for match in _DYNAMIC_TOKEN.finditer(text)]
+@dataclass(frozen=True)
+class _DynamicToken:
+    display: str
+    key: tuple[str, str]
+
+
+def _dynamic_tokens(text: str) -> list[_DynamicToken]:
+    """Lex every digit-bearing prose token without accepting substrings."""
+
+    normalized = unicodedata.normalize("NFKC", text)
+    covered_digits: set[int] = set()
+    located: list[tuple[int, _DynamicToken]] = []
+
+    for match in _EVIDENCE_ID_TOKEN.finditer(normalized):
+        display = match.group(1)
+        located.append(
+            (match.start(1), _DynamicToken(display, ("identifier", display)))
+        )
+        covered_digits.update(
+            index
+            for index in range(match.start(1), match.end(1))
+            if normalized[index].isdigit()
+        )
+
+    for match in _STATIC_SIGNAL_TOKEN.finditer(normalized):
+        covered_digits.update(
+            index
+            for index in range(match.start(), match.end())
+            if normalized[index].isdigit()
+        )
+
+    for match in _DYNAMIC_TOKEN.finditer(normalized):
+        start, end = match.span(1)
+        digit_positions = {
+            index
+            for index in range(start, end)
+            if normalized[index].isdigit()
+        }
+        if digit_positions & covered_digits:
+            continue
+        display = match.group(1)
+        located.append((start, _DynamicToken(display, _dynamic_token_key(display))))
+        covered_digits.update(digit_positions)
+
+    for match in _SUSPICIOUS_DIGIT_TOKEN.finditer(normalized):
+        uncovered = [
+            index
+            for index in range(match.start(), match.end())
+            if normalized[index].isdigit() and index not in covered_digits
+        ]
+        if not uncovered:
+            continue
+        display = match.group(0)
+        located.append(
+            (
+                match.start(),
+                _DynamicToken(
+                    display,
+                    ("unsupported", display.casefold()),
+                ),
+            )
+        )
+        covered_digits.update(uncovered)
+
+    return [token for _, token in sorted(located, key=lambda item: item[0])]
 
 
 def _atomic_values(value: Any) -> tuple[Any, ...]:
@@ -198,6 +311,7 @@ def _record_candidate_values(record: EvidenceRecord) -> tuple[Any, ...]:
     return (
         *_atomic_values(record.normalized_value),
         *_atomic_values(record.result),
+        record.evidence_id,
         record.event_id,
         record.submission_id,
         record.source_submission_id,
@@ -280,7 +394,14 @@ class ClaimLedger:
         *,
         suffix: str = "",
     ) -> str:
-        if field not in {"count", "denominator", "rate_pct", "event_ids", "evidence_ids"}:
+        if field not in {
+            "metric_code",
+            "count",
+            "denominator",
+            "rate_pct",
+            "event_ids",
+            "evidence_ids",
+        }:
             raise OutputValidationError(f"unsupported metric claim field: {field}")
         return self._field_claim("metric", source, field, suffix=suffix)
 
@@ -400,26 +521,25 @@ class ClaimLedger:
 
     def evidence_text(self, text: str, evidence_ids: Sequence[str]) -> str:
         records = self._known_evidence(evidence_ids)
-        candidate_displays: dict[str, list[str]] = {}
+        candidate_keys: dict[tuple[str, str], list[str]] = {}
         for record in records:
             for candidate in _record_candidate_values(record):
                 if candidate is None:
                     continue
-                display = _normalized_token(_display(candidate))
-                candidate_displays.setdefault(display, []).append(record.evidence_id)
+                for token in _dynamic_tokens(_display(candidate)):
+                    candidate_keys.setdefault(token.key, []).append(record.evidence_id)
 
         for token in _dynamic_tokens(text):
-            normalized = _normalized_token(token)
-            matches = candidate_displays.get(normalized, [])
+            matches = candidate_keys.get(token.key, [])
             if not matches:
                 raise OutputValidationError(
-                    f"unregistered dynamic value in narrative: {token}"
+                    f"unregistered dynamic value in narrative: {token.display}"
                 )
             self._claims.append(
                 _RegisteredClaim(
                     kind="evidence_text",
-                    display=token,
-                    expected_key=("token", normalized),
+                    display=token.display,
+                    expected_key=token.key,
                     evidence_ids=tuple(sorted(set(matches))),
                 )
             )
@@ -526,27 +646,24 @@ class ClaimLedger:
             for metric in analysis.metrics
             for field in ("count", "denominator", "rate_pct")
         )
-        display_to_sources: dict[str, list[tuple[Any, str]]] = {}
+        key_to_sources: dict[tuple[str, str], list[tuple[Any, str]]] = {}
         for source, field in sources:
             value = getattr(source, field)
             if value is not None:
-                display_to_sources.setdefault(
-                    _normalized_token(_display(value)),
-                    [],
-                ).append((source, field))
+                for token in _dynamic_tokens(_display(value)):
+                    key_to_sources.setdefault(token.key, []).append((source, field))
 
         for token in _dynamic_tokens(text):
-            normalized = _normalized_token(token)
-            candidates = display_to_sources.get(normalized, [])
+            candidates = key_to_sources.get(token.key, [])
             if not candidates:
                 raise OutputValidationError(
-                    f"unregistered dynamic value in portfolio text: {token}"
+                    f"unregistered dynamic value in portfolio text: {token.display}"
                 )
             source, field = candidates[0]
             self._claims.append(
                 _RegisteredClaim(
                     kind="portfolio_text",
-                    display=token,
+                    display=token.display,
                     expected_key=_value_key(getattr(source, field)),
                     source=source,
                     field=field,
@@ -584,12 +701,13 @@ class ClaimLedger:
                     )
             elif claim.kind == "evidence_text":
                 records = self._known_evidence(claim.evidence_ids)
-                expected = claim.expected_key[1] if claim.expected_key else ""
+                expected = claim.expected_key
                 candidates = {
-                    _normalized_token(_display(candidate))
+                    token.key
                     for record in records
                     for candidate in _record_candidate_values(record)
                     if candidate is not None
+                    for token in _dynamic_tokens(_display(candidate))
                 }
                 if expected not in candidates:
                     raise OutputValidationError(
@@ -617,17 +735,22 @@ class ClaimLedger:
         """Reject any numeric/date token not produced by a registered claim."""
 
         registered = Counter(
-            token
+            token.key
             for claim in self._claims
             for token in _dynamic_tokens(claim.display)
         )
-        observed = Counter(_dynamic_tokens(text))
+        observed_tokens = _dynamic_tokens(text)
+        observed = Counter(token.key for token in observed_tokens)
         unregistered = observed - registered
         if unregistered:
-            rendered = ", ".join(
-                f"{token} ({count} occurrence{'s' if count != 1 else ''})"
-                for token, count in sorted(unregistered.items())
-            )
+            remaining = unregistered.copy()
+            displays: list[str] = []
+            for token in observed_tokens:
+                if remaining[token.key] <= 0:
+                    continue
+                displays.append(token.display)
+                remaining[token.key] -= 1
+            rendered = ", ".join(displays)
             raise OutputValidationError(
                 f"document contains unregistered dynamic values: {rendered}"
             )
@@ -667,7 +790,7 @@ def _as_analysis_sequence(
 def _metric_line(metric: PortfolioMetric, ledger: ClaimLedger) -> str:
     rate_suffix = "%" if metric.rate_pct is not None else ""
     return (
-        f"- `{metric.metric_code}`: "
+        f"- `{ledger.metric(metric, 'metric_code')}`: "
         f"count={ledger.metric(metric, 'count')}; "
         f"denominator={ledger.metric(metric, 'denominator')}; "
         f"rate_pct={ledger.metric(metric, 'rate_pct', suffix=rate_suffix)}; "
@@ -681,6 +804,7 @@ def _render_scope_observations(
     ledger: ClaimLedger,
     *,
     pilot: bool,
+    strict_evidence: bool,
 ) -> str:
     if analysis is None:
         return f"- {ledger.static(OTHER_SCOPE_ABSENT)}"
@@ -726,7 +850,11 @@ def _render_scope_observations(
     )
     lines.append(
         "- 집계 evidence: "
-        + (pipe_join(evidence_ids) if evidence_ids else DATA_MISSING)
+        + (
+            ledger.evidence_ids(evidence_ids)
+            if evidence_ids and strict_evidence
+            else pipe_join(evidence_ids) or DATA_MISSING
+        )
     )
     return "\n".join(lines)
 
@@ -757,17 +885,30 @@ def _render_analysis_findings(
     ]
     pilot = by_scope.get(AnalysisScope.PILOT)
     watchlist = by_scope.get(AnalysisScope.WATCHLIST)
-    pilot_text = _render_scope_observations(pilot, ledger, pilot=True)
-    watchlist_text = _render_scope_observations(watchlist, ledger, pilot=False)
+    strict_evidence = bool(evidence)
+    pilot_text = _render_scope_observations(
+        pilot,
+        ledger,
+        pilot=True,
+        strict_evidence=strict_evidence,
+    )
+    watchlist_text = _render_scope_observations(
+        watchlist,
+        ledger,
+        pilot=False,
+        strict_evidence=strict_evidence,
+    )
 
     limitation_lines: list[str] = []
     for analysis in sorted(items, key=lambda item: item.scope.value):
         if not analysis.limitations:
-            limitation_lines.append(f"- {analysis.scope.value}: {DATA_MISSING}")
+            limitation_lines.append(
+                f"- {ledger.portfolio(analysis, 'scope')}: {DATA_MISSING}"
+            )
             continue
         for limitation in analysis.limitations:
             limitation_lines.append(
-                f"- {analysis.scope.value}: "
+                f"- {ledger.portfolio(analysis, 'scope')}: "
                 f"{ledger.portfolio_text(limitation, analysis)}"
             )
 
@@ -1109,7 +1250,18 @@ def render_portfolio_csv(
 ) -> str:
     rows: list[dict[str, str]] = []
     for analysis in sorted(analyses, key=lambda item: item.scope.value):
-        for metric in analysis.metrics:
+        for metric in sorted(
+            analysis.metrics,
+            key=lambda item: (
+                _METRIC_ORDER.get(item.metric_code, len(_METRIC_ORDER)),
+                item.metric_code,
+                _DIMENSION_ORDER.get(
+                    item.dimension,
+                    len(_DIMENSION_ORDER),
+                ),
+                item.dimension.value if item.dimension is not None else "",
+            ),
+        ):
             dimension = metric.dimension.value if metric.dimension is not None else None
             if metric.dimension is ChangeDimension.MATURITY_AND_OPTIONS:
                 dimension = "maturity_options"
@@ -1218,7 +1370,7 @@ def _bundle_with_output_path(
     bundle: ReportingBundle,
     final_directory: Path,
 ) -> ReportingBundle:
-    final_path = str(final_directory.resolve())
+    final_path = str(final_directory.absolute())
     run_log = bundle.run_log.model_copy(
         update={
             "output_path": final_path,
@@ -1480,6 +1632,110 @@ def _remove_staging(
     shutil.rmtree(resolved)
 
 
+@dataclass(frozen=True)
+class _PublishReservation:
+    path: Path
+    device: int
+    inode: int
+
+
+def _path_entry_exists(path: Path) -> bool:
+    return os.path.lexists(os.fspath(path))
+
+
+def _acquire_publish_reservation(root: Path, run_id: str) -> _PublishReservation:
+    path = root / f".{run_id}.publish.lock"
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as exc:
+        raise OutputExistsError(str(path)) from exc
+    except OSError as exc:
+        raise OutputValidationError("cannot reserve output promotion") from exc
+    try:
+        identity = os.fstat(descriptor)
+        os.write(descriptor, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(descriptor)
+    except OSError as exc:
+        try:
+            os.close(descriptor)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise OutputValidationError("cannot initialize output reservation") from exc
+    os.close(descriptor)
+    return _PublishReservation(path, identity.st_dev, identity.st_ino)
+
+
+def _release_publish_reservation(reservation: _PublishReservation) -> None:
+    try:
+        current = os.stat(reservation.path, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if (
+        current.st_dev != reservation.device
+        or current.st_ino != reservation.inode
+    ):
+        return
+    try:
+        os.unlink(reservation.path)
+    except FileNotFoundError:
+        return
+
+
+def _promote_noreplace(staging: Path, final_directory: Path) -> None:
+    """Atomically rename a directory only when the destination is absent."""
+
+    if os.name == "nt":
+        os.rename(staging, final_directory)
+        return
+
+    import ctypes
+
+    library = ctypes.CDLL(None, use_errno=True)
+    source = os.fsencode(staging)
+    destination = os.fsencode(final_directory)
+    if sys.platform.startswith("linux"):
+        renameat2 = getattr(library, "renameat2", None)
+        if renameat2 is None:
+            raise OSError(errno.ENOSYS, "renameat2 is unavailable")
+        renameat2.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        renameat2.restype = ctypes.c_int
+        result = renameat2(-100, source, -100, destination, 1)
+    elif sys.platform == "darwin":
+        renamex_np = getattr(library, "renamex_np", None)
+        if renamex_np is None:
+            raise OSError(errno.ENOSYS, "renamex_np is unavailable")
+        renamex_np.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        renamex_np.restype = ctypes.c_int
+        result = renamex_np(source, destination, 0x00000004)
+    else:
+        raise OSError(
+            errno.ENOTSUP,
+            "atomic no-clobber directory promotion is unavailable",
+        )
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(
+            error_number,
+            os.strerror(error_number),
+            os.fspath(final_directory),
+        )
+
+
 def write_outputs(
     bundle: ReportingBundle,
     output_root: str | Path,
@@ -1502,13 +1758,22 @@ def write_outputs(
         raise OutputValidationError("output_root must be a directory")
     root = root.resolve()
     final_directory = root / run_id
-    if final_directory.exists():
+    if _path_entry_exists(final_directory):
         raise OutputExistsError(str(final_directory))
 
-    output_bundle = _bundle_with_output_path(bundle, final_directory)
-    validate_reporting_bundle(output_bundle)
-    staging = Path(tempfile.mkdtemp(prefix=f".{run_id}-", dir=root))
+    reservation = _acquire_publish_reservation(root, run_id)
+    staging: Path | None = None
     try:
+        if _path_entry_exists(final_directory):
+            raise OutputExistsError(str(final_directory))
+        output_bundle = _bundle_with_output_path(bundle, final_directory)
+        validate_reporting_bundle(output_bundle)
+        try:
+            staging = Path(tempfile.mkdtemp(prefix=f".{run_id}-", dir=root))
+        except OSError as exc:
+            raise OutputValidationError(
+                "cannot create output staging directory"
+            ) from exc
         rendered = _render_all(output_bundle)
         for index, name in enumerate(OUTPUT_FILENAMES, start=1):
             _write_utf8(staging / name, rendered.text_by_name[name])
@@ -1518,17 +1783,24 @@ def write_outputs(
                 )
         manifest = _build_output_manifest(staging)
         _validate_reopened_outputs(manifest, output_bundle, rendered)
-        if final_directory.exists():
+        if _path_entry_exists(final_directory):
             raise OutputExistsError(str(final_directory))
-        promoted_manifest = manifest.with_root(final_directory.resolve())
+        promoted_manifest = manifest.with_root(final_directory)
         try:
-            os.replace(staging, final_directory)
+            _promote_noreplace(staging, final_directory)
+        except FileExistsError as exc:
+            raise OutputExistsError(str(final_directory)) from exc
         except OSError as exc:
+            if exc.errno in {errno.EEXIST, errno.ENOTEMPTY}:
+                raise OutputExistsError(str(final_directory)) from exc
             raise OutputValidationError("atomic output promotion failed") from exc
         return promoted_manifest
     except Exception:
-        _remove_staging(staging, output_root=root, run_id=run_id)
+        if staging is not None:
+            _remove_staging(staging, output_root=root, run_id=run_id)
         raise
+    finally:
+        _release_publish_reservation(reservation)
 
 
 __all__ = [

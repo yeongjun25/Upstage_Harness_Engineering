@@ -17,6 +17,7 @@ from signaldart.output_contracts import (
     csv_scalar,
     pipe_join,
     validate_reporting_bundle,
+    validate_safe_run_id,
 )
 from signaldart.schemas import (
     AnalysisResult,
@@ -407,6 +408,12 @@ def test_header_contracts_and_required_files_are_exact() -> None:
     )
 
 
+def test_safe_run_id_accepts_the_runner_timezone_form() -> None:
+    run_id = "run-20260728T120405000000+0900-aca8e53f4fb9"
+
+    assert validate_safe_run_id(run_id) == run_id
+
+
 def test_output_manifest_requires_exact_safe_names_and_hashes(tmp_path: Path) -> None:
     digest = "a" * 64
     valid = OutputManifest(
@@ -469,6 +476,17 @@ def test_reporting_bundle_validates_cross_record_coherence() -> None:
     with pytest.raises(OutputValidationError, match="stage"):
         validate_reporting_bundle(cross_stage_evidence)
 
+    missing_stage_evidence = bundle.model_copy(
+        update={
+            "evidence": [
+                bundle.evidence[0].model_copy(update={"stage": None}),
+                *bundle.evidence[1:],
+            ]
+        }
+    )
+    with pytest.raises(OutputValidationError, match="stage"):
+        validate_reporting_bundle(missing_stage_evidence)
+
 
 def test_triggered_signal_result_and_metric_evidence_ids_must_resolve() -> None:
     bundle = reporting_bundle_factory()
@@ -480,6 +498,53 @@ def test_triggered_signal_result_and_metric_evidence_ids_must_resolve() -> None:
 
     signals = list(bundle.results[0].signals)
     signals[0] = signals[0].model_copy(update={"evidence_ids": ["EV-MISSING"]})
+    with pytest.raises(OutputValidationError, match="EV-MISSING"):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "results": [
+                        bundle.results[0].model_copy(update={"signals": signals})
+                    ]
+                }
+            )
+        )
+
+    signals = list(bundle.results[0].signals)
+    signals[0] = signals[0].model_copy(update={"evidence_ids": []})
+    with pytest.raises(OutputValidationError, match="triggered.*evidence"):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "results": [
+                        bundle.results[0].model_copy(update={"signals": signals})
+                    ]
+                }
+            )
+        )
+
+    result_without_signal_root = bundle.results[0].model_copy(
+        update={
+            "evidence_ids": [
+                evidence_id
+                for evidence_id in bundle.results[0].evidence_ids
+                if evidence_id != "EV-F2-RATIO"
+            ]
+        }
+    )
+    with pytest.raises(OutputValidationError, match="coverage"):
+        validate_reporting_bundle(
+            bundle.model_copy(update={"results": [result_without_signal_root]})
+        )
+
+    signals = list(bundle.results[0].signals)
+    non_triggered_index = next(
+        index
+        for index, signal in enumerate(signals)
+        if signal.evaluation_status is EvaluationStatus.NOT_TRIGGERED
+    )
+    signals[non_triggered_index] = signals[non_triggered_index].model_copy(
+        update={"evidence_ids": ["EV-MISSING"]}
+    )
     with pytest.raises(OutputValidationError, match="EV-MISSING"):
         validate_reporting_bundle(
             bundle.model_copy(
@@ -517,6 +582,78 @@ def test_triggered_signal_result_and_metric_evidence_ids_must_resolve() -> None:
                 }
             )
         )
+
+
+def test_result_and_signal_evidence_are_owned_by_the_same_event_and_company() -> None:
+    bundle = reporting_bundle_factory()
+    foreign = [
+        record.model_copy(
+            update={"event_id": "foreign-event", "corp_code": "00999999"}
+        )
+        if record.evidence_id == "EV-F1-COUNT"
+        else record
+        for record in bundle.evidence
+    ]
+
+    with pytest.raises(OutputValidationError, match="event|company|corp"):
+        validate_reporting_bundle(bundle.model_copy(update={"evidence": foreign}))
+
+    foreign_parent = [
+        record.model_copy(
+            update={"event_id": "foreign-event", "corp_code": "00999999"}
+        )
+        if record.evidence_id == "EV-ASSETS"
+        else record
+        for record in bundle.evidence
+    ]
+    with pytest.raises(OutputValidationError, match="parent|owner|company|corp"):
+        validate_reporting_bundle(
+            bundle.model_copy(update={"evidence": foreign_parent})
+        )
+
+
+def test_portfolio_calculation_closure_must_stay_with_metric_events() -> None:
+    bundle = reporting_bundle_factory()
+    portfolio_root = evidence_record(
+        "EV-PORTFOLIO",
+        claim_code="PORTFOLIO_COUNT",
+        result=1,
+        parent_evidence_ids=["EV-SUBMISSION"],
+    ).model_copy(update={"event_id": None, "corp_code": None})
+    analysis = bundle.portfolio_analyses[0]
+    metrics = list(analysis.metrics)
+    metrics[0] = metrics[0].model_copy(
+        update={"evidence_ids": [portfolio_root.evidence_id]}
+    )
+    valid = bundle.model_copy(
+        update={
+            "portfolio_analyses": [
+                analysis.model_copy(update={"metrics": metrics})
+            ],
+            "evidence": [*bundle.evidence, portfolio_root],
+        }
+    )
+    assert validate_reporting_bundle(valid) is valid
+
+    foreign_parent = evidence_record(
+        "EV-FOREIGN",
+        claim_code="FOREIGN_SOURCE",
+        normalized_value=1,
+    ).model_copy(update={"event_id": "foreign-event", "corp_code": "00999999"})
+    invalid_root = portfolio_root.model_copy(
+        update={"parent_evidence_ids": [foreign_parent.evidence_id]}
+    )
+    invalid = valid.model_copy(
+        update={
+            "evidence": [
+                *bundle.evidence,
+                foreign_parent,
+                invalid_root,
+            ]
+        }
+    )
+    with pytest.raises(OutputValidationError, match="metric|scope|event"):
+        validate_reporting_bundle(invalid)
 
 
 def test_evidence_ids_are_unique_and_parent_graph_resolves_without_cycles() -> None:
@@ -572,7 +709,46 @@ def test_scope_separation_rejects_mixing_but_allows_two_separate_analyses() -> N
         update={"scope": AnalysisScope.PILOT, "metrics": pilot_metrics}
     )
     both = bundle.model_copy(update={"portfolio_analyses": [pilot, watchlist]})
-    assert validate_reporting_bundle(both) is both
+    with pytest.raises(OutputValidationError, match="scope"):
+        validate_reporting_bundle(both)
+
+    pilot_event_id = "CB-PILOT-20260710-1"
+    pilot_evidence = evidence_record(
+        "EV-PILOT",
+        claim_code="PILOT_SOURCE",
+        normalized_value=1,
+    ).model_copy(
+        update={
+            "event_id": pilot_event_id,
+            "corp_code": "00999999",
+        }
+    )
+    distinct_pilot_metrics = [
+        metric.model_copy(
+            update={
+                "scope": AnalysisScope.PILOT,
+                "event_ids": [pilot_event_id] if metric.event_ids else [],
+                "evidence_ids": [pilot_evidence.evidence_id]
+                if metric.evidence_ids
+                else [],
+            }
+        )
+        for metric in watchlist.metrics
+    ]
+    distinct_pilot = watchlist.model_copy(
+        update={
+            "scope": AnalysisScope.PILOT,
+            "metrics": distinct_pilot_metrics,
+            "representative_event_ids": [pilot_event_id],
+        }
+    )
+    distinct = bundle.model_copy(
+        update={
+            "portfolio_analyses": [distinct_pilot, watchlist],
+            "evidence": [*bundle.evidence, pilot_evidence],
+        }
+    )
+    assert validate_reporting_bundle(distinct) is distinct
 
     with pytest.raises(OutputValidationError, match="duplicate scope"):
         validate_reporting_bundle(
@@ -614,7 +790,7 @@ def test_narrative_fallback_count_and_event_provenance_must_match_run() -> None:
     evidence[ratio_index] = evidence[ratio_index].model_copy(
         update={"event_id": "another-event"}
     )
-    with pytest.raises(OutputValidationError, match="narrative"):
+    with pytest.raises(OutputValidationError, match="narrative|owner"):
         validate_reporting_bundle(bundle.model_copy(update={"evidence": evidence}))
 
 

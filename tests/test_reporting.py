@@ -7,7 +7,10 @@ from decimal import Decimal
 
 import pytest
 
-from signaldart.output_contracts import OutputValidationError
+from signaldart.output_contracts import (
+    OutputValidationError,
+    validate_reporting_bundle,
+)
 from signaldart.evidence import build_source_evidence_builder
 from signaldart.reporting import (
     ANALYSIS_HEADINGS,
@@ -296,6 +299,44 @@ def test_csv_renderers_preserve_aliases_sorted_lists_and_empty_nulls() -> None:
     assert maturity["dimension"] == "maturity_options"
 
 
+def test_portfolio_csv_uses_approved_metric_order_for_every_input_permutation() -> None:
+    bundle = reporting_bundle_factory()
+    analysis = bundle.portfolio_analyses[0]
+    reversed_analysis = analysis.model_copy(
+        update={"metrics": list(reversed(analysis.metrics))}
+    )
+
+    expected_codes = [
+        "submission_count",
+        "event_count",
+        "correction_submission_count",
+        "events_with_correction",
+        "submission_overcount_rate_pct",
+        "dimension_count_amount",
+        "dimension_count_schedule",
+        "dimension_count_purpose",
+        "dimension_count_maturity_options",
+        "dimension_count_counterparty",
+        "dimension_count_collateral",
+        "compound_change_event_count",
+        "repeated_cb_company_count",
+        "signal_count_F1",
+        "signal_count_F2",
+        "signal_count_F3",
+        "signal_count_F4",
+        "signal_count_F5",
+        "cross_dimension_priority_count",
+        "data_complete_count",
+        "data_partial_count",
+        "data_failed_count",
+    ]
+    original = render_portfolio_csv([analysis])
+    permuted = render_portfolio_csv([reversed_analysis])
+
+    assert original == permuted
+    assert [row["metric_code"] for row in csv_rows(permuted)] == expected_codes
+
+
 def test_claim_ledger_accepts_typed_sources_and_rejects_untraceable_number() -> None:
     bundle = reporting_bundle_factory()
     ledger = ClaimLedger(bundle.evidence)
@@ -334,6 +375,72 @@ def test_claim_ledger_accepts_typed_sources_and_rejects_untraceable_number() -> 
         )
     with pytest.raises(OutputValidationError, match="77.7"):
         ledger.validate_document("새로 끼워 넣은 비율은 77.7%입니다.")
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "확인된 비율은 15.5%입니다.",
+        "확인된 비율은 +15.50%입니다.",
+        "확인된 비율은 1.55e1%입니다.",
+        "확인된 비율은 １５．５％입니다.",
+    ),
+)
+def test_claim_ledger_canonicalizes_complete_equivalent_numeric_tokens(
+    text: str,
+) -> None:
+    record = evidence_record(
+        "EV-DECIMAL",
+        claim_code="DECIMAL",
+        result=Decimal("15.5"),
+        parent_evidence_ids=["EV-PARENT"],
+    )
+    parent = evidence_record(
+        "EV-PARENT",
+        claim_code="DECIMAL_SOURCE",
+        normalized_value=Decimal("15.5"),
+    )
+    ledger = ClaimLedger([parent, record])
+
+    assert ledger.evidence_text(text, [record.evidence_id]) == text
+    ledger.validate_document(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "근거와 다른 비율은 .15%입니다.",
+        "근거와 다른 비율은 15.999%입니다.",
+        "근거와 다른 비율은 15e10%입니다.",
+        "근거와 다른 비율은 0x0F%입니다.",
+        "근거와 다른 비율은 １５．９９９％입니다.",
+        "근거와 다른 비율은 15,00%입니다.",
+    ),
+)
+def test_claim_ledger_never_partially_matches_or_ignores_digit_bearing_tokens(
+    text: str,
+) -> None:
+    bundle = reporting_bundle_factory()
+    ledger = ClaimLedger(bundle.evidence)
+
+    with pytest.raises(OutputValidationError, match="dynamic value"):
+        ledger.evidence_text(text, ["EV-F2-RATIO"])
+
+
+def test_claim_ledger_validates_dates_after_nfkc_normalization() -> None:
+    record = evidence_record(
+        "EV-DATE",
+        claim_code="DATE",
+        normalized_value=date(2026, 7, 10),
+    )
+    ledger = ClaimLedger([record])
+    text = "확인일은 ２０２６－０７－１０입니다."
+
+    assert ledger.evidence_text(text, [record.evidence_id]) == text
+    ledger.validate_document(text)
+
+    with pytest.raises(OutputValidationError, match="dynamic value"):
+        ledger.evidence_text("잘못된 날짜는 2026-99-99입니다.", [record.evidence_id])
 
 
 def test_claim_ledger_resolves_nested_f5_calculation_values() -> None:
@@ -406,6 +513,18 @@ def test_daily_renderer_traces_real_signal_engine_calculation_roots_to_sources()
     assert "2026-07-10" in text
     assert "최근 CB 사건 수: 2" in text
     assert "정정 전후 변경: 최초 제출" in text
+
+    real_evidence = [
+        record.model_copy(update={"stage": bundle.run_context.stage})
+        for record in builder.records
+    ]
+    validated = bundle.model_copy(
+        update={
+            "results": [result],
+            "evidence": [*bundle.evidence, *real_evidence],
+        }
+    )
+    assert validate_reporting_bundle(validated) is validated
 
 
 def test_daily_review_renders_f5_before_after_values_with_evidence_ids() -> None:
