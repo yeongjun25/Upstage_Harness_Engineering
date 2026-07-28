@@ -406,6 +406,23 @@ def test_claim_ledger_canonicalizes_complete_equivalent_numeric_tokens(
     ledger.validate_document(text)
 
 
+def test_claim_ledger_treats_runner_id_as_one_identifier() -> None:
+    run_id = "run-20260728T120405000000+0900-5e6382113005"
+    context = reporting_bundle_factory().run_context.model_copy(
+        update={"run_id": run_id}
+    )
+    ledger = ClaimLedger()
+
+    assert ledger.execution(context, "run_id") == run_id
+    ledger.validate()
+    ledger.validate_document(f"실행 ID: {run_id}")
+
+    with pytest.raises(OutputValidationError, match="unregistered dynamic"):
+        ledger.validate_document(
+            "실행 ID: run-20260728T120405000000+0900-6e6382113005"
+        )
+
+
 @pytest.mark.parametrize(
     "text",
     (

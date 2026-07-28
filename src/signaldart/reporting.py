@@ -16,7 +16,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from enum import Enum
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -133,6 +133,11 @@ _DYNAMIC_TOKEN = re.compile(
 _EVIDENCE_ID_TOKEN = re.compile(
     r"(?<![A-Za-z0-9_])(EV-[A-Za-z0-9][A-Za-z0-9._-]*)(?![A-Za-z0-9_])"
 )
+_RUNNER_RUN_ID_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(run-\d{8}T\d{12}[+-]\d{4}-[0-9A-Fa-f]{12})"
+    r"(?![A-Za-z0-9_])"
+)
 _STATIC_SIGNAL_TOKEN = re.compile(
     r"(?<![A-Za-z0-9_])F[1-5](?![A-Za-z0-9_])"
 )
@@ -225,7 +230,10 @@ def _dynamic_token_key(token: str) -> tuple[str, str]:
         return ("unsupported", normalized.casefold())
     if not number.is_finite():
         return ("unsupported", normalized.casefold())
-    return ("number", _normalized_number(number))
+    try:
+        return ("number", _normalized_number(number))
+    except DecimalException:
+        return ("unsupported", normalized.casefold())
 
 
 @dataclass(frozen=True)
@@ -240,6 +248,20 @@ def _dynamic_tokens(text: str) -> list[_DynamicToken]:
     normalized = unicodedata.normalize("NFKC", text)
     covered_digits: set[int] = set()
     located: list[tuple[int, _DynamicToken]] = []
+
+    for match in _RUNNER_RUN_ID_TOKEN.finditer(normalized):
+        display = match.group(1)
+        located.append(
+            (
+                match.start(1),
+                _DynamicToken(display, ("identifier", display.casefold())),
+            )
+        )
+        covered_digits.update(
+            index
+            for index in range(match.start(1), match.end(1))
+            if normalized[index].isdigit()
+        )
 
     for match in _EVIDENCE_ID_TOKEN.finditer(normalized):
         display = match.group(1)
