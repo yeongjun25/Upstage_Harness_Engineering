@@ -1,45 +1,16 @@
-# docs/spec.md 15.5 계정 매핑 우선순위
-#
-# 1순위: verified_account_ids (검증된 XBRL account_id)
-# 2순위: fallback_names로 account_nm 매칭
-# 3순위: 자동 선택하지 않고 누락 경고 (financial_pipeline.py가 MISSING_ACCOUNT_<concept> 기록)
-#
-# verified_account_ids는 IFRS 표준 taxonomy 이름이며, 실제 OpenDART 응답 샘플로 아직
-# 전수 검증하지는 않았다. 회사별로 다르게 나올 수 있으므로 fallback_names 매칭이
-# 실질적인 안전망 역할을 한다. 실제 응답을 확인하면 이 파일만 갱신하면 된다.
-
 assets:
-  verified_account_ids:
-    - ifrs-full_Assets
-  fallback_names:
-    - 자산총계
-    - 총자산
-
+  # Verified against a real OpenDART fnlttSinglAcntAll response on 2026-07-28.
+  verified_account_ids: [ifrs-full_Assets]
+  fallback_names: [자산총계, 총자산]
 liabilities:
-  verified_account_ids:
-    - ifrs-full_Liabilities
-  fallback_names:
-    - 부채총계
-    - 총부채
-
+  verified_account_ids: [ifrs-full_Liabilities]
+  fallback_names: [부채총계, 총부채]
 equity:
-  verified_account_ids:
-    - ifrs-full_Equity
-  fallback_names:
-    - 자본총계
-    - 자본총계(지배기업소유주지분 포함)
-
+  verified_account_ids: [ifrs-full_Equity]
+  fallback_names: [자본총계, "자본총계(지배기업소유주지분 포함)"]
 operating_cash_flow:
-  verified_account_ids:
-    - ifrs-full_CashFlowsFromUsedInOperatingActivities
-  fallback_names:
-    - 영업활동현금흐름
-    - 영업활동으로 인한 현금흐름
-
-# docs/spec.md 15.1: 참고 표시용. 핵심 신호 판정에는 쓰지 않으며, schemas.py의
-# FinancialSnapshot에도 저장 슬롯이 없어 financial_pipeline.py는 이 개념을 채우지 않는다.
+  verified_account_ids: [ifrs-full_CashFlowsFromUsedInOperatingActivities]
+  fallback_names: [영업활동현금흐름, 영업활동으로 인한 현금흐름]
 cash_and_cash_equivalents:
-  verified_account_ids:
-    - ifrs-full_CashAndCashEquivalents
-  fallback_names:
-    - 현금및현금성자산
+  verified_account_ids: []
+  fallback_names: [현금및현금성자산]

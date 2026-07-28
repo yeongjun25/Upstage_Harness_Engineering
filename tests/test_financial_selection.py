@@ -1,177 +1,152 @@
-"""financial_pipeline.py에 대한 단위 테스트 (docs/spec.md 24 Task 5)."""
-
 from datetime import date
 
 import pytest
 
-from signaldart import dart_client, financial_pipeline as fp
+from signaldart.financial_pipeline import (
+    FinancialNormalizationError,
+    build_financial_report_candidate,
+    select_latest_financial_report,
+)
+from signaldart.schemas import CorrectionKind, DisclosureSummary, FinancialReportCandidate, WarningCode
 
 
-_TEST_MAPPING = {
-    "assets": {"verified_account_ids": [], "fallback_names": ["자산총계"]},
-    "liabilities": {"verified_account_ids": [], "fallback_names": ["부채총계"]},
-    "equity": {"verified_account_ids": [], "fallback_names": ["자본총계"]},
-    "operating_cash_flow": {"verified_account_ids": [], "fallback_names": ["영업활동현금흐름"]},
-}
-
-
-@pytest.fixture(autouse=True)
-def _mapping(monkeypatch):
-    monkeypatch.setattr(fp, "_load_account_mapping", lambda: _TEST_MAPPING)
-
-
-def test_real_account_mapping_yaml_loads_expected_concepts():
-    # 위 fixture가 _load_account_mapping을 monkeypatch로 교체했으므로, 원본 파일은
-    # 직접 다시 읽어서 확인한다.
-    import yaml
-
-    with fp._ACCOUNT_MAPPING_PATH.open(encoding="utf-8") as f:
-        real_mapping = yaml.safe_load(f)
-
-    for concept in ("assets", "liabilities", "equity", "operating_cash_flow"):
-        assert concept in real_mapping
-        assert "fallback_names" in real_mapping[concept]
-
-
-def test_excludes_reports_filed_after_as_of_date(monkeypatch):
-    def fake_fetch_disclosures(corp_code, start_date, end_date):
-        return [
-            {"rcept_no": "1", "rcept_dt": "20260201", "report_nm": "사업보고서 (2025.12)"},
-            # as_of_date 이후 접수 -> 제외되어야 함
-            {"rcept_no": "2", "rcept_dt": "20260801", "report_nm": "반기보고서 (2026.06)"},
-        ]
-
-    monkeypatch.setattr(dart_client, "fetch_disclosures", fake_fetch_disclosures)
-    monkeypatch.setattr(dart_client, "fetch_financials", lambda *a, **k: [{"dummy": True}])
-
-    candidate = fp.select_latest_financial_report("00126380", date(2026, 7, 10))
-
-    assert candidate.financial_rcept_no == "1"
-    assert candidate.business_year == "2025"
-    assert candidate.report_code == "11011"
-
-
-def test_selects_cfs_when_available(monkeypatch):
-    monkeypatch.setattr(
-        dart_client,
-        "fetch_disclosures",
-        lambda *a, **k: [{"rcept_no": "1", "rcept_dt": "20260201", "report_nm": "사업보고서 (2025.12)"}],
-    )
-
-    def fake_fetch_financials(corp_code, business_year, report_code, fs_div):
-        assert fs_div == "CFS"
-        return [{"account_nm": "자산총계", "sj_div": "BS", "thstrm_amount": "1000"}]
-
-    monkeypatch.setattr(dart_client, "fetch_financials", fake_fetch_financials)
-
-    candidate = fp.select_latest_financial_report("00126380", date(2026, 7, 10))
-
-    assert candidate.fs_div == "CFS"
-    assert candidate.warnings == []
-
-
-def test_falls_back_to_ofs_with_warning_when_cfs_missing(monkeypatch):
-    monkeypatch.setattr(
-        dart_client,
-        "fetch_disclosures",
-        lambda *a, **k: [{"rcept_no": "1", "rcept_dt": "20260201", "report_nm": "사업보고서 (2025.12)"}],
-    )
-    monkeypatch.setattr(dart_client, "fetch_financials", lambda *a, **k: [])
-
-    candidate = fp.select_latest_financial_report("00126380", date(2026, 7, 10))
-
-    assert candidate.fs_div == "OFS"
-    assert "CFS_NOT_FOUND" in candidate.warnings
-
-
-def test_no_candidate_reports_raises():
-    def fake_fetch_disclosures(corp_code, start_date, end_date):
-        return [{"rcept_no": "1", "rcept_dt": "20260201", "report_nm": "전환사채권발행결정"}]
-
-    import unittest.mock
-
-    with unittest.mock.patch.object(dart_client, "fetch_disclosures", fake_fetch_disclosures):
-        with pytest.raises(fp.FinancialDataUnavailableError):
-            fp.select_latest_financial_report("00126380", date(2026, 7, 10))
-
-
-def _candidate(fs_div="CFS", report_code="11012"):
-    return fp.ReportCandidate(
-        corp_code="00126380",
-        financial_rcept_no="20260201000001",
-        business_year="2026",
-        report_code=report_code,
-        as_of_date=date(2026, 7, 10),
-        fs_div=fs_div,
+def target() -> DisclosureSummary:
+    return DisclosureSummary(
+        submission_id="20260710000002", corp_code="00126380", corp_name="Example",
+        receipt_date=date(2026, 7, 10), raw_report_name="전환사채권발행결정",
+        normalized_type="convertible_bond_issuance_decision", is_correction=False,
+        correction_kind=CorrectionKind.NONE,
     )
 
 
-def test_build_snapshot_works_with_real_shaped_rows_without_fs_div_field():
-    # 2026-07-28 실제 fnlttSinglAcntAll.json 응답으로 확인: 각 행에는 fs_div 필드가 없다
-    # (fs_div는 요청 파라미터일 뿐 응답에 echo되지 않는다). docs/spec.md 15.4의
-    # "CFS와 OFS를 섞는 비교는 거부한다"는 이제 build_financial_snapshot의 docstring에
-    # 적힌 호출 규약(raw_rows는 fetch_financials(..., candidate.fs_div) 한 번의 결과여야
-    # 함)으로 지키며, 행 단위 필터로는 지킬 수 없다 — 응답에 그 정보가 없기 때문이다.
-    rows = [
-        {"sj_div": "BS", "account_id": "ifrs-full_Assets", "account_nm": "자산총계", "thstrm_amount": "1000"},
-    ]
-
-    snapshot = fp.build_financial_snapshot(rows, _candidate(fs_div="CFS"))
-
-    assert snapshot.total_assets == 1000
-    assert snapshot.fs_div == "CFS"
+def candidate(submission_id: str, received: date, fs_div: str, *, year: int = 2026, report_code: str = "11013") -> FinancialReportCandidate:
+    return FinancialReportCandidate(corp_code="00126380", receipt_date=received,
+        financial_submission_id=submission_id, business_year=year, report_code=report_code,
+        fs_div=fs_div, raw_rows_path=f"raw/{submission_id}-{fs_div}.json")
 
 
-def test_build_snapshot_uses_cumulative_ocf_fields_for_quarterly_report():
-    # 2026-07-28 실제 OpenDART 응답으로 확인 (이엔플러스 반기·3분기보고서): 당기는
-    # thstrm_amount, 전기 동일기간 비교는 frmtrm_q_amount를 쓴다. spec.md 15.6이 적은
-    # thstrm_add_amount/frmtrm_add_amount 필드는 실제로 존재하지 않았다.
-    rows = [
+def test_financial_after_target_submission_is_excluded() -> None:
+    selected = select_latest_financial_report([
+        candidate("20260515000003", date(2026, 5, 15), "CFS"),
+        candidate("20260711000004", date(2026, 7, 11), "CFS"),
+    ], target())
+    assert selected is not None
+    assert selected.candidate.financial_submission_id == "20260515000003"
+
+
+def test_latest_report_is_chosen_before_cfs_fallback() -> None:
+    selected = select_latest_financial_report([
+        candidate("older", date(2026, 3, 31), "CFS"),
+        candidate("newer", date(2026, 5, 15), "OFS"),
+    ], target())
+    assert selected is not None
+    assert selected.candidate.financial_submission_id == "newer"
+    assert selected.candidate.fs_div == "OFS"
+    assert selected.warnings == (WarningCode.CFS_NOT_FOUND,)
+
+
+def test_cfs_wins_within_newest_report_group() -> None:
+    selected = select_latest_financial_report([
+        candidate("same-report", date(2026, 5, 15), "OFS"),
+        candidate("same-report", date(2026, 5, 15), "CFS"),
+    ], target())
+    assert selected is not None
+    assert selected.candidate.fs_div == "CFS"
+    assert not selected.warnings
+
+
+def test_no_as_of_candidate_returns_none() -> None:
+    selected = select_latest_financial_report(
+        [candidate("future", date(2026, 7, 11), "CFS")], target()
+    )
+    assert selected.candidate is None
+    assert selected.warnings == (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,)
+
+
+def test_duplicate_division_in_report_group_is_rejected() -> None:
+    with pytest.raises(ValueError, match="ambiguous"):
+        select_latest_financial_report([
+            candidate("same", date(2026, 5, 15), "CFS"),
+            candidate("same", date(2026, 5, 15), "CFS"),
+        ], target())
+
+
+def test_other_company_is_not_an_as_of_candidate() -> None:
+    other = FinancialReportCandidate(corp_code="99999999", receipt_date=date(2026, 7, 1),
+        financial_submission_id="other", business_year=2026, report_code="11013",
+        fs_div="CFS", raw_rows_path="raw/other.json")
+    selected = select_latest_financial_report([other], target())
+    assert selected.candidate is None
+    assert selected.warnings == (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,)
+
+
+def test_newest_same_date_same_report_with_distinct_submission_ids_is_ambiguous() -> None:
+    with pytest.raises(ValueError, match="ambiguous"):
+        select_latest_financial_report([
+            candidate("first", date(2026, 5, 15), "CFS"),
+            candidate("second", date(2026, 5, 15), "OFS"),
+        ], target())
+
+
+def test_older_ambiguous_group_does_not_block_newer_clean_report() -> None:
+    selected = select_latest_financial_report([
+        candidate("older-first", date(2026, 5, 15), "CFS"),
+        candidate("older-second", date(2026, 5, 15), "OFS"),
+        candidate(
+            "newer-clean",
+            date(2026, 7, 1),
+            "CFS",
+            report_code="11012",
+        ),
+    ], target())
+    assert selected.candidate is not None
+    assert selected.candidate.financial_submission_id == "newer-clean"
+
+
+def test_raw_financial_candidate_is_promoted_to_canonical_identifiers() -> None:
+    normalized = build_financial_report_candidate(
         {
-            "sj_div": "CF",
-            "account_nm": "영업활동현금흐름",
-            "thstrm_amount": "500",
-            "frmtrm_q_amount": "-200",
+            "corp_code": "00126380",
+            "rcept_dt": "20260515",
+            "rcept_no": "20260515000003",
+            "bsns_year": "2026",
+            "reprt_code": "11013",
+            "fs_div": "CFS",
+            "raw_rows_path": "financial_rows/20260515000003-CFS.json",
         }
-    ]
+    )
 
-    snapshot = fp.build_financial_snapshot(rows, _candidate(report_code="11012"))
-
-    assert snapshot.operating_cash_flow_current == 500
-    assert snapshot.operating_cash_flow_prior == -200
-
-
-def test_build_snapshot_uses_plain_fields_for_annual_report():
-    rows = [
-        {
-            "sj_div": "CF",
-            "account_nm": "영업활동현금흐름",
-            "thstrm_amount": "999",
-            "frmtrm_amount": "888",
-        }
-    ]
-
-    snapshot = fp.build_financial_snapshot(rows, _candidate(report_code="11011"))
-
-    assert snapshot.operating_cash_flow_current == 999
-    assert snapshot.operating_cash_flow_prior == 888
+    assert normalized.receipt_date == date(2026, 5, 15)
+    assert normalized.financial_submission_id == "20260515000003"
+    assert normalized.business_year == 2026
+    assert not hasattr(normalized, "rcept_no")
 
 
-def test_build_snapshot_missing_account_stays_none_not_zero():
-    snapshot = fp.build_financial_snapshot([], _candidate())
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("corp_code", "123"),
+        ("rcept_dt", "2026-15-01"),
+        ("rcept_no", ""),
+        ("bsns_year", True),
+        ("reprt_code", "11099"),
+        ("fs_div", "BOTH"),
+        ("raw_rows_path", ""),
+    ],
+)
+def test_raw_financial_candidate_rejects_invalid_contract_values(
+    field: str, value: object
+) -> None:
+    raw: dict[str, object] = {
+        "corp_code": "00126380",
+        "rcept_dt": "20260515",
+        "rcept_no": "20260515000003",
+        "bsns_year": "2026",
+        "reprt_code": "11013",
+        "fs_div": "CFS",
+        "raw_rows_path": "financial_rows/20260515000003-CFS.json",
+    }
+    raw[field] = value
 
-    assert snapshot.total_assets is None
-    assert "MISSING_ACCOUNT_assets" in snapshot.warnings
-    assert snapshot.total_liabilities is None
-    assert snapshot.total_equity is None
-
-
-def test_build_snapshot_flags_non_positive_equity():
-    rows = [
-        {"sj_div": "BS", "account_nm": "자본총계", "thstrm_amount": "-500"},
-    ]
-
-    snapshot = fp.build_financial_snapshot(rows, _candidate())
-
-    assert snapshot.total_equity == -500
-    assert "NON_POSITIVE_EQUITY" in snapshot.warnings
+    with pytest.raises(FinancialNormalizationError):
+        build_financial_report_candidate(raw)

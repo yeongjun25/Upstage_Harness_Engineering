@@ -1,249 +1,354 @@
-"""
-공시일 기준 재무 snapshot 선택과 계정 매핑.
+"""Cutoff-safe financial selection and account mapping for Replay fixtures.
 
-책임 (docs/spec.md 23.5):
-- 공시일 기준 보고서 후보 선택
-- CFS 우선·OFS 폴백
-- 계정 매핑
-- 동일 기간 금액 선택
-- 미래정보 누출 방지
-
-F1~F5 판정(예: 부채비율 계산 자체)은 signal_engine.py의 책임이다. 이 파일은 "그 시점에
-쓸 수 있었던 재무 숫자가 무엇인지"만 정하고 채운다.
+The module consumes saved OpenDART-style rows only.  It deliberately has no
+network client and never converts a foreign currency or fills a missing amount
+with zero.
 """
 
-import re
-from dataclasses import dataclass, field
-from datetime import date, timedelta
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Mapping, Sequence
 
 import yaml
+from pydantic import ValidationError
 
-from signaldart import dart_client
-from signaldart.schemas import FinancialSnapshot
-
-_ACCOUNT_MAPPING_PATH = Path("references/account-mapping.yaml")
-
-# 사업보고서~다음 정기보고서 사이 최장 간극(연간보고서 발표 지연 등)을 넉넉히 덮는 조회 기간.
-# docs/spec.md 15.3 step1에서 "정기보고서 후보를 찾는다"고만 하고 구체적 lookback은 정하지
-# 않아, 분기~사업보고서 간 최대 공백을 여유 있게 덮도록 잡았다.
-_PERIODIC_REPORT_LOOKBACK_DAYS = 450
-
-_ANNUAL_REPORT_CODE = "11011"
-
-# docs/spec.md 15.2
-_REPORT_NAME_TO_CODE: List[Tuple[str, str]] = [
-    ("사업보고서", "11011"),
-    ("반기보고서", "11012"),
-    ("1분기보고서", "11013"),
-    ("3분기보고서", "11014"),
-]
-
-_PERIOD_SUFFIX_PATTERN = re.compile(r"\((\d{4})\.\d{2}\)")
+from .disclosure_pipeline import NormalizationError, parse_date
+from .schemas import (
+    AccountMapping,
+    DisclosureSummary,
+    FinancialLineage,
+    FinancialReportCandidate,
+    FinancialSnapshot,
+    SourceLocation,
+    WarningCode,
+)
 
 
-class FinancialDataUnavailableError(RuntimeError):
-    """공시일 이전에 조회 가능한 정기보고서 후보가 하나도 없을 때 발생한다."""
+_MAPPING_CONCEPTS = frozenset(
+    {"assets", "liabilities", "equity", "operating_cash_flow", "cash_and_cash_equivalents"}
+)
+_REPORT_RANK = {"11013": 1, "11012": 2, "11014": 3, "11011": 4}
+_REPORT_MONTH_DAY = {
+    "11013": (3, 31), "11012": (6, 30), "11014": (9, 30), "11011": (12, 31)
+}
 
 
-@dataclass
-class ReportCandidate:
-    """select_latest_financial_report의 결과.
-
-    schemas.py(D.1~D.8)에는 없는 타입이라 event_registry.py의 EventRegistry/MatchResult와
-    같은 이유로 이 파일 안에서만 정의한다 (docs/spec.md 23.1 models.py 목록에는 있으나
-    팀원2 파일이 직접 참조하지 않는 내부 작업 상태).
-    """
-
-    corp_code: str
-    financial_rcept_no: str
-    business_year: str
-    report_code: str
-    as_of_date: date
-    fs_div: str
-    warnings: List[str] = field(default_factory=list)
+class FinancialNormalizationError(ValueError):
+    """Raw financial metadata cannot be promoted to the canonical contract."""
 
 
-def _classify_periodic_report(report_nm: str) -> Optional[str]:
-    for keyword, code in _REPORT_NAME_TO_CODE:
-        if keyword in report_nm:
-            return code
-    return None
-
-
-def _extract_business_year(report_nm: str) -> Optional[str]:
-    match = _PERIOD_SUFFIX_PATTERN.search(report_nm)
-    if not match:
-        return None
-    return match.group(1)
-
-
-def select_latest_financial_report(corp_code: str, as_of_date: date) -> ReportCandidate:
-    """공시일 이전(포함)에 접수된 가장 최신 정기보고서를 고르고 CFS/OFS를 확정한다
-    (docs/spec.md 15.3, 10.6 미래정보 누출 방지).
-    """
-    end_date_str = as_of_date.strftime("%Y%m%d")
-    start_date_str = (as_of_date - timedelta(days=_PERIODIC_REPORT_LOOKBACK_DAYS)).strftime(
-        "%Y%m%d"
-    )
-
-    raw_disclosures = dart_client.fetch_disclosures(corp_code, start_date_str, end_date_str)
-
-    candidates: List[Tuple[str, str, str, str]] = []
-    for raw in raw_disclosures:
-        report_nm = raw.get("report_nm", "")
-        report_code = _classify_periodic_report(report_nm)
-        business_year = _extract_business_year(report_nm)
-        if report_code is None or business_year is None:
-            continue
-
-        rcept_dt = raw.get("rcept_dt", "")
-        if not rcept_dt or rcept_dt > end_date_str:
-            # docs/spec.md 10.6: 공시일 이후 보고서는 절대 쓰지 않는다.
-            continue
-
-        candidates.append((rcept_dt, raw["rcept_no"], business_year, report_code))
-
-    if not candidates:
-        raise FinancialDataUnavailableError(
-            f"{corp_code}의 {as_of_date} 이전 정기보고서 후보를 찾지 못했습니다."
-        )
-
-    candidates.sort(key=lambda item: item[0])
-    _latest_rcept_dt, latest_rcept_no, business_year, report_code = candidates[-1]
-
-    fs_div, warnings = _resolve_fs_div(corp_code, business_year, report_code)
-
-    return ReportCandidate(
-        corp_code=corp_code,
-        financial_rcept_no=latest_rcept_no,
-        business_year=business_year,
-        report_code=report_code,
-        as_of_date=as_of_date,
-        fs_div=fs_div,
-        warnings=warnings,
-    )
-
-
-def _resolve_fs_div(corp_code: str, business_year: str, report_code: str) -> Tuple[str, List[str]]:
-    """docs/spec.md 15.4: CFS를 먼저 조회하고, 없으면 OFS + CFS_NOT_FOUND 경고."""
-    cfs_rows = dart_client.fetch_financials(corp_code, business_year, report_code, "CFS")
-    if cfs_rows:
-        return "CFS", []
-    return "OFS", ["CFS_NOT_FOUND"]
-
-
-def _load_account_mapping() -> dict:
-    with _ACCOUNT_MAPPING_PATH.open(encoding="utf-8") as mapping_file:
-        return yaml.safe_load(mapping_file)
-
-
-def _strip_whitespace(text: str) -> str:
-    return re.sub(r"\s+", "", text or "")
-
-
-def _account_matches_concept(row: dict, concept_mapping: dict) -> bool:
-    account_id = row.get("account_id")
-    if account_id and account_id in concept_mapping.get("verified_account_ids", []):
-        return True
-    account_nm = _strip_whitespace(row.get("account_nm", ""))
-    fallback_names = {_strip_whitespace(name) for name in concept_mapping.get("fallback_names", [])}
-    return bool(account_nm) and account_nm in fallback_names
-
-
-def _parse_amount_krw(raw_value) -> Optional[int]:
-    """docs/spec.md 15.7: 결측은 None이며 0으로 바꾸지 않는다."""
-    if raw_value is None:
-        return None
-    cleaned = str(raw_value).replace(",", "").strip()
-    if cleaned in ("", "-"):
-        return None
+def build_financial_report_candidate(
+    raw: Mapping[str, object],
+) -> FinancialReportCandidate:
+    """Promote one saved OpenDART report descriptor to canonical D.4 metadata."""
     try:
-        return int(cleaned)
-    except ValueError:
+        receipt_date = parse_date(_required_raw(raw, "rcept_dt"))
+        if receipt_date is None:
+            raise FinancialNormalizationError("rcept_dt cannot be blank")
+        raw_year = _required_raw(raw, "bsns_year")
+        if isinstance(raw_year, bool):
+            raise FinancialNormalizationError("bsns_year must be a four-digit year")
+        if isinstance(raw_year, int):
+            business_year = raw_year
+        elif isinstance(raw_year, str) and raw_year.strip().isdigit():
+            business_year = int(raw_year.strip())
+        else:
+            raise FinancialNormalizationError("bsns_year must be a four-digit year")
+        if not 1000 <= business_year <= 9999:
+            raise FinancialNormalizationError("bsns_year must be a four-digit year")
+        return FinancialReportCandidate(
+            corp_code=_required_raw_text(raw, "corp_code"),
+            receipt_date=receipt_date,
+            financial_submission_id=_required_raw_text(raw, "rcept_no"),
+            business_year=business_year,
+            report_code=_required_raw_text(raw, "reprt_code"),
+            fs_div=_required_raw_text(raw, "fs_div"),
+            raw_rows_path=_required_raw_text(raw, "raw_rows_path"),
+        )
+    except FinancialNormalizationError:
+        raise
+    except (NormalizationError, ValidationError) as error:
+        raise FinancialNormalizationError(
+            f"invalid raw financial candidate: {error}"
+        ) from error
+
+
+def _required_raw(raw: Mapping[str, object], key: str) -> object:
+    if key not in raw:
+        raise FinancialNormalizationError(f"missing raw financial field: {key}")
+    return raw[key]
+
+
+def _required_raw_text(raw: Mapping[str, object], key: str) -> str:
+    value = _required_raw(raw, key)
+    if not isinstance(value, str) or not value.strip():
+        raise FinancialNormalizationError(
+            f"raw financial field must be non-blank text: {key}"
+        )
+    return value.strip()
+
+
+@dataclass(frozen=True)
+class FinancialSelection:
+    """Private selector result; warnings cannot be attached to canonical input."""
+
+    candidate: FinancialReportCandidate | None
+    warnings: tuple[WarningCode, ...] = ()
+
+    def __post_init__(self) -> None:
+        missing_warning = (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,)
+        if self.candidate is None and self.warnings != missing_warning:
+            raise ValueError("missing financial candidate requires exactly AS_OF_FINANCIAL_NOT_FOUND")
+        if self.candidate is not None and WarningCode.AS_OF_FINANCIAL_NOT_FOUND in self.warnings:
+            raise ValueError("selected financial candidate cannot be marked as not found")
+
+
+def select_latest_financial_report(
+    candidates: Sequence[FinancialReportCandidate], target: DisclosureSummary
+) -> FinancialSelection:
+    """Choose the newest cutoff-safe report and CFS only inside that report group."""
+    eligible = [
+        candidate for candidate in candidates
+        if candidate.corp_code == target.corp_code
+        and candidate.receipt_date <= target.receipt_date
+    ]
+    if not eligible:
+        return FinancialSelection(None, (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,))
+
+    groups: dict[tuple[date, int, str], list[FinancialReportCandidate]] = {}
+    for candidate in eligible:
+        key = (
+            candidate.receipt_date,
+            candidate.business_year,
+            candidate.report_code,
+        )
+        groups.setdefault(key, []).append(candidate)
+    newest_key = max(
+        groups,
+        key=lambda key: (key[0], key[1], _REPORT_RANK[key[2]]),
+    )
+    group = groups[newest_key]
+    if len({item.financial_submission_id for item in group}) != 1:
+        raise ValueError("ambiguous financial submissions share a date and report")
+    by_division: dict[str, FinancialReportCandidate] = {}
+    for candidate in group:
+        if candidate.fs_div in by_division:
+            raise ValueError("ambiguous duplicate financial candidates in report group")
+        by_division[candidate.fs_div] = candidate
+    if "CFS" in by_division:
+        return FinancialSelection(by_division["CFS"])
+    if "OFS" in by_division:
+        return FinancialSelection(by_division["OFS"], (WarningCode.CFS_NOT_FOUND,))
+    raise ValueError("financial report group has no supported statement division")
+
+
+def load_account_mapping(path: Path) -> dict[str, AccountMapping]:
+    """Translate the frozen YAML format into the one canonical AccountMapping model."""
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as error:
+        raise ValueError(f"could not load account mapping: {error}") from error
+    if not isinstance(payload, dict) or set(payload) != _MAPPING_CONCEPTS:
+        raise ValueError("account mapping must contain exactly the required concepts")
+    mappings: dict[str, AccountMapping] = {}
+    seen_ids: set[str] = set()
+    seen_names: set[str] = set()
+    for concept, definition in payload.items():
+        if not isinstance(definition, dict) or set(definition) != {
+            "verified_account_ids", "fallback_names"
+        }:
+            raise ValueError(f"account mapping {concept} has unknown or missing keys")
+        ids = definition["verified_account_ids"]
+        names = definition["fallback_names"]
+        if (
+            not isinstance(ids, list)
+            or not isinstance(names, list)
+            or any(not isinstance(value, str) or not value for value in ids + names)
+            or len(ids) != len(set(ids))
+            or len(names) != len(set(names))
+        ):
+            raise ValueError(f"account mapping {concept} has invalid or duplicate values")
+        if seen_ids.intersection(ids) or seen_names.intersection(names):
+            raise ValueError("account identifier or name is reused across concepts")
+        seen_ids.update(ids)
+        seen_names.update(names)
+        mappings[concept] = AccountMapping(
+            concept=concept, account_ids=ids, account_names=names
+        )
+    return mappings
+
+
+def build_financial_snapshot(
+    rows: Sequence[Mapping[str, object]],
+    selection: FinancialSelection,
+    target: DisclosureSummary,
+    mapping: Mapping[str, AccountMapping],
+) -> FinancialSnapshot | None:
+    """Map exactly selected KRW rows into a partial, fully traceable snapshot."""
+    candidate = selection.candidate
+    if candidate is None:
+        if selection.warnings != (WarningCode.AS_OF_FINANCIAL_NOT_FOUND,):
+            raise ValueError("missing financial selection has invalid warning provenance")
         return None
+    if candidate.corp_code != target.corp_code:
+        raise ValueError("financial candidate corporation must match target")
+    if candidate.receipt_date > target.receipt_date:
+        raise ValueError("financial candidate is after as-of target")
+    if set(mapping) != _MAPPING_CONCEPTS:
+        raise ValueError("mapping must contain exactly the required concepts")
 
+    normalized_rows = [dict(row) for row in rows]
+    for row in normalized_rows:
+        markers = [row[key] for key in ("fs_div", "fs_division") if key in row]
+        if not markers:
+            raise ValueError("every financial row requires an explicit statement division")
+        if any(marker not in {"CFS", "OFS"} for marker in markers):
+            raise ValueError("financial row has an invalid statement division")
+        if len(set(markers)) != 1 or markers[0] != candidate.fs_div:
+            raise ValueError("financial rows mix CFS and OFS divisions")
 
-def _find_account_amount(
-    rows: List[dict], concept_mapping: dict, statement_type: str, amount_field: str
-) -> Optional[int]:
-    for row in rows:
-        if row.get("sj_div") != statement_type:
+    values: dict[str, int | None] = {
+        "assets_current": None, "liabilities_current": None, "equity_current": None,
+        "liabilities_prior": None, "equity_prior": None,
+        "operating_cash_flow_current_cumulative": None,
+        "operating_cash_flow_prior_cumulative": None,
+        "cash_and_cash_equivalents": None,
+    }
+    lineage: list[FinancialLineage] = []
+    warnings = list(selection.warnings)
+
+    for logical, canonical_concepts in {
+        "assets": (("assets_current", "thstrm_amount"),),
+        "liabilities": (("liabilities_current", "thstrm_amount"), ("liabilities_prior", "frmtrm_amount")),
+        "equity": (("equity_current", "thstrm_amount"), ("equity_prior", "frmtrm_amount")),
+        "operating_cash_flow": _ocf_fields(candidate.report_code),
+        "cash_and_cash_equivalents": (("cash_and_cash_equivalents", "thstrm_amount"),),
+    }.items():
+        picked = _pick_row(normalized_rows, mapping[logical])
+        if picked is None:
+            _append_warning(warnings, WarningCode.REQUIRED_ACCOUNT_NOT_FOUND)
             continue
-        if _account_matches_concept(row, concept_mapping):
-            return _parse_amount_krw(row.get(amount_field))
-    return None
-
-
-def _ocf_field_names(report_code: str) -> Tuple[str, str]:
-    """docs/spec.md 15.6 취지(당기 누적 vs 전기 동일기간 누적)를 실제 API 필드명으로 구현한다.
-
-    2026-07-28 실제 응답으로 확인 (이엔플러스 반기·3분기·사업보고서 모두): 당기 누적은
-    사업보고서·분기·반기 전부 thstrm_amount를 쓴다("thstrm_add_amount" 필드는 존재하지
-    않았다). 전기 비교값 필드명만 다르다 — 사업보고서는 frmtrm_amount("전기"),
-    분기·반기는 frmtrm_q_amount("전기 동일 분기/반기"). spec.md 15.6의 thstrm_add_amount/
-    frmtrm_add_amount 표기는 실제 응답과 달랐다.
-    """
-    if report_code == _ANNUAL_REPORT_CODE:
-        return "thstrm_amount", "frmtrm_amount"
-    return "thstrm_amount", "frmtrm_q_amount"
-
-
-def build_financial_snapshot(raw_rows: List[dict], candidate: ReportCandidate) -> FinancialSnapshot:
-    """전체 재무제표 API 원본 행들을 FinancialSnapshot으로 정규화한다
-    (docs/spec.md 15.1, 15.5~15.7, D.4).
-
-    2026-07-28 실제 응답으로 확인: fnlttSinglAcntAll.json의 각 행에는 fs_div 필드가 없다
-    (fs_div는 요청 파라미터일 뿐 응답에 echo되지 않는다). 그래서 CFS/OFS 혼합을 행 단위로
-    걸러낼 수 없고, docs/spec.md 15.4 "CFS와 OFS를 섞는 비교는 거부한다"는 이 함수 안이
-    아니라 호출 규약으로 지킨다: raw_rows는 반드시 fetch_financials(..., candidate.fs_div)
-    "한 번"의 결과여야 하고(select_latest_financial_report가 고른 fs_div 그대로), 서로 다른
-    fs_div 응답을 섞어 넘기면 안 된다. 당기·전기 비교값도 이 한 번의 호출 결과 안에서만
-    꺼내므로(thstrm_amount/frmtrm_amount) 자연히 같은 fs_div끼리만 비교된다.
-    """
-    mapping = _load_account_mapping()
-    warnings = list(candidate.warnings)
-
-    total_assets = _find_account_amount(raw_rows, mapping["assets"], "BS", "thstrm_amount")
-    if total_assets is None:
-        warnings.append("MISSING_ACCOUNT_assets")
-
-    total_liabilities = _find_account_amount(
-        raw_rows, mapping["liabilities"], "BS", "thstrm_amount"
-    )
-    if total_liabilities is None:
-        warnings.append("MISSING_ACCOUNT_liabilities")
-
-    total_equity = _find_account_amount(raw_rows, mapping["equity"], "BS", "thstrm_amount")
-    if total_equity is None:
-        warnings.append("MISSING_ACCOUNT_equity")
-    elif total_equity <= 0:
-        # docs/spec.md 24 Task5 완료조건 "자본총계 0 이하 처리": 부채비율이 무의미해지므로
-        # 값은 그대로 두되(0으로 바꾸지 않음, 15.7) signal_engine이 판단할 수 있게 경고만 남긴다.
-        warnings.append("NON_POSITIVE_EQUITY")
-
-    current_field, prior_field = _ocf_field_names(candidate.report_code)
-    ocf_current = _find_account_amount(
-        raw_rows, mapping["operating_cash_flow"], "CF", current_field
-    )
-    ocf_prior = _find_account_amount(
-        raw_rows, mapping["operating_cash_flow"], "CF", prior_field
-    )
-    if ocf_current is None:
-        warnings.append("MISSING_ACCOUNT_operating_cash_flow_current")
-    if ocf_prior is None:
-        warnings.append("MISSING_ACCOUNT_operating_cash_flow_prior")
+        index, row = picked
+        currency = _row_value(row, "currency", "cur_cd")
+        if currency != "KRW":
+            _append_warning(warnings, WarningCode.UNSUPPORTED_CURRENCY)
+            continue
+        for concept, amount_field in canonical_concepts:
+            raw_value = row.get(amount_field)
+            amount = _parse_amount(raw_value)
+            if amount is None:
+                _append_warning(warnings, WarningCode.REQUIRED_ACCOUNT_NOT_FOUND)
+                continue
+            values[concept] = amount
+            lineage.append(_lineage_for(
+                concept=concept, amount_field=amount_field, raw_value=raw_value,
+                amount=amount, row=row, index=index, candidate=candidate,
+            ))
 
     return FinancialSnapshot(
         corp_code=candidate.corp_code,
-        as_of_filing_date=candidate.as_of_date.strftime("%Y-%m-%d"),
-        financial_rcept_no=candidate.financial_rcept_no,
+        as_of_filing_date=target.receipt_date,
+        financial_receipt_date=candidate.receipt_date,
+        financial_submission_id=candidate.financial_submission_id,
+        business_year=candidate.business_year,
+        report_code=candidate.report_code,
         fs_div=candidate.fs_div,
-        total_assets=total_assets,
-        total_liabilities=total_liabilities,
-        total_equity=total_equity,
-        operating_cash_flow_current=ocf_current,
-        operating_cash_flow_prior=ocf_prior,
+        currency="KRW" if lineage else None,
+        lineage=lineage,
         warnings=warnings,
+        **values,
     )
+
+
+def _ocf_fields(report_code: str) -> tuple[tuple[str, str], tuple[str, str]]:
+    if report_code == "11011":
+        return (
+            ("operating_cash_flow_current_cumulative", "thstrm_amount"),
+            ("operating_cash_flow_prior_cumulative", "frmtrm_amount"),
+        )
+    return (
+        ("operating_cash_flow_current_cumulative", "thstrm_amount"),
+        ("operating_cash_flow_prior_cumulative", "frmtrm_q_amount"),
+    )
+
+
+def _pick_row(rows: Sequence[dict[str, object]], mapping: AccountMapping) -> tuple[int, dict[str, object]] | None:
+    id_matches = [
+        (index, row) for index, row in enumerate(rows)
+        if _row_value(row, "account_id", "accountid") in mapping.account_ids
+    ]
+    if id_matches:
+        return id_matches[0] if len(id_matches) == 1 else None
+    name_matches = [
+        (index, row) for index, row in enumerate(rows)
+        if _row_value(row, "account_nm", "account_name") in mapping.account_names
+    ]
+    return name_matches[0] if len(name_matches) == 1 else None
+
+
+def _row_value(row: Mapping[str, object], *keys: str) -> str | None:
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, str):
+            return value.strip()
+    return None
+
+
+def _parse_amount(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip().replace(",", "")
+        if not cleaned or cleaned == "-":
+            return None
+        try:
+            return int(cleaned)
+        except ValueError:
+            return None
+    return None
+
+
+def _lineage_for(
+    *, concept: str, amount_field: str, raw_value: object, amount: int,
+    row: Mapping[str, object], index: int, candidate: FinancialReportCandidate,
+) -> FinancialLineage:
+    prior = concept in {"liabilities_prior", "equity_prior", "operating_cash_flow_prior_cumulative"}
+    cumulative = concept.startswith("operating_cash_flow_")
+    year = candidate.business_year - 1 if prior else candidate.business_year
+    month, day = (
+        (12, 31)
+        if prior and not cumulative
+        else _REPORT_MONTH_DAY[candidate.report_code]
+    )
+    end = date(year, month, day)
+    return FinancialLineage(
+        concept=concept,
+        account_id=_row_value(row, "account_id", "accountid"),
+        account_nm=_row_value(row, "account_nm", "account_name"),
+        amount_field=amount_field,
+        raw_value=raw_value,
+        normalized_value=amount,
+        currency="KRW",
+        source_submission_id=candidate.financial_submission_id,
+        source_location=SourceLocation(
+            source_type="dart_financial_row",
+            source_submission_id=candidate.financial_submission_id,
+            source_path=f"{candidate.raw_rows_path}#/list/{index}",
+        ),
+        report_code=candidate.report_code,
+        fs_div=candidate.fs_div,
+        period_role="prior" if prior else "current",
+        period_type="cumulative" if cumulative else "instant",
+        period_start_date=date(year, 1, 1) if cumulative else None,
+        period_end_date=end,
+    )
+
+
+def _append_warning(warnings: list[WarningCode], warning: WarningCode) -> None:
+    if warning not in warnings:
+        warnings.append(warning)

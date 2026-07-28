@@ -1,0 +1,25 @@
+{
+  "list": [
+    {
+      "account_id": "ifrs-full_CurrentAssets",
+      "account_nm": "유동자산",
+      "fs_div": "CFS",
+      "thstrm_amount": "120000000000",
+      "frmtrm_amount": "110000000000"
+    },
+    {
+      "account_id": "ifrs-full_CurrentLiabilities",
+      "account_nm": "유동부채",
+      "fs_div": "CFS",
+      "thstrm_amount": "50000000000",
+      "frmtrm_amount": "45000000000"
+    },
+    {
+      "account_id": "ifrs-full_Equity",
+      "account_nm": "자본총계",
+      "fs_div": "CFS",
+      "thstrm_amount": "70000000000",
+      "frmtrm_amount": "65000000000"
+    }
+  ]
+}

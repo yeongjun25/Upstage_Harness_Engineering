@@ -1,0 +1,20 @@
+{
+  "status": "000",
+  "message": "정상",
+  "list": [
+    {
+      "rcept_no": "20260701000001",
+      "corp_code": "00126380",
+      "corp_name": "Example Corp",
+      "rcept_dt": "20260701",
+      "report_nm": "전환사채권발행결정"
+    },
+    {
+      "rcept_no": "20260710000002",
+      "corp_code": "00126380",
+      "corp_name": "Example Corp",
+      "rcept_dt": "20260710",
+      "report_nm": "[기재정정]전환사채권발행결정"
+    }
+  ]
+}

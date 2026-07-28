@@ -2,37 +2,22 @@ project:
   name: SignalDART
   timezone: Asia/Seoul
   schema_version: "1.0"
-
 execution:
-  mode: replay  # live | replay
-  primary_trigger: manual
-  schedule_enabled: false
-  query_overlap_days: 2
+  mode: replay
   continue_on_company_error: true
   save_state_only_after_output_validation: true
-
 monitoring:
   watchlist_path: config/watchlist.csv
   required_active_company_count: 8
   target_filing_type: convertible_bond_issuance_decision
   target_report_keyword: 전환사채권발행결정
-  include_corrections: true
   recent_event_lookback_days: 365
   correction_candidate_lookback_days: 1095
-
 financials:
   prefer_consolidated: true
   allow_separate_fallback: true
   require_same_fs_div_for_comparison: true
   prevent_future_information_leakage: true
-  required_concepts:
-    - assets
-    - liabilities
-    - equity
-    - operating_cash_flow
-  optional_concepts:
-    - cash_and_cash_equivalents
-
 signals:
   f1_repeated_cb_event_count: 2
   f2_financing_to_assets_pct: 10.0
@@ -47,44 +32,29 @@ signals:
   f5_detect_collateral_change: true
   f5_detect_counterparty_entity_change: true
   f5_detect_withdrawal_or_cancellation: true
-
 open_dart:
   retry_count: 3
   timeout_seconds: 20
   save_raw_responses: true
-
 document_ai:
-  enabled: true
-  use_only_when_structured_data_insufficient: true
+  mode: prefer_live
+  extraction_schema_version: "1.0"
+  adapter_version: upstage-document-parse-v1
   require_source_location: true
   fail_open_with_warning: true
-
-llm:
-  enabled: true
+solar:
+  mode: prefer_live
   model: solar-open-2
+  prompt_version: "1.0"
+  adapter_version: harness-solar-open-2-v1
   grounded_only: true
-  validate_numbers_and_dates: true
-  validate_evidence_ids: true
   fallback_to_deterministic_template: true
-
 analysis:
-  generate_change_vectors: true
-  multi_label_change_dimensions: true
-  generate_portfolio_summary: true
-  generate_analysis_findings: true
   keep_pilot_and_watchlist_scopes_separate: true
   zero_denominator_rate_as_null: true
-
 outputs:
   root_dir: outputs
-  write_daily_review: true
-  write_analysis_findings: true
-  write_portfolio_summary_csv: true
-  write_signals_csv: true
-  write_evidence_csv: true
-  write_run_log_json: true
-
 replay:
   cases_root: replay/cases
-  use_actual_receipt_numbers: true
+  state_root: state/replay
   allow_state_reset: true

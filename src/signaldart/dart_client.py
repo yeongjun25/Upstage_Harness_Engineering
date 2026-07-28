@@ -1,263 +1,422 @@
-"""
-OpenDART API client.
+"""OpenDART fixture collection primitives.
 
-책임 (docs/spec.md 23.2):
-- OpenDART HTTP 요청
-- 상태 코드 처리
-- 페이지네이션
-- 재시도
-- 원본 저장
-
-계산·판정 로직은 여기 넣지 않는다. 이 파일은 원본 응답을 그대로 돌려주는 역할만 한다.
+This module is deliberately outside the Replay runtime.  Its HTTP dependency is
+injected so unit tests and Replay never open a network connection.
 """
 
+from __future__ import annotations
+
+import hashlib
 import json
 import os
 import time
 import uuid
-import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
-
-import requests
-from dotenv import load_dotenv
-
-load_dotenv()
-
-_BASE_URL = "https://opendart.fss.or.kr/api"
-_DISCLOSURE_LIST_URL = f"{_BASE_URL}/list.json"
-_CB_ISSUANCE_URL = f"{_BASE_URL}/cvbdIsDecsn.json"
-_FINANCIALS_URL = f"{_BASE_URL}/fnlttSinglAcntAll.json"
-_DOCUMENT_URL = f"{_BASE_URL}/document.xml"
-
-_RAW_DATA_ROOT = Path("data/raw")
-
-# docs/spec.md 부록C open_dart 기본값
-_TIMEOUT_SECONDS = 20
-_RETRY_COUNT = 3
-_RETRY_BACKOFF_SECONDS = (1, 3)  # 짧은 대기, 더 긴 대기 (docs/spec.md 20.6)
-
-_OK_STATUS_CODE = "000"
-_NO_DATA_STATUS_CODE = "013"  # 공시검색 등 목록 조회에서는 정상적인 "결과 없음"
-_RETRYABLE_STATUS_CODES = {"020", "800"}
+from typing import Any, Callable, Mapping, Protocol, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 
-class DartConfigError(RuntimeError):
-    """필수 설정(API 키 등)이 없을 때 발생한다."""
+LIST_ENDPOINT = "https://opendart.fss.or.kr/api/list.json"
+CB_ENDPOINT = "https://opendart.fss.or.kr/api/cvbdIsDecsn.json"
+DOCUMENT_ENDPOINT = "https://opendart.fss.or.kr/api/document.xml"
+RETRYABLE_DART_STATUS = frozenset({"020", "800"})
+NO_DATA_DART_STATUS = frozenset({"013"})
+_SECRET_PARAM_NAMES = frozenset({"crtfc_key", "api_key", "apikey", "authorization"})
 
 
-class DartAPIError(RuntimeError):
-    """재시도 후에도 회복되지 않는 OpenDART 오류일 때 발생한다."""
+class HttpResponse(Protocol):
+    content: bytes
+
+    def raise_for_status(self) -> None: ...
+
+    def json(self) -> object: ...
 
 
-def _get_api_key() -> str:
-    api_key = os.environ.get("OPENDART_API_KEY")
-    if not api_key:
-        raise DartConfigError(
-            "OPENDART_API_KEY가 설정되어 있지 않습니다. .env 파일에 OPENDART_API_KEY를 추가하세요."
-        )
-    return api_key
+class HttpSession(Protocol):
+    def get(self, endpoint: str, *, params: dict[str, str], timeout: int) -> HttpResponse: ...
 
 
-def _save_raw_response(
-    category: str, params: dict[str, Any], content: bytes, *, extension: str
-) -> Path:
-    """요청 조건과 수집시각을 원본 응답 옆 metadata 파일에 저장한다 (docs/spec.md 23.2, 21.3)."""
-    directory = _RAW_DATA_ROOT / category
-    directory.mkdir(parents=True, exist_ok=True)
-
-    identifier = params.get("corp_code") or params.get("rcept_no") or "unknown"
-    timestamp_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f") + "Z"
-    unique_suffix = uuid.uuid4().hex[:8]
-    base_name = f"{identifier}_{timestamp_tag}_{unique_suffix}"
-
-    raw_path = directory / f"{base_name}.{extension}"
-    raw_path.write_bytes(content)
-
-    meta_path = directory / f"{base_name}.meta.json"
-    meta_payload = {
-        "request_params": {k: v for k, v in params.items() if k != "crtfc_key"},
-        "fetched_at": datetime.now(timezone.utc).astimezone().isoformat(),
-    }
-    meta_path.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    return raw_path
+class DartResponseError(RuntimeError):
+    """A non-retryable or malformed OpenDART response."""
 
 
-def _request_json_with_retry(url: str, params: dict[str, Any]) -> dict[str, Any]:
-    """JSON 응답 API를 호출한다. 네트워크 오류와 status 020/800은 재시도하고,
-    013(결과 없음)과 000(정상)은 그대로 반환하며, 그 외 status는 즉시 실패로 처리한다."""
-    last_error: Optional[Exception] = None
+class DartTemporaryError(RuntimeError):
+    """A retried transport or temporary OpenDART error."""
 
-    for attempt in range(1, _RETRY_COUNT + 1):
-        try:
-            response = requests.get(url, params=params, timeout=_TIMEOUT_SECONDS)
-            response.raise_for_status()
-            payload = response.json()
-        except (requests.RequestException, ValueError) as exc:
-            last_error = exc
-        else:
-            status = payload.get("status")
-            if status in (_OK_STATUS_CODE, _NO_DATA_STATUS_CODE):
-                return payload
-            if status not in _RETRYABLE_STATUS_CODES:
-                raise DartAPIError(
-                    f"OpenDART API 오류 (status={status}, message={payload.get('message')})"
+
+@dataclass(frozen=True)
+class RawApiResponse:
+    endpoint: str
+    request_params: Mapping[str, str]
+    content: bytes
+    payload: Mapping[str, Any]
+    submission_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RawBinaryResponse:
+    endpoint: str
+    request_params: Mapping[str, str]
+    content: bytes
+    submission_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ArchiveEntry:
+    path: str
+    sha256: str
+    metadata_path: str
+    metadata_sha256: str
+
+
+class DartClient:
+    """Small, injected-session OpenDART adapter used only for fixture capture."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        session: HttpSession,
+        retry_count: int = 3,
+        timeout_seconds: int = 20,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if not api_key:
+            raise ValueError("OpenDART API key is required")
+        if retry_count < 1:
+            raise ValueError("retry_count must be positive")
+        self._api_key = api_key
+        self.session = session
+        self.retry_count = retry_count
+        self.timeout_seconds = timeout_seconds
+        self.sleeper = sleeper
+
+    def fetch_disclosure_pages(
+        self, corp_code: str, start: date, end: date
+    ) -> tuple[RawApiResponse, ...]:
+        page_no = 1
+        pages: list[RawApiResponse] = []
+        expected_total: int | None = None
+        while expected_total is None or page_no <= expected_total:
+            params = {
+                "crtfc_key": self._api_key,
+                "corp_code": corp_code,
+                "bgn_de": start.strftime("%Y%m%d"),
+                "end_de": end.strftime("%Y%m%d"),
+                "last_reprt_at": "N",
+                "page_no": str(page_no),
+                "page_count": "100",
+            }
+            response = self._request_json(LIST_ENDPOINT, params)
+            if response is None:
+                return tuple(pages)
+            payload = response.payload
+            try:
+                total_page = int(payload.get("total_page", "1"))
+            except (TypeError, ValueError):
+                raise DartResponseError("invalid total_page") from None
+            if total_page < 1:
+                raise DartResponseError("invalid total_page")
+            if expected_total is None:
+                expected_total = total_page
+            elif total_page != expected_total:
+                raise DartResponseError("inconsistent total_page")
+            page_rows = _rows(payload)
+            pages.append(
+                RawApiResponse(
+                    endpoint=response.endpoint,
+                    request_params=response.request_params,
+                    content=response.content,
+                    payload=payload,
+                    submission_ids=_submission_ids(page_rows),
                 )
-            last_error = DartAPIError(
-                f"OpenDART 일시 오류 (status={status}, message={payload.get('message')})"
             )
+            page_no += 1
+        return tuple(pages)
 
-        if attempt < _RETRY_COUNT:
-            time.sleep(_RETRY_BACKOFF_SECONDS[attempt - 1])
+    def fetch_disclosures(self, corp_code: str, start: date, end: date) -> list[dict[str, Any]]:
+        pages = self.fetch_disclosure_pages(corp_code, start, end)
+        target_ids = set(target_submission_ids(pages))
+        collected: dict[str, dict[str, Any]] = {}
+        for page in pages:
+            for row in _rows(page.payload):
+                receipt = _receipt_number(row)
+                if receipt not in target_ids:
+                    continue
+                collected.setdefault(receipt, row)
+        return list(collected.values())
 
-    raise DartAPIError(
-        f"OpenDART 요청이 {_RETRY_COUNT}회 재시도 후에도 실패했습니다: {last_error}"
-    ) from last_error
-
-
-def fetch_disclosures(corp_code: str, start_date: str, end_date: str) -> list[dict]:
-    """공시검색 API로 corp_code 하나의 공시 목록을 조회한다 (docs/spec.md 9.1, 13.1).
-
-    last_reprt_at="N"으로 정정보고서를 포함한 제출 전체를 가져온 뒤 rcept_no로 중복을 제거하고,
-    페이지네이션을 끝까지 따라간다.
-    """
-    params: dict[str, Any] = {
-        "crtfc_key": _get_api_key(),
-        "corp_code": corp_code,
-        "bgn_de": start_date,
-        "end_de": end_date,
-        "last_reprt_at": "N",
-        "page_no": 1,
-        "page_count": 100,
-    }
-
-    seen_rcept_no: set[str] = set()
-    disclosures: list[dict] = []
-    page_no = 1
-
-    while True:
-        params["page_no"] = page_no
-        payload = _request_json_with_retry(_DISCLOSURE_LIST_URL, params)
-        _save_raw_response(
-            "disclosures",
-            params,
-            json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
-            extension="json",
+    def fetch_cb_records(
+        self,
+        corp_code: str,
+        first_receipt_start: date,
+        first_receipt_end: date,
+        known_submission_ids: Sequence[str],
+    ) -> RawApiResponse:
+        known = _validated_known_ids(known_submission_ids)
+        if first_receipt_start > first_receipt_end:
+            raise ValueError("first receipt start must not be after end")
+        response = self._request_json(
+            CB_ENDPOINT,
+            {
+                "crtfc_key": self._api_key,
+                "corp_code": corp_code,
+                "bgn_de": first_receipt_start.strftime("%Y%m%d"),
+                "end_de": first_receipt_end.strftime("%Y%m%d"),
+            },
+        )
+        if response is None:
+            raise DartResponseError("structured CB response is missing known submissions")
+        validated_ids = validate_structured_cb_payload(response.payload, known)
+        return RawApiResponse(
+            endpoint=response.endpoint,
+            request_params=response.request_params,
+            content=response.content,
+            payload=response.payload,
+            submission_ids=validated_ids,
         )
 
-        for item in payload.get("list") or []:
-            rcept_no = item.get("rcept_no")
-            if rcept_no in seen_rcept_no:
+    def fetch_document(self, submission_id: str) -> RawBinaryResponse:
+        if not submission_id:
+            raise ValueError("submission_id is required")
+        params = {"crtfc_key": self._api_key, "rcept_no": submission_id}
+        for attempt in range(1, self.retry_count + 1):
+            failed = False
+            try:
+                response = self.session.get(DOCUMENT_ENDPOINT, params=params, timeout=self.timeout_seconds)
+                response.raise_for_status()
+                return RawBinaryResponse(
+                    endpoint=DOCUMENT_ENDPOINT,
+                    request_params=_redacted(params),
+                    content=response.content,
+                    submission_ids=(submission_id,),
+                )
+            except Exception:
+                if attempt == self.retry_count:
+                    failed = True
+            if failed:
+                raise DartTemporaryError("OpenDART document request failed") from None
+            self.sleeper(2 ** (attempt - 1))
+        raise AssertionError("retry loop exhausted")
+
+    def _request_json(self, endpoint: str, params: dict[str, str]) -> RawApiResponse | None:
+        for attempt in range(1, self.retry_count + 1):
+            failed = False
+            parsed: Mapping[str, Any] | None = None
+            try:
+                response = self.session.get(endpoint, params=params, timeout=self.timeout_seconds)
+                response.raise_for_status()
+                candidate = response.json()
+                if not isinstance(candidate, Mapping):
+                    raise ValueError("JSON response is not an object")
+                parsed = candidate
+            except Exception:
+                if attempt == self.retry_count:
+                    failed = True
+            if failed:
+                raise DartTemporaryError("OpenDART request failed") from None
+            if parsed is None:
+                self.sleeper(2 ** (attempt - 1))
                 continue
-            seen_rcept_no.add(rcept_no)
-            disclosures.append(item)
 
-        total_page = payload.get("total_page", 0)
-        if page_no >= total_page:
-            break
-        page_no += 1
-
-    return disclosures
-
-
-def fetch_cb_records(
-    corp_code: str, first_receipt_start: str, first_receipt_end: str
-) -> list[dict]:
-    """전환사채권 발행결정 주요정보 API를 조회한다 (docs/spec.md 9.2).
-
-    bgn_de/end_de는 최초접수일 기준이므로, 신규 정정공시 탐지는 이 함수가 아니라
-    fetch_disclosures에서 시작해야 한다.
-    """
-    params: dict[str, Any] = {
-        "crtfc_key": _get_api_key(),
-        "corp_code": corp_code,
-        "bgn_de": first_receipt_start,
-        "end_de": first_receipt_end,
-    }
-
-    payload = _request_json_with_retry(_CB_ISSUANCE_URL, params)
-    _save_raw_response(
-        "cb_records",
-        params,
-        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
-        extension="json",
-    )
-
-    return payload.get("list") or []
+            status = parsed.get("status")
+            if status == "000":
+                return RawApiResponse(
+                    endpoint=endpoint,
+                    request_params=_redacted(params),
+                    content=response.content,
+                    payload=dict(parsed),
+                    submission_ids=(),
+                )
+            if status in NO_DATA_DART_STATUS:
+                return None
+            if status not in RETRYABLE_DART_STATUS or attempt == self.retry_count:
+                raise DartResponseError("OpenDART returned a non-success status")
+            self.sleeper(2 ** (attempt - 1))
+        raise AssertionError("retry loop exhausted")
 
 
-def fetch_financials(
-    corp_code: str, business_year: str, report_code: str, fs_div: str
-) -> list[dict]:
-    """단일회사 전체 재무제표 API를 조회한다 (docs/spec.md 9.4)."""
-    params: dict[str, Any] = {
-        "crtfc_key": _get_api_key(),
-        "corp_code": corp_code,
-        "bsns_year": business_year,
-        "reprt_code": report_code,
-        "fs_div": fs_div,
-    }
+class FixtureCollector:
+    """Persist response bytes and a validated sidecar without serializing them again."""
 
-    payload = _request_json_with_retry(_FINANCIALS_URL, params)
-    _save_raw_response(
-        "financials",
-        params,
-        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
-        extension="json",
-    )
+    def __init__(
+        self,
+        *,
+        archive_root: Path | None = None,
+        clock: Callable[[], datetime] | None = None,
+        replacer: Callable[[Path, Path], None] | None = None,
+    ) -> None:
+        self.archive_root = archive_root.resolve() if archive_root is not None else None
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.replacer = replacer or (lambda source, target: source.replace(target))
 
-    return payload.get("list") or []
+    def archive_json(self, response: RawApiResponse, destination: Path) -> ArchiveEntry:
+        # Parsing is intentionally retained only as a validation guard; the exact bytes win.
+        if not isinstance(response.payload, Mapping):
+            raise DartResponseError("cannot archive a non-object JSON payload")
+        return self._archive(response.endpoint, response.request_params, response.content, response.submission_ids, destination)
 
+    def archive_bytes(self, response: RawBinaryResponse, destination: Path) -> ArchiveEntry:
+        return self._archive(response.endpoint, response.request_params, response.content, response.submission_ids, destination)
 
-def _read_xml_error_status(content: bytes) -> Optional[str]:
-    """content가 OpenDART 오류 XML이면 status를 반환하고, 정상 바이너리(zip)면 None을 반환한다."""
-    if not content.lstrip()[:1] == b"<":
-        return None
-    try:
-        root = ET.fromstring(content)
-    except ET.ParseError:
-        return None
-    return root.findtext("status")
-
-
-def download_document(rcept_no: str, destination: str) -> str:
-    """공시서류 원본파일 API로 특정 rcept_no의 zip 파일을 destination 디렉터리에 저장한다
-    (docs/spec.md 9.3). 저장된 파일의 경로를 반환한다."""
-    params: dict[str, Any] = {"crtfc_key": _get_api_key(), "rcept_no": rcept_no}
-
-    last_error: Optional[Exception] = None
-    content: Optional[bytes] = None
-
-    for attempt in range(1, _RETRY_COUNT + 1):
+    def _archive(
+        self,
+        endpoint: str,
+        request_params: Mapping[str, str],
+        content: bytes,
+        submission_ids: tuple[str, ...],
+        destination: Path,
+    ) -> ArchiveEntry:
+        self._ensure_within_root(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        metadata_path = destination.with_name(destination.name + ".metadata.json")
+        if destination.exists() or metadata_path.exists():
+            raise FileExistsError(f"archive pair already exists: {destination.name}")
+        digest = hashlib.sha256(content).hexdigest()
+        metadata = {
+            "source": "OpenDART",
+            "endpoint": Path(urlsplit(endpoint).path).name,
+            "request_params_redacted": _redacted(dict(request_params)),
+            "collected_at": self.clock().astimezone(timezone.utc).isoformat(),
+            "source_url": _official_url(endpoint),
+            "submission_ids": list(submission_ids),
+            "sha256": digest,
+        }
+        transaction_id = uuid.uuid4().hex
+        payload_tmp = destination.with_name(f".{destination.name}.{transaction_id}.tmp")
+        metadata_tmp = metadata_path.with_name(f".{metadata_path.name}.{transaction_id}.tmp")
+        payload_promoted = False
         try:
-            response = requests.get(_DOCUMENT_URL, params=params, timeout=_TIMEOUT_SECONDS)
-            response.raise_for_status()
-            candidate = response.content
-        except requests.RequestException as exc:
-            last_error = exc
-        else:
-            error_status = _read_xml_error_status(candidate)
-            if error_status is None:
-                content = candidate
-                break
-            if error_status not in _RETRYABLE_STATUS_CODES:
-                raise DartAPIError(f"공시서류 원본파일 다운로드 실패 (status={error_status})")
-            last_error = DartAPIError(f"공시서류 원본파일 일시 오류 (status={error_status})")
+            payload_tmp.write_bytes(content)
+            metadata_bytes = json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            metadata_tmp.write_bytes(metadata_bytes)
+            if hashlib.sha256(payload_tmp.read_bytes()).hexdigest() != digest:
+                raise DartResponseError("archive checksum validation failed")
+            if json.loads(metadata_tmp.read_text(encoding="utf-8"))["sha256"] != digest:
+                raise DartResponseError("archive metadata validation failed")
+            self.replacer(payload_tmp, destination)
+            payload_promoted = True
+            self.replacer(metadata_tmp, metadata_path)
+        except Exception:
+            if payload_promoted:
+                destination.unlink(missing_ok=True)
+                metadata_path.unlink(missing_ok=True)
+            payload_tmp.unlink(missing_ok=True)
+            metadata_tmp.unlink(missing_ok=True)
+            raise
+        metadata_digest = hashlib.sha256(metadata_path.read_bytes()).hexdigest()
+        return ArchiveEntry(
+            path=self._relative_path(destination),
+            sha256=digest,
+            metadata_path=self._relative_path(metadata_path),
+            metadata_sha256=metadata_digest,
+        )
 
-        if attempt < _RETRY_COUNT:
-            time.sleep(_RETRY_BACKOFF_SECONDS[attempt - 1])
+    @staticmethod
+    def manifest_entries(entries: Sequence[ArchiveEntry]) -> list[dict[str, str]]:
+        files = [
+            item
+            for entry in entries
+            for item in (
+                {"path": entry.path.replace(os.sep, "/"), "sha256": entry.sha256},
+                {
+                    "path": entry.metadata_path.replace(os.sep, "/"),
+                    "sha256": entry.metadata_sha256,
+                },
+            )
+        ]
+        return sorted(files, key=lambda item: item["path"])
 
-    if content is None:
-        raise DartAPIError(
-            f"공시서류 원본파일 요청이 {_RETRY_COUNT}회 재시도 후에도 실패했습니다: {last_error}"
-        ) from last_error
+    def _relative_path(self, path: Path) -> str:
+        if self.archive_root is None:
+            return path.name
+        try:
+            return path.resolve().relative_to(self.archive_root).as_posix()
+        except ValueError as error:
+            raise ValueError("archive destination escapes archive root") from error
 
-    _save_raw_response("documents", params, content, extension="zip")
+    def _ensure_within_root(self, path: Path) -> None:
+        if self.archive_root is None:
+            return
+        try:
+            path.resolve().relative_to(self.archive_root)
+        except ValueError as error:
+            raise ValueError("archive destination escapes archive root") from error
 
-    destination_dir = Path(destination)
-    destination_dir.mkdir(parents=True, exist_ok=True)
-    saved_path = destination_dir / f"{rcept_no}.zip"
-    saved_path.write_bytes(content)
-    return str(saved_path)
+
+def _redacted(params: Mapping[str, str]) -> dict[str, str]:
+    return {key: value for key, value in params.items() if key.lower() not in _SECRET_PARAM_NAMES}
+
+
+def _official_url(endpoint: str) -> str:
+    parts = urlsplit(endpoint)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def _rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_rows = payload.get("list", [])
+    if not isinstance(raw_rows, list):
+        raise DartResponseError("invalid list payload")
+    if not all(isinstance(row, Mapping) for row in raw_rows):
+        raise DartResponseError("invalid disclosure row")
+    return [dict(row) for row in raw_rows]
+
+
+def _receipt_number(row: Mapping[str, Any]) -> str | None:
+    value = row.get("rcept_no")
+    return value if isinstance(value, str) and value else None
+
+
+def _submission_ids(rows: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    return tuple(receipt for row in rows if (receipt := _receipt_number(row)) is not None)
+
+
+def _is_cb_report(value: object) -> bool:
+    return isinstance(value, str) and "전환사채권발행결정" in "".join(value.split())
+
+
+def target_submission_ids(pages: Sequence[RawApiResponse]) -> tuple[str, ...]:
+    """Return target CB receipts discovered by list.json, in first-seen order."""
+    discovered: dict[str, None] = {}
+    for page in pages:
+        for row in _rows(page.payload):
+            receipt = _receipt_number(row)
+            if receipt is not None and _is_cb_report(row.get("report_nm")):
+                discovered.setdefault(receipt, None)
+    return tuple(discovered)
+
+
+def validate_structured_cb_payload(
+    payload: Mapping[str, Any], known_submission_ids: Sequence[str]
+) -> tuple[str, ...]:
+    """Require the range response rows to equal the discovered submission set."""
+    known = _validated_known_ids(known_submission_ids)
+    if payload.get("status") != "000":
+        raise DartResponseError("structured CB response is missing known submissions")
+
+    seen: set[str] = set()
+    for row in _rows(payload):
+        receipt = _receipt_number(row)
+        if receipt is None:
+            raise DartResponseError("structured CB row has no submission ID")
+        if receipt in seen:
+            raise DartResponseError("structured CB response has duplicate submission IDs")
+        seen.add(receipt)
+
+    known_set = set(known)
+    if seen - known_set:
+        raise DartResponseError("structured CB response has unknown submission IDs")
+    if known_set - seen:
+        raise DartResponseError("structured CB response is missing known submissions")
+    return known
+
+
+def _validated_known_ids(submission_ids: Sequence[str]) -> tuple[str, ...]:
+    known = tuple(submission_ids)
+    if not known or any(not value for value in known):
+        raise ValueError("known submission_ids are required")
+    if len(known) != len(set(known)):
+        raise ValueError("duplicate known submission_ids")
+    return known

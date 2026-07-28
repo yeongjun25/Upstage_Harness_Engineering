@@ -1,0 +1,16 @@
+# Synthetic shape example only. Replace receipt IDs and timestamps with
+# human-verified values before building a real Replay case.
+case_id: watchlist-8-cb
+scope: watchlist_8_companies
+watchlist_path: config/watchlist.csv
+history_seed_submission_ids: []
+stages:
+  - name: T1
+    as_of_datetime: "2026-07-01T18:00:00+09:00"
+    visible_submission_ids:
+      - "20260701000001"
+  - name: T2
+    as_of_datetime: "2026-07-10T18:00:00+09:00"
+    visible_submission_ids:
+      - "20260701000001"
+      - "20260710000002"

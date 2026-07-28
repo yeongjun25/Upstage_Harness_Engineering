@@ -1,0 +1,3 @@
+# Replay manifests hash exact bytes; never apply checkout line-ending conversion.
+replay/cases/** -text
+tests/fixtures/replay_loader_case/** -text

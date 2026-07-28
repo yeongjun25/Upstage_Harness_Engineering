@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SignalDART Document Extraction 1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "submission_id", "changed_fields", "collateral_change", "put_option_change", "call_option_change", "extraction_confidence"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "submission_id": {"type": "string", "minLength": 1},
+    "correction_reason": {"type": ["string", "null"]},
+    "changed_fields": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schema_version", "field", "before", "after", "source_page", "source_section"],
+        "properties": {
+          "schema_version": {"const": "1.0"},
+          "field": {"type": "string", "minLength": 1, "pattern": ".*\\S.*"},
+          "before": {},
+          "after": {},
+          "evidence_text": {"type": ["string", "null"], "pattern": ".*\\S.*"},
+          "source_page": {"type": ["integer", "null"], "minimum": 0},
+          "source_section": {"type": ["string", "null"], "pattern": ".*\\S.*"}
+        },
+        "anyOf": [{"properties": {"source_page": {"type": "integer"}}}, {"properties": {"source_section": {"type": "string", "pattern": ".*\\S.*"}}}]
+      }
+    },
+    "collateral_change": {"type": ["boolean", "null"]},
+    "put_option_change": {"type": ["boolean", "null"]},
+    "call_option_change": {"type": ["boolean", "null"]},
+    "extraction_confidence": {"enum": ["high", "medium", "low", null]}
+  }
+}
