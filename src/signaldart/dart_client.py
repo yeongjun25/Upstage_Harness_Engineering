@@ -41,6 +41,9 @@ _RETRY_BACKOFF_SECONDS = (1, 3)  # 짧은 대기, 더 긴 대기 (docs/spec.md 2
 _OK_STATUS_CODE = "000"
 _NO_DATA_STATUS_CODE = "013"  # 공시검색 등 목록 조회에서는 정상적인 "결과 없음"
 _RETRYABLE_STATUS_CODES = {"020", "800"}
+# 2026-07-28 실제 API로 확인: document.xml에서 014는 "파일이 존재하지 않습니다" —
+# 013과 같은 성격의 정상적인 "결과 없음"이며 오류로 취급하면 안 된다.
+_NO_DOCUMENT_STATUS_CODE = "014"
 
 
 class DartConfigError(RuntimeError):
@@ -85,22 +88,29 @@ def _save_raw_response(
     return raw_path
 
 
-def _request_json_with_retry(url: str, params: dict[str, Any]) -> dict[str, Any]:
+def _request_json_with_retry(url: str, params: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
     """JSON 응답 API를 호출한다. 네트워크 오류와 status 020/800은 재시도하고,
-    013(결과 없음)과 000(정상)은 그대로 반환하며, 그 외 status는 즉시 실패로 처리한다."""
+    013(결과 없음)과 000(정상)은 그대로 반환하며, 그 외 status는 즉시 실패로 처리한다.
+
+    원본 bytes와 파싱된 payload를 함께 반환한다 — handoff_exporter.py처럼 원본을 그대로
+    보존해야 하는 호출자를 위한 것이다 (2026-07-28 팀 합의: 새 HTTP 클라이언트를 만들지
+    않고 이 함수를 재사용). 이 함수는 모듈 내부 전용이며, 기존 공개 함수
+    (fetch_disclosures 등)의 반환 타입은 바뀌지 않는다.
+    """
     last_error: Optional[Exception] = None
 
     for attempt in range(1, _RETRY_COUNT + 1):
         try:
             response = requests.get(url, params=params, timeout=_TIMEOUT_SECONDS)
             response.raise_for_status()
+            raw_bytes = response.content
             payload = response.json()
         except (requests.RequestException, ValueError) as exc:
             last_error = exc
         else:
             status = payload.get("status")
             if status in (_OK_STATUS_CODE, _NO_DATA_STATUS_CODE):
-                return payload
+                return raw_bytes, payload
             if status not in _RETRYABLE_STATUS_CODES:
                 raise DartAPIError(
                     f"OpenDART API 오류 (status={status}, message={payload.get('message')})"
@@ -139,7 +149,7 @@ def fetch_disclosures(corp_code: str, start_date: str, end_date: str) -> list[di
 
     while True:
         params["page_no"] = page_no
-        payload = _request_json_with_retry(_DISCLOSURE_LIST_URL, params)
+        _raw_bytes, payload = _request_json_with_retry(_DISCLOSURE_LIST_URL, params)
         _save_raw_response(
             "disclosures",
             params,
@@ -177,7 +187,7 @@ def fetch_cb_records(
         "end_de": first_receipt_end,
     }
 
-    payload = _request_json_with_retry(_CB_ISSUANCE_URL, params)
+    _raw_bytes, payload = _request_json_with_retry(_CB_ISSUANCE_URL, params)
     _save_raw_response(
         "cb_records",
         params,
@@ -200,7 +210,7 @@ def fetch_financials(
         "fs_div": fs_div,
     }
 
-    payload = _request_json_with_retry(_FINANCIALS_URL, params)
+    _raw_bytes, payload = _request_json_with_retry(_FINANCIALS_URL, params)
     _save_raw_response(
         "financials",
         params,
@@ -209,6 +219,69 @@ def fetch_financials(
     )
 
     return payload.get("list") or []
+
+
+# --- 원본 bytes 그대로가 필요한 호출자를 위한 함수 (handoff_exporter.py 전용) ---
+# 2026-07-28 팀 합의: 별도 HTTP 클라이언트를 새로 만들지 않고 이 파일의 재시도·페이지네이션·
+# CFS/OFS 순서·API 키 비노출 로직을 그대로 재사용한다. 위 fetch_* 함수들은 정규화 파이프라인이
+# 쓰는 파싱된 dict를 반환하고, 아래 함수들은 handoff bundle이 요구하는 원본 bytes를 그대로
+# 반환한다. 계산·정규화는 절대 하지 않는다.
+
+
+def fetch_disclosure_pages_raw(corp_code: str, start_date: str, end_date: str) -> list[bytes]:
+    """fetch_disclosures와 동일한 요청·재시도·페이지네이션이지만, 페이지를 병합·중복제거하지
+    않고 원본 응답 bytes를 페이지 순서대로 그대로 반환한다."""
+    params: dict[str, Any] = {
+        "crtfc_key": _get_api_key(),
+        "corp_code": corp_code,
+        "bgn_de": start_date,
+        "end_de": end_date,
+        "last_reprt_at": "N",
+        "page_no": 1,
+        "page_count": 100,
+    }
+
+    raw_pages: list[bytes] = []
+    page_no = 1
+
+    while True:
+        params["page_no"] = page_no
+        raw_bytes, payload = _request_json_with_retry(_DISCLOSURE_LIST_URL, params)
+        raw_pages.append(raw_bytes)
+
+        total_page = payload.get("total_page", 0)
+        if page_no >= total_page:
+            break
+        page_no += 1
+
+    return raw_pages
+
+
+def fetch_cb_records_raw(corp_code: str, first_receipt_start: str, first_receipt_end: str) -> bytes:
+    """fetch_cb_records와 동일한 요청이지만, 파싱하지 않은 원본 응답 bytes를 반환한다."""
+    params: dict[str, Any] = {
+        "crtfc_key": _get_api_key(),
+        "corp_code": corp_code,
+        "bgn_de": first_receipt_start,
+        "end_de": first_receipt_end,
+    }
+    raw_bytes, _payload = _request_json_with_retry(_CB_ISSUANCE_URL, params)
+    return raw_bytes
+
+
+def fetch_financials_raw(
+    corp_code: str, business_year: str, report_code: str, fs_div: str
+) -> bytes:
+    """fetch_financials와 동일한 요청이지만, 파싱하지 않은 원본 응답 bytes를 반환한다."""
+    params: dict[str, Any] = {
+        "crtfc_key": _get_api_key(),
+        "corp_code": corp_code,
+        "bsns_year": business_year,
+        "reprt_code": report_code,
+        "fs_div": fs_div,
+    }
+    raw_bytes, _payload = _request_json_with_retry(_FINANCIALS_URL, params)
+    return raw_bytes
 
 
 def _read_xml_error_status(content: bytes) -> Optional[str]:
@@ -222,9 +295,13 @@ def _read_xml_error_status(content: bytes) -> Optional[str]:
     return root.findtext("status")
 
 
-def download_document(rcept_no: str, destination: str) -> str:
+def download_document(rcept_no: str, destination: str) -> Optional[str]:
     """공시서류 원본파일 API로 특정 rcept_no의 zip 파일을 destination 디렉터리에 저장한다
-    (docs/spec.md 9.3). 저장된 파일의 경로를 반환한다."""
+    (docs/spec.md 9.3). 저장된 파일의 경로를 반환한다.
+
+    해당 rcept_no에 원본파일이 없으면(status 014) None을 반환한다 — 오류가 아니라
+    013과 같은 성격의 정상적인 "결과 없음"이다 (2026-07-28 실제 API로 확인).
+    """
     params: dict[str, Any] = {"crtfc_key": _get_api_key(), "rcept_no": rcept_no}
 
     last_error: Optional[Exception] = None
@@ -242,6 +319,8 @@ def download_document(rcept_no: str, destination: str) -> str:
             if error_status is None:
                 content = candidate
                 break
+            if error_status == _NO_DOCUMENT_STATUS_CODE:
+                return None
             if error_status not in _RETRYABLE_STATUS_CODES:
                 raise DartAPIError(f"공시서류 원본파일 다운로드 실패 (status={error_status})")
             last_error = DartAPIError(f"공시서류 원본파일 일시 오류 (status={error_status})")
