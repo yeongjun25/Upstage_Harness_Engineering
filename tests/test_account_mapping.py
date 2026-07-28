@@ -37,6 +37,25 @@ def row(account_id: str, account_nm: str, **values: object) -> dict[str, object]
     return {"account_id": account_id, "account_nm": account_nm, "currency": "KRW", "fs_div": "CFS", **values}
 
 
+def test_repository_mapping_contains_real_verified_account_ids() -> None:
+    """Removing an API-verified ID must force review instead of silent fallback."""
+    mapping = load_account_mapping(ROOT / "references" / "account-mapping.yaml")
+    expected = {
+        "assets": "ifrs-full_Assets",
+        "liabilities": "ifrs-full_Liabilities",
+        "equity": "ifrs-full_Equity",
+        "operating_cash_flow": "ifrs-full_CashFlowsFromUsedInOperatingActivities",
+    }
+
+    assert {
+        concept: mapping[concept].account_ids
+        for concept in expected
+    } == {
+        concept: [account_id]
+        for concept, account_id in expected.items()
+    }
+
+
 def test_verified_account_id_beats_name_fallback(tmp_path: Path) -> None:
     mapping_path = tmp_path / "mapping.yaml"
     mapping_path.write_text("""assets:\n  verified_account_ids: [verified-assets]\n  fallback_names: [자산총계]\nliabilities:\n  verified_account_ids: []\n  fallback_names: [부채총계]\nequity:\n  verified_account_ids: []\n  fallback_names: [자본총계]\noperating_cash_flow:\n  verified_account_ids: []\n  fallback_names: [영업활동현금흐름]\ncash_and_cash_equivalents:\n  verified_account_ids: []\n  fallback_names: [현금및현금성자산]\n""", encoding="utf-8")
@@ -50,11 +69,30 @@ def test_verified_account_id_beats_name_fallback(tmp_path: Path) -> None:
 
 def test_interim_ocf_uses_cumulative_fields() -> None:
     snapshot = build_financial_snapshot([
-        row("ocf", "영업활동현금흐름", thstrm_amount="-1", frmtrm_amount="-2",
-            thstrm_add_amount="-3500000000", frmtrm_add_amount="-1200000000"),
+        row("ocf", "영업활동현금흐름", thstrm_amount="-3500000000",
+            frmtrm_amount="-2", frmtrm_q_amount="-1200000000"),
     ], chosen(), target(), load_account_mapping(ROOT / "references" / "account-mapping.yaml"))
     assert snapshot.operating_cash_flow_current_cumulative == -3_500_000_000
     assert snapshot.operating_cash_flow_prior_cumulative == -1_200_000_000
+
+
+def test_nonannual_ocf_uses_actual_opendart_fields() -> None:
+    """Real quarterly rows use thstrm_amount and frmtrm_q_amount."""
+    snapshot = build_financial_snapshot([
+        row(
+            "ifrs-full_CashFlowsFromUsedInOperatingActivities",
+            "영업활동현금흐름",
+            thstrm_amount="-10",
+            frmtrm_q_amount="-9",
+        ),
+    ], chosen("11012"), target(), load_account_mapping(ROOT / "references" / "account-mapping.yaml"))
+
+    assert snapshot.operating_cash_flow_current_cumulative == -10
+    assert snapshot.operating_cash_flow_prior_cumulative == -9
+    assert [item.amount_field for item in snapshot.lineage] == [
+        "thstrm_amount",
+        "frmtrm_q_amount",
+    ]
 
 
 def test_ambiguous_name_fallback_is_a_warning_not_a_guess() -> None:
@@ -77,7 +115,7 @@ def test_non_krw_is_not_converted() -> None:
 def test_annual_ocf_uses_non_additive_fields_and_standard_periods() -> None:
     snapshot = build_financial_snapshot([
         row("ocf", "영업활동현금흐름", thstrm_amount="-11", frmtrm_amount="-22",
-            thstrm_add_amount="-1", frmtrm_add_amount="-2"),
+            frmtrm_q_amount="-2"),
     ], chosen("11011"), target(), load_account_mapping(ROOT / "references" / "account-mapping.yaml"))
     assert snapshot.operating_cash_flow_current_cumulative == -11
     assert snapshot.operating_cash_flow_prior_cumulative == -22
@@ -151,7 +189,7 @@ def test_no_candidate_builds_no_snapshot_and_preserves_boundary_warning() -> Non
 def test_interim_balance_prior_is_year_end_while_prior_ocf_is_same_period() -> None:
     snapshot = build_financial_snapshot([
         row("liability", "부채총계", thstrm_amount="100", frmtrm_amount="90"),
-        row("ocf", "영업활동현금흐름", thstrm_add_amount="-10", frmtrm_add_amount="-9"),
+        row("ocf", "영업활동현금흐름", thstrm_amount="-10", frmtrm_q_amount="-9"),
     ], chosen("11012"), target(), load_account_mapping(ROOT / "references" / "account-mapping.yaml"))
     current_balance = next(item for item in snapshot.lineage if item.concept == "liabilities_current")
     prior_balance = next(item for item in snapshot.lineage if item.concept == "liabilities_prior")

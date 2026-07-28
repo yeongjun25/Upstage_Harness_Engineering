@@ -36,6 +36,27 @@ def test_normalize_cb_report_variants(
     assert result.correction_kind is kind
 
 
+@pytest.mark.parametrize(
+    ("raw_name", "correction_kind"),
+    [
+        ("주요사항보고서(전환사채권발행결정)", CorrectionKind.NONE),
+        (
+            "[기재정정]주요사항보고서(전환사채권발행결정)",
+            CorrectionKind.CONTENT,
+        ),
+    ],
+)
+def test_real_opendart_report_envelope_is_recognized(
+    raw_name: str,
+    correction_kind: CorrectionKind,
+) -> None:
+    """Removing exact OpenDART's envelope must not drop a real CB filing."""
+    result = normalize_report_name(raw_name)
+
+    assert result is not None
+    assert result.correction_kind is correction_kind
+
+
 def test_normalize_report_name_rejects_non_cb_without_fuzzy_matching() -> None:
     assert normalize_report_name("유상증자결정") is None
     assert normalize_report_name("전환사채권발행검토") is None

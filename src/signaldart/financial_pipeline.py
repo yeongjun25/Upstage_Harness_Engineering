@@ -270,8 +270,8 @@ def _ocf_fields(report_code: str) -> tuple[tuple[str, str], tuple[str, str]]:
             ("operating_cash_flow_prior_cumulative", "frmtrm_amount"),
         )
     return (
-        ("operating_cash_flow_current_cumulative", "thstrm_add_amount"),
-        ("operating_cash_flow_prior_cumulative", "frmtrm_add_amount"),
+        ("operating_cash_flow_current_cumulative", "thstrm_amount"),
+        ("operating_cash_flow_prior_cumulative", "frmtrm_q_amount"),
     )
 
 

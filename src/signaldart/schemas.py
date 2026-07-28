@@ -55,8 +55,7 @@ FinancialConcept = Literal[
 FinancialAmountField = Literal[
     "thstrm_amount",
     "frmtrm_amount",
-    "thstrm_add_amount",
-    "frmtrm_add_amount",
+    "frmtrm_q_amount",
 ]
 FinancialPeriodRole = Literal["current", "prior"]
 FinancialPeriodType = Literal["instant", "cumulative"]
@@ -628,11 +627,9 @@ class FinancialLineage(StrictModel):
                 )
 
         if cumulative:
-            current_field = (
-                "thstrm_amount" if self.report_code == "11011" else "thstrm_add_amount"
-            )
+            current_field = "thstrm_amount"
             prior_field = (
-                "frmtrm_amount" if self.report_code == "11011" else "frmtrm_add_amount"
+                "frmtrm_amount" if self.report_code == "11011" else "frmtrm_q_amount"
             )
             expected_amount_field = prior_field if prior else current_field
         else:

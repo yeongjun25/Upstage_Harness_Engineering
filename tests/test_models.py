@@ -87,7 +87,9 @@ def _financial_lineage_payload(
         )
     if amount_field is None:
         if cumulative:
-            amount_field = "frmtrm_add_amount" if prior else "thstrm_add_amount"
+            amount_field = "frmtrm_q_amount" if prior and report_code != "11011" else (
+                "frmtrm_amount" if prior else "thstrm_amount"
+            )
         else:
             amount_field = "frmtrm_amount" if prior else "thstrm_amount"
     return {
@@ -856,7 +858,7 @@ def test_financial_lineage_carries_report_period_currency_and_source_location() 
 
 def test_financial_lineage_rejects_wrong_interim_ocf_amount_field() -> None:
     payload = _financial_snapshot_payload()
-    payload["lineage"][1]["amount_field"] = "thstrm_amount"
+    payload["lineage"][1]["amount_field"] = "frmtrm_amount"
     with pytest.raises(ValidationError):
         FinancialSnapshot.model_validate(payload)
 
@@ -875,9 +877,9 @@ def test_financial_lineage_rejects_mismatched_ocf_period_boundaries() -> None:
 @pytest.mark.parametrize(
     ("report_code", "valid_end", "invalid_end", "amount_field"),
     [
-        ("11013", date(2026, 3, 31), date(2026, 6, 30), "thstrm_add_amount"),
-        ("11012", date(2026, 6, 30), date(2026, 3, 31), "thstrm_add_amount"),
-        ("11014", date(2026, 9, 30), date(2026, 6, 30), "thstrm_add_amount"),
+        ("11013", date(2026, 3, 31), date(2026, 6, 30), "thstrm_amount"),
+        ("11012", date(2026, 6, 30), date(2026, 3, 31), "thstrm_amount"),
+        ("11014", date(2026, 9, 30), date(2026, 6, 30), "thstrm_amount"),
         ("11011", date(2026, 12, 31), date(2026, 9, 30), "thstrm_amount"),
     ],
 )

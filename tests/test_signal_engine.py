@@ -57,7 +57,7 @@ def financial_snapshot(**values: int | None) -> FinancialSnapshot:
             concept=concept,
             account_id=f"ifrs-{concept}",
             account_nm=concept,
-            amount_field=("frmtrm_amount" if prior else "thstrm_amount") if not cumulative else ("frmtrm_add_amount" if prior else "thstrm_add_amount"),
+            amount_field=("frmtrm_amount" if prior else "thstrm_amount") if not cumulative else ("frmtrm_q_amount" if prior else "thstrm_amount"),
             raw_value=str(value), normalized_value=value, currency="KRW",
             source_submission_id="20260401000001", source_location=location,
             report_code="11013", fs_div="CFS", period_role="prior" if prior else "current",

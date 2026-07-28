@@ -87,6 +87,9 @@ def normalize_report_name(raw_name: str) -> NormalizedReportName | None:
         if correction_kind is CorrectionKind.NONE:
             return None
         name = name[prefix.end() :].strip()
+    compact_name = re.sub(r"\s+", "", name)
+    if compact_name == f"주요사항보고서({TARGET_COMPACT_NAME})":
+        name = TARGET_COMPACT_NAME
     while name.startswith("(") and name.endswith(")"):
         name = name[1:-1].strip()
     if re.sub(r"\s+", "", name) != TARGET_COMPACT_NAME:
