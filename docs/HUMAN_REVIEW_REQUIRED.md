@@ -7,9 +7,11 @@ secrets in this file or in fixture data.
 
 ## Required inputs and confirmations
 
-- Confirm the actual eight target companies and their unique eight-digit
-  `corp_code` values before creating the fixed watchlist. The current examples
-  are not a verified eight-company list.
+- The provisional eight-company watchlist was fixed in
+  `config/watchlist.csv` on 2026-07-28 from the team-provided list. Before
+  accepting real Replay fixtures, manually confirm every company name,
+  stock code, and eight-digit `corp_code` against the current OpenDART company
+  registry; no live lookup was performed while recording this list.
 - Obtain `OPENDART_API_KEY` through the approved secret/environment mechanism
   for fixture collection only. Replay must continue to run from stored fixtures
   without requiring that key.

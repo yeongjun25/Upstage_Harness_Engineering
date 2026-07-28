@@ -178,7 +178,7 @@ def test_controlled_synthetic_package_passes_every_machine_check(
     ]
 
 
-def test_current_repository_fails_closed_while_real_data_gate_is_pending() -> None:
+def test_current_repository_accepts_watchlist_but_fails_closed_without_fixtures() -> None:
     results = {
         result.name: result
         for result in verify_submission(
@@ -187,7 +187,8 @@ def test_current_repository_fails_closed_while_real_data_gate_is_pending() -> No
         )
     }
 
-    assert not results["exactly_eight_active_companies"].passed
+    assert results["exactly_eight_active_companies"].passed
+    assert results["unique_eight_digit_corp_codes"].passed
     assert not results["fixture_checksums_and_real_submission_ids"].passed
     assert "PENDING" in results["fixture_checksums_and_real_submission_ids"].detail
     assert not results["six_output_schemas"].passed

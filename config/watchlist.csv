@@ -1,0 +1,9 @@
+corp_code,corp_name,stock_code,market,test_role,active,note
+"00126380","삼성전자","005930","KOSPI","control",true,"CB 없음 및 정상 종료 검증"
+"00164779","SK하이닉스","000660","KOSPI","control",true,"안정적 공시·재무 데이터 통제군"
+"00199252","HLB","028300","KOSDAQ","repeat",true,"최근 기간 서로 다른 CB 사건 반복"
+"00453929","메디포스트","078160","KOSDAQ","repeat",true,"다수 CB 사건과 정정의 중복 제거 검증"
+"00101044","에이프로젠바이오로직스","003060","KOSPI","correction",true,"납입일·만기·전환기간 연쇄 변경"
+"00111111","대양금속","009190","KOSPI","correction",true,"자금목적·만기·일정 중요 정정"
+"00961774","유티아이","179900","KOSDAQ","document",true,"Put Option 비정형 일정 변경"
+"00605522","아리바이오홀딩스","290690","KOSDAQ","data_edge",true,"상호 변경 및 다수 정정 사건 연결 예외"
