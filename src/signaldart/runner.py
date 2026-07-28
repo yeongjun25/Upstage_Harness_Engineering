@@ -1873,10 +1873,20 @@ def _company_counts(
     succeeded = partial = failed = 0
     for corp_code in company_universe:
         corp_results = result_by_corp.get(corp_code, [])
-        if corp_code in partial_corps:
-            partial += 1
-        elif corp_code in failed_corps and not corp_results:
+        failed_without_valid_result = (
+            corp_code in failed_corps
+            and (
+                not corp_results
+                or all(
+                    result.data_quality is DataQuality.FAILED
+                    for result in corp_results
+                )
+            )
+        )
+        if failed_without_valid_result:
             failed += 1
+        elif corp_code in partial_corps:
+            partial += 1
         elif corp_code in failed_corps or any(
             result.data_quality is not DataQuality.COMPLETE
             for result in corp_results

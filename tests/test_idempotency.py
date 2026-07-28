@@ -75,6 +75,43 @@ def _loader_with_two_distinct_events(
     )
 
 
+def _loader_with_two_company_events(
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    bundle = _loader_with_two_distinct_events(
+        cases_root,
+        case_id,
+        stage,
+    )
+    if stage != "T2":
+        return bundle
+    latest_disclosure = bundle.disclosures[-1].model_copy(
+        update={
+            "corp_code": "00000002",
+            "corp_name": "Example Two",
+        }
+    )
+    latest_snapshot = bundle.cb_records[-1].model_copy(
+        update={"corp_code": "00000002"},
+    )
+    return ReplayBundle.model_validate(
+        bundle.model_copy(
+            update={
+                "disclosures": (
+                    bundle.disclosures[0],
+                    latest_disclosure,
+                ),
+                "cb_records": (
+                    bundle.cb_records[0],
+                    latest_snapshot,
+                ),
+            }
+        ).model_dump(mode="python")
+    )
+
+
 def test_t1_t2_and_same_t2_rerun_are_idempotent_with_unique_outputs(
     tmp_path: Path,
 ) -> None:
@@ -1302,6 +1339,40 @@ def test_committed_event_analysis_failure_is_reported_as_failed_data(
     assert portfolio.event_count == 2
     assert failed_metric.count == 1
     assert len(failed_metric.event_ids) == 1
+    assert result.companies_partial == 1
+    assert result.companies_failed == 0
+
+
+def test_company_with_only_failed_results_is_counted_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_two_company_events,
+    )
+    run_replay(
+        request(harness, "T2", reset_state=True),
+        harness.dependencies,
+    )
+    real_analyse_event = runner_module._analyse_event
+
+    def fail_first_company(**kwargs: Any) -> Any:
+        if kwargs["event"].corp_code == "00126380":
+            raise RuntimeError("committed company failed")
+        return real_analyse_event(**kwargs)
+
+    monkeypatch.setattr(
+        runner_module,
+        "_analyse_event",
+        fail_first_company,
+    )
+
+    result = run_replay(request(harness, "T2"), harness.dependencies)
+
+    assert result.companies_succeeded == 6
+    assert result.companies_partial == 1
+    assert result.companies_failed == 1
 
 
 def test_all_event_failures_abort_without_advancing_state(
