@@ -1704,10 +1704,6 @@ def _analyse_event(
     watchlist: Sequence[WatchlistEntry],
     account_mapping: Mapping[str, Any],
 ) -> _EventAnalysis:
-    effective_lookback_days = max(
-        1,
-        settings.monitoring.recent_event_lookback_days,
-    )
     selection = select_latest_financial_report(
         bundle.financial_candidates,
         disclosure,
@@ -1727,7 +1723,7 @@ def _analyse_event(
         event=event,
         registry=registry,
         fixture_history=bundle.history_events,
-        lookback_days=effective_lookback_days,
+        lookback_days=settings.monitoring.recent_event_lookback_days,
     )
     corp_name = next(
         (
@@ -1757,7 +1753,9 @@ def _analyse_event(
         financial_snapshot=financial_snapshot,
         recent_event_count=len(recent_events),
         recent_events=recent_events,
-        recent_event_lookback_days=effective_lookback_days,
+        recent_event_lookback_days=(
+            settings.monitoring.recent_event_lookback_days
+        ),
         f1_history_complete=True,
         change_vector=provisional,
         warning_codes=warning_codes,

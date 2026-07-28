@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 import signaldart.runner as runner_module
+from signaldart.config import ConfigError
 from signaldart.output_contracts import OutputValidationError
 from signaldart.replay_loader import load_replay_case
 from signaldart.runner import (
@@ -306,20 +307,13 @@ def test_same_case_concurrent_runs_serialize_before_loading_state(
     assert sorted(result.events_processed for result in results) == [0, 1]
 
 
-def test_cumulative_replay_keeps_old_state_but_reports_only_lookback_events(
+def test_cumulative_replay_keeps_old_state_and_reports_365d_events(
     tmp_path: Path,
 ) -> None:
     harness = make_harness(
         tmp_path,
         replay_loader=_loader_with_two_distinct_events,
     )
-    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
-    payload["monitoring"]["recent_event_lookback_days"] = 5
-    harness.config_path.write_text(
-        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
-
     run_replay(
         request(harness, "T1", reset_state=True),
         harness.dependencies,
@@ -330,20 +324,14 @@ def test_cumulative_replay_keeps_old_state_but_reports_only_lookback_events(
 
     assert second.new_submissions_found == 1
     assert len(registry.events) == 2
-    assert portfolio.query_start_date == date(2026, 7, 6)
-    assert portfolio.event_count == 1
+    assert portfolio.query_start_date == date(2025, 7, 11)
+    assert portfolio.event_count == 2
 
 
-def test_selected_correction_counts_its_pre_window_original_version(
+def test_selected_correction_counts_its_original_version(
     tmp_path: Path,
 ) -> None:
     harness = make_harness(tmp_path)
-    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
-    payload["monitoring"]["recent_event_lookback_days"] = 5
-    harness.config_path.write_text(
-        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
 
     run_replay(
         request(harness, "T2", reset_state=True),
@@ -356,20 +344,13 @@ def test_selected_correction_counts_its_pre_window_original_version(
     assert portfolio.event_count == 1
 
 
-def test_f1_short_lookback_excludes_corrected_current_original(
+def test_f1_fixed_365d_window_counts_corrected_current_original(
     tmp_path: Path,
 ) -> None:
     harness = make_harness(
         tmp_path,
         replay_loader=_loader_with_recent_distinct_history,
     )
-    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
-    payload["monitoring"]["recent_event_lookback_days"] = 5
-    harness.config_path.write_text(
-        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
-
     run_replay(
         request(harness, "T2", reset_state=True),
         harness.dependencies,
@@ -380,24 +361,17 @@ def test_f1_short_lookback_excludes_corrected_current_original(
         for item in harness.reporter.bundles[-1].results[0].signals
         if item.code == "F1"
     )
-    assert signal.value == 1
-    assert signal.evaluation_status == "not_triggered"
+    assert signal.value == 2
+    assert signal.evaluation_status == "triggered"
 
 
-def test_f1_long_lookback_accepts_history_older_than_365_days(
+def test_f1_fixed_365d_window_excludes_older_history(
     tmp_path: Path,
 ) -> None:
     harness = make_harness(
         tmp_path,
         replay_loader=_loader_with_older_history_inside_400_days,
     )
-    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
-    payload["monitoring"]["recent_event_lookback_days"] = 400
-    harness.config_path.write_text(
-        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
-
     result = run_replay(
         request(harness, "T1", reset_state=True),
         harness.dependencies,
@@ -409,33 +383,8 @@ def test_f1_long_lookback_accepts_history_older_than_365_days(
         if item.code == "F1"
     )
     assert result.events_processed == 1
-    assert signal.value == 2
-    assert signal.evaluation_status == "triggered"
-
-
-def test_f1_zero_config_uses_one_day_effective_window(
-    tmp_path: Path,
-) -> None:
-    harness = make_harness(tmp_path)
-    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
-    payload["monitoring"]["recent_event_lookback_days"] = 0
-    harness.config_path.write_text(
-        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
-
-    run_replay(
-        request(harness, "T1", reset_state=True),
-        harness.dependencies,
-    )
-
-    window_evidence = [
-        record
-        for record in harness.reporter.bundles[-1].evidence
-        if record.claim_code == "F1_WINDOW"
-    ]
-    assert len(window_evidence) == 1
-    assert window_evidence[0].normalized_value == 1
+    assert signal.value == 1
+    assert signal.evaluation_status == "not_triggered"
 
 
 def test_pilot_company_count_comes_from_pilot_case_not_watchlist(
@@ -648,22 +597,24 @@ def test_invalid_stage_is_validated_before_destructive_reset(tmp_path: Path) -> 
     assert harness.state_store.load("replay_loader_case") == before
 
 
-def test_lookback_date_overflow_is_rejected_before_destructive_reset(
+@pytest.mark.parametrize("lookback_days", [0, 5, 400, 10**12])
+def test_non_365_lookback_is_rejected_before_destructive_reset(
     tmp_path: Path,
+    lookback_days: int,
 ) -> None:
     harness = make_harness(tmp_path)
     run_replay(request(harness, "T1", reset_state=True), harness.dependencies)
     before = harness.state_store.load("replay_loader_case")
     payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
-    payload["monitoring"]["recent_event_lookback_days"] = 10**12
+    payload["monitoring"]["recent_event_lookback_days"] = lookback_days
     harness.config_path.write_text(
         yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
 
     with pytest.raises(
-        RunnerValidationError,
-        match="recent_event_lookback_days.*date range",
+        ConfigError,
+        match="recent_event_lookback_days",
     ):
         run_replay(
             request(harness, "T1", reset_state=True),
@@ -1792,6 +1743,7 @@ def test_document_ai_null_counterparty_metadata_before_commits_and_reruns(
     )
 
     result = run_replay(request(harness, "T2"), harness.dependencies)
+    correction_bundle = harness.reporter.bundles[-1]
     rerun = run_replay(request(harness, "T2"), harness.dependencies)
 
     _, registry = harness.state_store.load("replay_loader_case")
@@ -1807,6 +1759,12 @@ def test_document_ai_null_counterparty_metadata_before_commits_and_reruns(
         == current.submission_id
     )
     assert current.counterparty_metadata == {"country": "KR"}
+    assert not any(
+        record.claim_code == "F5_DIFF"
+        and record.field_or_account is not None
+        and record.field_or_account.startswith("counterparty_metadata")
+        for record in correction_bundle.evidence
+    )
 
 
 def test_document_ai_collateral_order_clears_transient_prior_raw_values(

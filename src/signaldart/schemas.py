@@ -39,7 +39,6 @@ NonBlankString = Annotated[
     str, StringConstraints(min_length=1, pattern=r".*\S.*", strict=True)
 ]
 NonNegativeInt = Annotated[int, Field(ge=0, strict=True)]
-PositiveInt = Annotated[int, Field(gt=0, strict=True)]
 NonNegativeDecimal = Annotated[Decimal, Field(ge=0)]
 ReportCode = Literal["11011", "11012", "11013", "11014"]
 FinancialStatementDivision = Literal["CFS", "OFS"]
@@ -1061,7 +1060,7 @@ class AnalysisContext(StrictModel):
     financial_snapshot: FinancialSnapshot | None = None
     recent_event_count: NonNegativeInt = 0
     recent_events: list[CBEvent] = Field(default_factory=list)
-    recent_event_lookback_days: PositiveInt = 365
+    recent_event_lookback_days: Literal[365] = 365
     f1_history_complete: bool = False
     change_vector: CorrectionChangeVector | None = None
     warning_codes: list[WarningCode] = Field(default_factory=list)
@@ -1300,7 +1299,7 @@ class AnalysisInputBundle(StrictModel):
     event: CBEvent
     financial_snapshot: FinancialSnapshot | None = None
     recent_events: list[CBEvent] = Field(default_factory=list)
-    recent_event_lookback_days: PositiveInt = 365
+    recent_event_lookback_days: Literal[365] = 365
     f1_history_complete: bool
 
     @model_validator(mode="after")
@@ -1400,7 +1399,7 @@ class MonitoringSettings(StrictModel):
     required_active_company_count: NonNegativeInt
     target_filing_type: Literal["convertible_bond_issuance_decision"]
     target_report_keyword: Literal["전환사채권발행결정"]
-    recent_event_lookback_days: NonNegativeInt
+    recent_event_lookback_days: Literal[365]
     correction_candidate_lookback_days: NonNegativeInt
 
 

@@ -106,6 +106,16 @@ _PORTFOLIO_SUMMARY_FIELDS = (
     "events_with_correction",
     "compound_change_event_count",
 )
+_PORTFOLIO_SUBMISSION_CLAIMS = frozenset(
+    {
+        "PORTFOLIO_SUBMISSION",
+        "PORTFOLIO_CORRECTION_SUBMISSION",
+    }
+)
+_F1_EVIDENCE_CLAIMS = frozenset(
+    {"F1_WINDOW", "F1_EVENT", "F1_COUNT"}
+)
+_F1_FORMULA = "count(distinct original event_id)"
 
 
 class OutputContractError(ValueError):
@@ -366,11 +376,7 @@ def _is_submission_metric_evidence(record: Any) -> bool:
     return (
         record.corp_code is not None
         and record.evidence_phase == "source"
-        and record.claim_code
-        in {
-            "PORTFOLIO_SUBMISSION",
-            "PORTFOLIO_CORRECTION_SUBMISSION",
-        }
+        and record.claim_code in _PORTFOLIO_SUBMISSION_CLAIMS
         and record.submission_id is not None
         and record.source_type == "disclosure_registry"
         and record.source_submission_id == record.submission_id
@@ -388,9 +394,12 @@ def _is_submission_metric_evidence(record: Any) -> bool:
 
 def _looks_like_submission_metric_evidence(record: Any) -> bool:
     return (
-        record.evidence_phase == "source"
-        and record.source_type == "disclosure_registry"
-        and record.field_or_account == "submission_id"
+        record.claim_code in _PORTFOLIO_SUBMISSION_CLAIMS
+        or (
+            record.evidence_phase == "source"
+            and record.source_type == "disclosure_registry"
+            and record.field_or_account == "submission_id"
+        )
     )
 
 
@@ -410,6 +419,195 @@ def _allowed_submission_metric_codes(record: Any) -> set[str]:
     if record.claim_code == "PORTFOLIO_CORRECTION_SUBMISSION":
         allowed.add("correction_submission_count")
     return allowed
+
+
+def _validate_result_f1(
+    result: Any,
+    evidence_by_id: dict[str, Any],
+) -> tuple[set[str], set[str], set[str]]:
+    f1_signals = [
+        signal for signal in result.signals if signal.code == "F1"
+    ]
+    if len(f1_signals) != 1:
+        raise OutputValidationError(
+            f"result {result.event_id} must contain exactly one F1 signal"
+        )
+    signal = f1_signals[0]
+    if signal.evaluation_status is EvaluationStatus.NOT_EVALUATED:
+        if (
+            signal.value is not None
+            or signal.evidence_ids
+            or result.cb_events_365d is not None
+            or (
+                signal.threshold is not None
+                and signal.threshold != 2
+            )
+            or signal.formula not in {None, _F1_FORMULA}
+        ):
+            raise OutputValidationError(
+                f"result {result.event_id} unevaluated F1 has public values "
+                "or evidence"
+            )
+        return set(), set(), set()
+    if signal.evaluation_status not in {
+        EvaluationStatus.TRIGGERED,
+        EvaluationStatus.NOT_TRIGGERED,
+    }:
+        raise OutputValidationError(
+            f"result {result.event_id} F1 has an invalid evaluation status"
+        )
+    if len(signal.evidence_ids) != 1:
+        raise OutputValidationError(
+            f"result {result.event_id} evaluated F1 requires one count "
+            "evidence record"
+        )
+
+    count_record = evidence_by_id[signal.evidence_ids[0]]
+    if (
+        count_record.claim_code != "F1_COUNT"
+        or count_record.evidence_phase != "calculation"
+        or count_record.source_type != "deterministic_rule"
+        or count_record.corp_code != result.corp_code
+        or count_record.event_id != result.event_id
+        or count_record.submission_id != result.latest_submission_id
+        or count_record.source_submission_id
+        != result.latest_submission_id
+        or count_record.field_or_account != "recent_event_count"
+        or count_record.raw_value is not None
+        or count_record.normalized_value is not None
+        or count_record.unit is not None
+        or count_record.formula != _F1_FORMULA
+        or isinstance(count_record.result, bool)
+        or not isinstance(count_record.result, int)
+        or count_record.result < 0
+        or count_record.source_location is not None
+        or count_record.confidence is not None
+    ):
+        raise OutputValidationError(
+            f"result {result.event_id} has malformed F1_COUNT evidence"
+        )
+
+    parents = [
+        evidence_by_id[evidence_id]
+        for evidence_id in count_record.parent_evidence_ids
+    ]
+    windows = [
+        record for record in parents if record.claim_code == "F1_WINDOW"
+    ]
+    events = [
+        record for record in parents if record.claim_code == "F1_EVENT"
+    ]
+    if (
+        len(windows) != 1
+        or len(parents) != len(windows) + len(events)
+    ):
+        raise OutputValidationError(
+            f"result {result.event_id} F1_COUNT parents are incomplete"
+        )
+
+    window = windows[0]
+    if (
+        window.evidence_phase != "source"
+        or window.source_type != "monitoring_config"
+        or window.corp_code != result.corp_code
+        or window.event_id != result.event_id
+        or window.submission_id != result.latest_submission_id
+        or window.source_submission_id != result.latest_submission_id
+        or window.field_or_account != "recent_event_lookback_days"
+        or window.raw_value is not None
+        or window.normalized_value != 365
+        or isinstance(window.normalized_value, bool)
+        or window.unit != "days"
+        or window.formula is not None
+        or window.result is not None
+        or window.source_location is not None
+        or window.confidence is not None
+        or window.parent_evidence_ids
+    ):
+        raise OutputValidationError(
+            f"result {result.event_id} has malformed F1_WINDOW evidence"
+        )
+
+    window_start = date.fromordinal(
+        max(
+            date.min.toordinal(),
+            result.filing_date.toordinal() - 364,
+        )
+    )
+    event_ids: set[str] = set()
+    for event_record in events:
+        if (
+            event_record.evidence_phase != "source"
+            or event_record.source_type != "event_registry"
+            or event_record.corp_code != result.corp_code
+            or event_record.event_id is None
+            or event_record.submission_id is None
+            or event_record.source_submission_id
+            != event_record.submission_id
+            or event_record.field_or_account != "original_receipt_date"
+            or event_record.raw_value is not None
+            or type(event_record.normalized_value) is not date
+            or not (
+                window_start
+                <= event_record.normalized_value
+                <= result.filing_date
+            )
+            or event_record.unit != "date"
+            or event_record.formula is not None
+            or event_record.result is not None
+            or event_record.source_location is not None
+            or event_record.confidence is not None
+            or event_record.parent_evidence_ids
+            or event_record.event_id in event_ids
+        ):
+            raise OutputValidationError(
+                f"result {result.event_id} has malformed F1_EVENT evidence"
+            )
+        event_ids.add(event_record.event_id)
+
+    eligible_event_evidence_ids = {
+        record.evidence_id
+        for record in evidence_by_id.values()
+        if (
+            record.claim_code == "F1_EVENT"
+            and record.corp_code == result.corp_code
+            and type(record.normalized_value) is date
+            and window_start
+            <= record.normalized_value
+            <= result.filing_date
+        )
+    }
+    event_evidence_ids = {record.evidence_id for record in events}
+    count = len(event_ids)
+    expected_status = (
+        EvaluationStatus.TRIGGERED
+        if count >= 2
+        else EvaluationStatus.NOT_TRIGGERED
+    )
+    if (
+        event_evidence_ids != eligible_event_evidence_ids
+        or count_record.result != count
+        or isinstance(signal.value, bool)
+        or not isinstance(signal.value, int)
+        or signal.value != count
+        or isinstance(signal.threshold, bool)
+        or not isinstance(signal.threshold, int)
+        or signal.threshold != 2
+        or signal.formula != _F1_FORMULA
+        or signal.evaluation_status is not expected_status
+        or isinstance(result.cb_events_365d, bool)
+        or not isinstance(result.cb_events_365d, int)
+        or result.cb_events_365d != count
+    ):
+        raise OutputValidationError(
+            f"result {result.event_id} F1 count, status, or public value "
+            "does not match its 365-day evidence"
+        )
+    return (
+        {count_record.evidence_id},
+        {window.evidence_id},
+        event_evidence_ids,
+    )
 
 
 def _require_owned_references(
@@ -489,6 +687,9 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
     result_event_ids = [result.event_id for result in bundle.results]
     if len(result_event_ids) != len(set(result_event_ids)):
         raise OutputValidationError("duplicate event_id in analysis results")
+    used_f1_count_ids: set[str] = set()
+    used_f1_window_ids: set[str] = set()
+    used_f1_event_ids: set[str] = set()
     for result in bundle.results:
         if result.scope is not context.scope:
             raise OutputValidationError(
@@ -536,6 +737,24 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                 event_id=result.event_id,
                 corp_code=result.corp_code,
             )
+        f1_count_ids, f1_window_ids, f1_event_ids = (
+            _validate_result_f1(result, evidence_by_id)
+        )
+        used_f1_count_ids.update(f1_count_ids)
+        used_f1_window_ids.update(f1_window_ids)
+        used_f1_event_ids.update(f1_event_ids)
+
+    expected_f1_evidence_ids = {
+        record.evidence_id
+        for record in bundle.evidence
+        if record.claim_code in _F1_EVIDENCE_CLAIMS
+    }
+    if expected_f1_evidence_ids != (
+        used_f1_count_ids | used_f1_window_ids | used_f1_event_ids
+    ):
+        raise OutputValidationError(
+            "F1 evidence must be fully consumed by validated result chains"
+        )
 
     result_event_corps = {result.event_id: result.corp_code for result in bundle.results}
     for event_id, corp_code in evidence_event_corps.items():
@@ -768,6 +987,47 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
             if record.claim_code
             == "PORTFOLIO_CORRECTION_SUBMISSION"
         }
+        if analysis.scope is context.scope:
+            for result in bundle.results:
+                event_submission_records = [
+                    record
+                    for record in submissions.values()
+                    if record.event_id == result.event_id
+                ]
+                original_records = [
+                    record
+                    for record in event_submission_records
+                    if record.claim_code == "PORTFOLIO_SUBMISSION"
+                ]
+                correction_records_for_event = [
+                    record
+                    for record in event_submission_records
+                    if record.claim_code
+                    == "PORTFOLIO_CORRECTION_SUBMISSION"
+                ]
+                latest_record = submissions.get(
+                    result.latest_submission_id
+                )
+                expected_latest_claim = (
+                    "PORTFOLIO_CORRECTION_SUBMISSION"
+                    if result.correction_count
+                    else "PORTFOLIO_SUBMISSION"
+                )
+                if (
+                    len(event_submission_records)
+                    != result.correction_count + 1
+                    or len(original_records) != 1
+                    or len(correction_records_for_event)
+                    != result.correction_count
+                    or latest_record is None
+                    or latest_record.event_id != result.event_id
+                    or latest_record.claim_code != expected_latest_claim
+                ):
+                    raise OutputValidationError(
+                        f"portfolio analysis {analysis.scope.value} has "
+                        "malformed portfolio submission provenance for "
+                        f"result {result.event_id}"
+                    )
         correction_records = submission_records(correction_metric)
         overcount_records = submission_records(overcount_metric)
         corrected_event_ids = {

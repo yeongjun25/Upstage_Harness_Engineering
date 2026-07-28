@@ -348,7 +348,7 @@ def _f1_complete(records: list[EvidenceRecord]) -> bool:
         len(windows) != 1
         or isinstance(windows[0].normalized_value, bool)
         or not isinstance(windows[0].normalized_value, int)
-        or windows[0].normalized_value < 1
+        or windows[0].normalized_value != 365
     ):
         return False
     records_by_id = {record.evidence_id: record for record in records}

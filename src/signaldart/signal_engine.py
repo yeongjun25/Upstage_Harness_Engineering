@@ -66,6 +66,10 @@ def _is_comparable(snapshot: CBSubmissionSnapshot, path: str) -> bool:
         snapshot.field_presence.get(path, False)
         and path not in {conflict.field_path for conflict in snapshot.conflicts}
         and _value(snapshot, path) is not None
+        and not (
+            path in snapshot.raw_values
+            and snapshot.raw_values[path] is None
+        )
     )
 
 

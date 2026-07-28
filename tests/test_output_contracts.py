@@ -47,6 +47,8 @@ STAGE = "T2"
 EVENT_ID = "CB-00126380-20260710-1"
 SUBMISSION_ID = "20260710000002"
 ORIGINAL_SUBMISSION_ID = "20260701000001"
+HISTORY_EVENT_ID = "CB-00126380-20260620-1"
+HISTORY_SUBMISSION_ID = "20260620000003"
 
 REQUIRED_METRIC_CODES = (
     "submission_count",
@@ -139,6 +141,71 @@ def portfolio_submission_evidence(
     )
 
 
+def f1_window_evidence() -> EvidenceRecord:
+    return EvidenceRecord(
+        evidence_id="EV-F1-WINDOW",
+        run_id=RUN_ID,
+        corp_code="00126380",
+        event_id=EVENT_ID,
+        submission_id=SUBMISSION_ID,
+        claim_code="F1_WINDOW",
+        stage=STAGE,
+        evidence_phase="source",
+        source_type="monitoring_config",
+        source_submission_id=SUBMISSION_ID,
+        field_or_account="recent_event_lookback_days",
+        normalized_value=365,
+        unit="days",
+    )
+
+
+def f1_event_evidence(
+    evidence_id: str,
+    *,
+    event_id: str,
+    submission_id: str,
+    original_receipt_date: date,
+) -> EvidenceRecord:
+    return EvidenceRecord(
+        evidence_id=evidence_id,
+        run_id=RUN_ID,
+        corp_code="00126380",
+        event_id=event_id,
+        submission_id=submission_id,
+        claim_code="F1_EVENT",
+        stage=STAGE,
+        evidence_phase="source",
+        source_type="event_registry",
+        source_submission_id=submission_id,
+        field_or_account="original_receipt_date",
+        normalized_value=original_receipt_date,
+        unit="date",
+    )
+
+
+def f1_count_evidence() -> EvidenceRecord:
+    return EvidenceRecord(
+        evidence_id="EV-F1-COUNT",
+        run_id=RUN_ID,
+        corp_code="00126380",
+        event_id=EVENT_ID,
+        submission_id=SUBMISSION_ID,
+        claim_code="F1_COUNT",
+        stage=STAGE,
+        evidence_phase="calculation",
+        source_type="deterministic_rule",
+        source_submission_id=SUBMISSION_ID,
+        field_or_account="recent_event_count",
+        formula="count(distinct original event_id)",
+        result=2,
+        parent_evidence_ids=[
+            "EV-F1-CURRENT",
+            "EV-F1-HISTORY",
+            "EV-F1-WINDOW",
+        ],
+    )
+
+
 def reporting_bundle_factory(
     *,
     extra_sentence: str | None = None,
@@ -154,6 +221,19 @@ def reporting_bundle_factory(
             "EV-SUBMISSION",
             claim_code="LATEST_SUBMISSION",
             normalized_value=SUBMISSION_ID,
+        ),
+        f1_window_evidence(),
+        f1_event_evidence(
+            "EV-F1-CURRENT",
+            event_id=EVENT_ID,
+            submission_id=ORIGINAL_SUBMISSION_ID,
+            original_receipt_date=date(2026, 7, 1),
+        ),
+        f1_event_evidence(
+            "EV-F1-HISTORY",
+            event_id=HISTORY_EVENT_ID,
+            submission_id=HISTORY_SUBMISSION_ID,
+            original_receipt_date=date(2026, 6, 20),
         ),
         evidence_record(
             "EV-FILING-DATE",
@@ -176,12 +256,7 @@ def reporting_bundle_factory(
             result=Decimal("15.0"),
             parent_evidence_ids=["EV-AMOUNT", "EV-ASSETS"],
         ),
-        evidence_record(
-            "EV-F1-COUNT",
-            claim_code="F1_COUNT",
-            result=2,
-            parent_evidence_ids=["EV-SUBMISSION"],
-        ),
+        f1_count_evidence(),
         evidence_record(
             "EV-CORRECTION-COUNT",
             claim_code="CORRECTION_COUNT",
@@ -210,6 +285,8 @@ def reporting_bundle_factory(
             code="F1",
             evaluation_status=EvaluationStatus.TRIGGERED,
             value=2,
+            threshold=2,
+            formula="count(distinct original event_id)",
             evidence_ids=["EV-F1-COUNT"],
         ),
         SignalEvaluation(
@@ -435,6 +512,63 @@ def reporting_bundle_factory(
     )
 
 
+def replace_evidence(
+    bundle: ReportingBundle,
+    evidence_id: str,
+    **updates: object,
+) -> ReportingBundle:
+    return bundle.model_copy(
+        update={
+            "evidence": [
+                record.model_copy(update=updates)
+                if record.evidence_id == evidence_id
+                else record
+                for record in bundle.evidence
+            ]
+        }
+    )
+
+
+def rewrite_correction_metrics(
+    bundle: ReportingBundle,
+    *,
+    correction_count: int,
+    correction_event_ids: list[str],
+    correction_evidence_ids: list[str],
+    events_with_correction: int,
+) -> ReportingBundle:
+    analysis = bundle.portfolio_analyses[0]
+    metrics = []
+    for metric in analysis.metrics:
+        if metric.metric_code == "correction_submission_count":
+            metric = metric.model_copy(
+                update={
+                    "count": correction_count,
+                    "event_ids": correction_event_ids,
+                    "evidence_ids": correction_evidence_ids,
+                }
+            )
+        elif metric.metric_code == "events_with_correction":
+            metric = metric.model_copy(
+                update={
+                    "count": events_with_correction,
+                    "event_ids": correction_event_ids,
+                    "evidence_ids": [],
+                }
+            )
+        metrics.append(metric)
+    rewritten = analysis.model_copy(
+        update={
+            "correction_submission_count": correction_count,
+            "events_with_correction": events_with_correction,
+            "metrics": metrics,
+        }
+    )
+    return bundle.model_copy(
+        update={"portfolio_analyses": [rewritten]}
+    )
+
+
 def test_header_contracts_and_required_files_are_exact() -> None:
     assert OUTPUT_FILENAMES == (
         "daily_review.md",
@@ -495,6 +629,115 @@ def test_header_contracts_and_required_files_are_exact() -> None:
         "confidence",
         "parent_evidence_ids",
     )
+
+
+@pytest.mark.parametrize(
+    ("evidence_id", "updates"),
+    [
+        ("EV-F1-WINDOW", {"normalized_value": 400}),
+        (
+            "EV-F1-HISTORY",
+            {"normalized_value": date(2020, 1, 1)},
+        ),
+    ],
+)
+def test_f1_window_and_event_dates_are_revalidated_at_output(
+    evidence_id: str,
+    updates: dict[str, object],
+) -> None:
+    bundle = reporting_bundle_factory()
+
+    with pytest.raises(OutputValidationError, match="F1"):
+        validate_reporting_bundle(
+            replace_evidence(bundle, evidence_id, **updates)
+        )
+
+
+def test_f1_count_signal_status_and_public_value_are_recomputed() -> None:
+    bundle = replace_evidence(
+        reporting_bundle_factory(),
+        "EV-F1-COUNT",
+        result=99,
+    )
+    result = bundle.results[0]
+    signals = [
+        signal.model_copy(
+            update={
+                "value": 99,
+                "evaluation_status": EvaluationStatus.TRIGGERED,
+            }
+        )
+        if signal.code == "F1"
+        else signal
+        for signal in result.signals
+    ]
+    forged = result.model_copy(
+        update={"signals": signals, "cb_events_365d": 99}
+    )
+
+    with pytest.raises(OutputValidationError, match="F1"):
+        validate_reporting_bundle(
+            bundle.model_copy(update={"results": [forged]})
+        )
+
+
+def test_f1_count_cannot_omit_an_in_window_event_source() -> None:
+    bundle = replace_evidence(
+        reporting_bundle_factory(),
+        "EV-F1-COUNT",
+        result=1,
+        parent_evidence_ids=[
+            "EV-F1-CURRENT",
+            "EV-F1-WINDOW",
+        ],
+    )
+    result = bundle.results[0]
+    signals = [
+        signal.model_copy(
+            update={
+                "value": 1,
+                "evaluation_status": EvaluationStatus.NOT_TRIGGERED,
+            }
+        )
+        if signal.code == "F1"
+        else signal
+        for signal in result.signals
+    ]
+    forged = result.model_copy(
+        update={"signals": signals, "cb_events_365d": 1}
+    )
+
+    with pytest.raises(OutputValidationError, match="F1"):
+        validate_reporting_bundle(
+            bundle.model_copy(update={"results": [forged]})
+        )
+
+
+def test_f1_threshold_and_status_must_match_fixed_rule() -> None:
+    bundle = reporting_bundle_factory()
+    result = bundle.results[0]
+    signals = [
+        signal.model_copy(
+            update={
+                "threshold": 3,
+                "evaluation_status": EvaluationStatus.NOT_TRIGGERED,
+            }
+        )
+        if signal.code == "F1"
+        else signal
+        for signal in result.signals
+    ]
+
+    with pytest.raises(OutputValidationError, match="F1"):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "results": [
+                        result.model_copy(update={"signals": signals})
+                    ]
+                }
+            )
+        )
 
 
 def test_safe_run_id_accepts_the_runner_timezone_form() -> None:
@@ -840,10 +1083,29 @@ def test_portfolio_submission_counts_are_recomputed_from_evidence() -> None:
         )
 
 
-def test_malformed_submission_source_cannot_enable_consistent_undercount() -> None:
+@pytest.mark.parametrize(
+    "malformed_update",
+    [
+        {"claim_code": "GENERIC_SOURCE"},
+        {"source_type": "cb_snapshot"},
+        {"field_or_account": "other"},
+        {
+            "source_type": "cb_snapshot",
+            "field_or_account": "other",
+        },
+        {
+            "claim_code": "GENERIC_SOURCE",
+            "source_type": "cb_snapshot",
+            "field_or_account": "other",
+        },
+    ],
+)
+def test_malformed_submission_source_cannot_enable_consistent_undercount(
+    malformed_update: dict[str, str],
+) -> None:
     bundle = reporting_bundle_factory()
     evidence = [
-        record.model_copy(update={"claim_code": "GENERIC_SOURCE"})
+        record.model_copy(update=malformed_update)
         if record.evidence_id == "EV-PORTFOLIO-CORRECTION"
         else record
         for record in bundle.evidence
@@ -905,6 +1167,48 @@ def test_malformed_submission_source_cannot_enable_consistent_undercount() -> No
                 }
             )
         )
+
+
+def test_correction_submission_cannot_be_reclassified_as_original() -> None:
+    bundle = replace_evidence(
+        reporting_bundle_factory(),
+        "EV-PORTFOLIO-CORRECTION",
+        claim_code="PORTFOLIO_SUBMISSION",
+    )
+    forged = rewrite_correction_metrics(
+        bundle,
+        correction_count=0,
+        correction_event_ids=[],
+        correction_evidence_ids=[],
+        events_with_correction=0,
+    )
+
+    with pytest.raises(
+        OutputValidationError,
+        match="malformed portfolio submission provenance",
+    ):
+        validate_reporting_bundle(forged)
+
+
+def test_current_correction_submission_cannot_detach_from_its_event() -> None:
+    bundle = replace_evidence(
+        reporting_bundle_factory(),
+        "EV-PORTFOLIO-CORRECTION",
+        event_id=None,
+    )
+    forged = rewrite_correction_metrics(
+        bundle,
+        correction_count=1,
+        correction_event_ids=[],
+        correction_evidence_ids=["EV-PORTFOLIO-CORRECTION"],
+        events_with_correction=0,
+    )
+
+    with pytest.raises(
+        OutputValidationError,
+        match="malformed portfolio submission provenance",
+    ):
+        validate_reporting_bundle(forged)
 
 
 def test_portfolio_company_count_bounds_eventless_submission_scope() -> None:

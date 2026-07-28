@@ -306,6 +306,34 @@ def test_counterparty_metadata_is_recorded_but_does_not_activate_dimension_or_f5
     assert vector.changed_dimension_count == 0
 
 
+def test_known_null_counterparty_metadata_is_incomplete_not_a_change() -> None:
+    previous_payload = snapshot_factory("20260710000001").model_dump()
+    previous_payload["counterparty_metadata"] = {}
+    previous_payload["field_presence"]["counterparty_metadata"] = True
+    previous_payload["raw_values"]["counterparty_metadata"] = None
+    previous_payload["sources"]["counterparty_metadata"] = SourceLocation(
+        source_type="document_ai",
+        source_submission_id="20260710000002",
+        source_path="document.changed_fields.counterparty_metadata.before",
+    ).model_dump()
+    previous = CBSubmissionSnapshot.model_validate(previous_payload)
+    current = with_values(
+        snapshot_factory("20260710000002"),
+        {"counterparty_metadata": {"country": "KR"}},
+    )
+
+    vector = vector_for(previous, current)
+
+    assert not any(
+        item.field.startswith("counterparty_metadata")
+        for item in vector.changes
+    )
+    assert vector.incomplete_comparison_fields == [
+        "counterparty_metadata"
+    ]
+    assert vector.counterparty_metadata_changed is False
+
+
 def test_collateral_change_reason_is_reported_but_not_material() -> None:
     previous = snapshot_factory("20260710000001")
     current = snapshot_factory("20260710000002")
