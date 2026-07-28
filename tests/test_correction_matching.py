@@ -7,6 +7,7 @@ import pytest
 from signaldart.event_registry import (
     DeterministicIdCollision,
     create_event,
+    match_linked_correction,
     match_or_create_event,
 )
 from signaldart.schemas import CorrectionKind, DisclosureSummary, EventRegistry, WarningCode
@@ -62,6 +63,80 @@ def test_exact_stable_keys_link_a_correction_to_its_unique_existing_event() -> N
         "20260701000001",
         "20260710000002",
     )
+
+
+def test_document_link_matches_exact_original_even_when_board_date_changed() -> None:
+    event = _original_event()
+    correction = snapshot_factory(
+        "20260710000002",
+        receipt_date=date(2026, 7, 10),
+    ).model_copy(update={"board_decision_date": date(2026, 7, 8)})
+
+    result = match_linked_correction(
+        _disclosure(
+            correction.submission_id,
+            receipt_date=correction.receipt_date,
+            correction=True,
+        ),
+        correction,
+        EventRegistry(events=[event]),
+        event.original_submission_id,
+    )
+
+    assert result.matched is True
+    assert result.event is not None
+    assert result.event.original_submission_id == event.original_submission_id
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing", "original_report", "cross_corp", "nonchronological"],
+)
+def test_linked_correction_rejects_invalid_provenance(mutation: str) -> None:
+    event = _original_event()
+    correction = snapshot_factory(
+        "20260710000002",
+        receipt_date=date(2026, 7, 10),
+    )
+    disclosure = _disclosure(
+        correction.submission_id,
+        receipt_date=correction.receipt_date,
+        correction=True,
+    )
+    original_id = event.original_submission_id
+    if mutation == "missing":
+        original_id = "20260101000001"
+    elif mutation == "original_report":
+        disclosure = _disclosure(
+            correction.submission_id,
+            receipt_date=correction.receipt_date,
+            correction=False,
+        )
+    elif mutation == "cross_corp":
+        correction = correction.model_copy(update={"corp_code": "00999999"})
+        disclosure = _disclosure(
+            correction.submission_id,
+            receipt_date=correction.receipt_date,
+            correction=True,
+            corp_code="00999999",
+        )
+    else:
+        correction = correction.model_copy(
+            update={"receipt_date": date(2026, 6, 30)}
+        )
+        disclosure = _disclosure(
+            correction.submission_id,
+            receipt_date=correction.receipt_date,
+            correction=True,
+        )
+
+    with pytest.raises(ValueError):
+        match_linked_correction(
+            disclosure,
+            correction,
+            EventRegistry(events=[event]),
+            original_id,
+        )
 
 
 def test_one_shared_stable_key_is_enough_when_all_other_keys_are_missing() -> None:

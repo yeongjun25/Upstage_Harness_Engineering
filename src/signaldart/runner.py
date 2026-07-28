@@ -20,7 +20,10 @@ from pydantic import ValidationError
 from signaldart.ai_cache import ValidatedJsonCache
 from signaldart.config import load_settings_bytes, load_watchlist_bytes
 from signaldart.document_ai import extract_with_cache as extract_document_with_cache
-from signaldart.event_registry import match_or_create_event
+from signaldart.event_registry import (
+    match_linked_correction,
+    match_or_create_event,
+)
 from signaldart.evidence import EvidenceBuilder, build_source_evidence_builder
 from signaldart.financial_pipeline import (
     build_financial_snapshot,
@@ -112,6 +115,10 @@ class StageOrderError(RunnerValidationError):
 
 class RunnerExecutionError(RunnerError):
     """A non-isolated execution failure aborted the run."""
+
+
+class _DocumentBackedInputError(RunnerExecutionError):
+    """A declared sparse input could not be source-backed before matching."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,18 +307,24 @@ def _run_replay_locked(
             snapshot,
             working_registry,
             failed_predecessors,
+            bundle=bundle,
         ):
             failures.append(
                 _Failure(
                     submission_id=submission_id,
                     corp_code=disclosure.corp_code,
                     pipeline_step="dependency_resolution",
-                    error=RunnerExecutionError(
+                    error=_DocumentBackedInputError(
                         "submission deferred after a same-event predecessor failed"
                     ),
                 )
             )
             failed_predecessors.append((disclosure, snapshot))
+            run_warnings.append(
+                WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE
+            )
+            document_fallback_count += 1
+            partial_corps.add(disclosure.corp_code)
             continue
         try:
             outcome = _process_new_submission(
@@ -338,6 +351,12 @@ def _run_replay_locked(
                     error=exc,
                 )
             )
+            if isinstance(exc, _DocumentBackedInputError):
+                run_warnings.append(
+                    WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE
+                )
+                document_fallback_count += 1
+                partial_corps.add(disclosure.corp_code)
             failed_predecessors.append((disclosure, snapshot))
             continue
         working_registry = outcome.registry
@@ -437,7 +456,10 @@ def _run_replay_locked(
         )
 
     failures.extend(final_analysis_failures)
-    if failures and not analyses:
+    if failures and not analyses and not all(
+        isinstance(failure.error, _DocumentBackedInputError)
+        for failure in failures
+    ):
         raise RunnerExecutionError(
             "all Replay event analyses failed; state was not advanced"
         )
@@ -1253,7 +1275,70 @@ def _process_new_submission(
     account_mapping: Mapping[str, Any],
 ) -> _SubmissionOutcome:
     candidate_registry = _clone_registry(registry)
-    match = match_or_create_event(disclosure, snapshot, candidate_registry)
+    sparse = (
+        WarningCode.DOCUMENT_BACKED_SPARSE_INPUT
+        in snapshot.warning_codes
+    )
+    working_snapshot = snapshot
+    document_result: DocumentExtractionResult | None = None
+    if sparse:
+        document_result = _extract_document(
+            disclosure=disclosure,
+            snapshot=snapshot,
+            bundle=bundle,
+            settings=settings,
+            dependencies=dependencies,
+            cache=cache,
+        )
+        working_snapshot = _apply_document_snapshot_fields(
+            snapshot,
+            document_result,
+            bundle,
+        )
+        if not all(
+            working_snapshot.field_presence[field]
+            for field in ("bond_round", "board_decision_date")
+        ):
+            raise _DocumentBackedInputError(
+                "document-backed input lacks stable matching keys"
+            )
+        if disclosure.is_correction:
+            original_id = _declared_link_original(
+                bundle,
+                disclosure.submission_id,
+            )
+            if original_id is None:
+                raise _DocumentBackedInputError(
+                    "document-backed correction has no declared original"
+                )
+            _require_corroborated_original_reference(
+                bundle,
+                document_result,
+                original_id,
+            )
+            try:
+                match = match_linked_correction(
+                    disclosure,
+                    working_snapshot,
+                    candidate_registry,
+                    original_id,
+                )
+            except ValueError as exc:
+                raise _DocumentBackedInputError(
+                    "document-backed correction could not match its original"
+                ) from exc
+        else:
+            match = match_or_create_event(
+                disclosure,
+                working_snapshot,
+                candidate_registry,
+            )
+    else:
+        match = match_or_create_event(
+            disclosure,
+            working_snapshot,
+            candidate_registry,
+        )
     if match.event is None:
         return _SubmissionOutcome(
             registry=candidate_registry,
@@ -1264,16 +1349,20 @@ def _process_new_submission(
         )
 
     event = match.event
-    document_result = _extract_document(
-        disclosure=disclosure,
-        snapshot=snapshot,
-        bundle=bundle,
-        settings=settings,
-        dependencies=dependencies,
-        cache=cache,
-    )
+    if document_result is None:
+        document_result = _extract_document(
+            disclosure=disclosure,
+            snapshot=working_snapshot,
+            bundle=bundle,
+            settings=settings,
+            dependencies=dependencies,
+            cache=cache,
+        )
     if document_result.source != "not_required":
-        enriched = _apply_document_result(snapshot, document_result)
+        enriched = _apply_document_result(
+            working_snapshot,
+            document_result,
+        )
         event = _event_with_latest_snapshot(
             event,
             enriched,
@@ -1376,9 +1465,28 @@ def _should_defer_correction(
     failed_predecessors: Sequence[
         tuple[DisclosureSummary, CBSubmissionSnapshot]
     ],
+    *,
+    bundle: ReplayBundle | None = None,
 ) -> bool:
     if not disclosure.is_correction or not failed_predecessors:
         return False
+    if bundle is not None:
+        failed_ids = {
+            item.submission_id
+            for item, _ in failed_predecessors
+        }
+        for link in bundle.manifest.correction_links:
+            if disclosure.submission_id not in link.correction_submission_ids:
+                continue
+            index = link.correction_submission_ids.index(
+                disclosure.submission_id
+            )
+            declared_predecessors = {
+                link.original_submission_id,
+                *link.correction_submission_ids[:index],
+            }
+            if failed_ids.intersection(declared_predecessors):
+                return True
     try:
         preview = match_or_create_event(
             disclosure,
@@ -1427,6 +1535,146 @@ def _failed_predecessor_matches_event(
     return preview.event is not None and preview.event.event_id == event_id
 
 
+_INTEGER_DOCUMENT_FIELDS = frozenset(
+    {
+        "amount_krw",
+        "conversion_price_krw",
+        "use_of_proceeds.facility_krw",
+        "use_of_proceeds.business_acquisition_krw",
+        "use_of_proceeds.operating_krw",
+        "use_of_proceeds.debt_repayment_krw",
+        "use_of_proceeds.other_securities_acquisition_krw",
+        "use_of_proceeds.other_krw",
+        "collateral.amount_krw",
+    }
+)
+
+
+def _apply_document_snapshot_fields(
+    snapshot: CBSubmissionSnapshot,
+    result: DocumentExtractionResult,
+    bundle: ReplayBundle,
+) -> CBSubmissionSnapshot:
+    if result.source in {"unavailable", "not_required"} or result.extraction is None:
+        raise _DocumentBackedInputError(
+            "document-backed extraction is unavailable"
+        )
+    fields = result.extraction.snapshot_fields
+    if not fields:
+        raise _DocumentBackedInputError(
+            "document-backed extraction has no snapshot fields"
+        )
+    document_path = f"documents/{snapshot.submission_id}.zip"
+    try:
+        artifact = bundle.runtime_artifact(document_path)
+    except KeyError as exc:
+        raise _DocumentBackedInputError(
+            "document-backed source artifact is unavailable"
+        ) from exc
+    if artifact.role != "document":
+        raise _DocumentBackedInputError(
+            "document-backed source artifact has the wrong role"
+        )
+
+    payload = snapshot.model_dump(mode="python")
+    presence = dict(payload["field_presence"])
+    sources = dict(payload["sources"])
+    raw_values = dict(payload["raw_values"])
+    for field in fields:
+        if presence[field.field]:
+            raise _DocumentBackedInputError(
+                "sparse snapshot unexpectedly contains a structured field"
+            )
+        value = _document_snapshot_value(field.field, field.value)
+        if not _set_snapshot_path(payload, field.field, value):
+            raise _DocumentBackedInputError(
+                f"document snapshot field cannot be applied: {field.field}"
+            )
+        presence[field.field] = True
+        sources[field.field] = SourceLocation(
+            source_type="document_ai",
+            source_submission_id=snapshot.submission_id,
+            source_path=document_path,
+            raw_sha256=artifact.sha256,
+            page=field.source_page,
+            section=field.source_section,
+        )
+        raw_values[field.field] = _document_json_value(field.value)
+    payload["field_presence"] = presence
+    payload["sources"] = sources
+    payload["raw_values"] = raw_values
+    payload["warning_codes"] = list(
+        dict.fromkeys(
+            [*snapshot.warning_codes, *result.warning_codes]
+        )
+    )
+    try:
+        return CBSubmissionSnapshot.model_validate(payload)
+    except ValidationError as exc:
+        raise _DocumentBackedInputError(
+            "document snapshot fields violate the canonical contract"
+        ) from exc
+
+
+def _document_snapshot_value(field: str, value: Any) -> Any:
+    if field not in _INTEGER_DOCUMENT_FIELDS:
+        return value
+    if isinstance(value, bool):
+        raise _DocumentBackedInputError(
+            "document integer snapshot field cannot be boolean"
+        )
+    if isinstance(value, Decimal):
+        if value != value.to_integral_value():
+            raise _DocumentBackedInputError(
+                "document integer snapshot field must be integral"
+            )
+        return int(value)
+    if isinstance(value, int):
+        return value
+    raise _DocumentBackedInputError(
+        "document integer snapshot field has an invalid type"
+    )
+
+
+def _declared_link_original(
+    bundle: ReplayBundle,
+    correction_submission_id: str,
+) -> str | None:
+    for link in bundle.manifest.correction_links:
+        if correction_submission_id in link.correction_submission_ids:
+            return link.original_submission_id
+    return None
+
+
+def _require_corroborated_original_reference(
+    bundle: ReplayBundle,
+    result: DocumentExtractionResult,
+    original_submission_id: str,
+) -> None:
+    extraction = result.extraction
+    reference = (
+        extraction.original_reference
+        if extraction is not None
+        else None
+    )
+    original = next(
+        (
+            disclosure
+            for disclosure in bundle.disclosures
+            if disclosure.submission_id == original_submission_id
+        ),
+        None,
+    )
+    if (
+        original is None
+        or reference is None
+        or reference.first_submission_date != original.receipt_date
+    ):
+        raise _DocumentBackedInputError(
+            "document original reference does not corroborate the manifest link"
+        )
+
+
 def _extract_document(
     *,
     disclosure: DisclosureSummary,
@@ -1446,7 +1694,14 @@ def _extract_document(
         raise RunnerExecutionError(
             f"multiple documents match submission {disclosure.submission_id}"
         )
-    call_required = disclosure.is_correction and bool(document_artifacts)
+    sparse = (
+        WarningCode.DOCUMENT_BACKED_SPARSE_INPUT
+        in snapshot.warning_codes
+    )
+    call_required = (
+        (disclosure.is_correction or sparse)
+        and bool(document_artifacts)
+    )
     document_path: str | None = None
     document_bytes: bytes | None = None
     if document_artifacts:

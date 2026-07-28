@@ -190,6 +190,40 @@ def match_or_create_event(
     return MatchResult(matched=True, event=apply_snapshot(candidates[0], snapshot, status=status))
 
 
+def match_linked_correction(
+    disclosure: DisclosureSummary,
+    snapshot: CBSubmissionSnapshot,
+    registry: EventRegistry,
+    original_submission_id: str,
+) -> MatchResult:
+    """Apply a provenance-declared correction to exactly its named original."""
+    _validate_version_identity(disclosure, snapshot)
+    if not disclosure.is_correction:
+        raise ValueError("linked submission must be a correction disclosure")
+    candidates = [
+        event
+        for event in registry.events
+        if event.original_submission_id == original_submission_id
+    ]
+    if len(candidates) != 1:
+        raise ValueError(
+            "linked original_submission_id must identify exactly one event"
+        )
+    event = candidates[0]
+    if event.corp_code != disclosure.corp_code:
+        raise ValueError("linked correction corporation must match original")
+    status = (
+        EventStatus.WITHDRAWN
+        if disclosure.correction_kind is CorrectionKind.WITHDRAWAL
+        else None
+    )
+    return MatchResult(
+        matched=True,
+        event=apply_snapshot(event, snapshot, status=status),
+        reason="manifest_correction_link",
+    )
+
+
 def apply_snapshot(
     event: CBEvent,
     snapshot: CBSubmissionSnapshot,
