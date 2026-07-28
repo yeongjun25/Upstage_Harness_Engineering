@@ -1201,6 +1201,25 @@ class PortfolioAnalysis(StrictModel):
         return self
 
 
+class RunFailure(StrictModel):
+    corp_code: CorpCode
+    submission_id: SubmissionId
+    pipeline_step: Literal[
+        "submission_processing",
+        "dependency_resolution",
+        "final_analysis",
+    ]
+    error_code: Annotated[
+        str,
+        StringConstraints(
+            min_length=1,
+            max_length=64,
+            pattern=r"^[A-Z][A-Z0-9_]*$",
+            strict=True,
+        ),
+    ]
+
+
 class RunLog(StrictModel):
     run_id: str
     mode: Literal["replay"]
@@ -1221,6 +1240,7 @@ class RunLog(StrictModel):
     portfolio_metrics_generated: bool = False
     analysis_findings_generated: bool = False
     warnings: list[WarningCode] = Field(default_factory=list)
+    failures: list[RunFailure] = Field(default_factory=list)
     output_path: str | None = None
 
 

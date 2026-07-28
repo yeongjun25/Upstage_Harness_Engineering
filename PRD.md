@@ -34,6 +34,8 @@ OpenDART API는 fixture collector에만 사용하며 Replay runtime에서는 호
 
 사건 수치는 evidence, 집계 수치는 scope별 분자·분모로 역추적할 수 있어야
 합니다.
+부분 실패는 `run_log.json.failures`에 기업, 제출, 처리 단계, 정제된 오류
+코드로 남아야 하며 원본 예외 문자열이나 credential은 기록하지 않습니다.
 
 ## 비목표
 

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -233,6 +236,85 @@ def test_synchronous_commit_failure_restores_old_authoritative_registry(
     assert loaded_state == initial_state
     assert loaded_registry == _registry(correction_count=0)
     assert (root / "case-a" / "events.jsonl").read_bytes() == initial_registry_bytes
+
+
+@pytest.mark.parametrize("has_prior_commit", [False, True])
+def test_registry_post_rename_verification_failure_recovers_authority(
+    tmp_path: Path,
+    has_prior_commit: bool,
+) -> None:
+    root = tmp_path / "state" / "replay"
+    expected_state = ReplayState(case_id="case-a")
+    expected_registry = EventRegistry()
+    if has_prior_commit:
+        expected_registry = _registry(correction_count=0)
+        expected_state = ReplayStateStore(root).commit(
+            "case-a",
+            _state("case-a", stage="T1", run_id="run-001"),
+            expected_registry,
+        )
+
+    class PostRenameFailureStore(ReplayStateStore):
+        def _replace(self, source: Path, destination: Path) -> None:
+            super()._replace(source, destination)
+            if source.name == "events.next.jsonl":
+                raise StateCommitError(
+                    "injected registry post-rename verification failure"
+                )
+
+    with pytest.raises(StateCommitError, match="post-rename"):
+        PostRenameFailureStore(root).commit(
+            "case-a",
+            _state(
+                "case-a",
+                stage="T2" if has_prior_commit else "T1",
+                run_id="run-002",
+                processed_submission_ids=(
+                    [
+                        "20260710000001",
+                        "20260710000002",
+                        "20260710000003",
+                    ]
+                    if has_prior_commit
+                    else ["20260710000001"]
+                ),
+            ),
+            _registry(correction_count=2 if has_prior_commit else 0),
+        )
+
+    loaded_state, loaded_registry = ReplayStateStore(root).load("case-a")
+    assert loaded_state == expected_state
+    assert loaded_registry == expected_registry
+
+
+def test_state_marker_post_rename_verification_failure_acknowledges_commit(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "state" / "replay"
+
+    class PostRenameFailureStore(ReplayStateStore):
+        def _replace(self, source: Path, destination: Path) -> None:
+            super()._replace(source, destination)
+            if source.name == "agent_state.next.json":
+                raise StateCommitError(
+                    "injected marker post-rename verification failure"
+                )
+
+    store = PostRenameFailureStore(root)
+    committed = store.commit(
+        "case-a",
+        _state(
+            "case-a",
+            stage="T1",
+            run_id="run-001",
+            processed_submission_ids=["20260710000001"],
+        ),
+        _registry(),
+    )
+
+    loaded_state, loaded_registry = ReplayStateStore(root).load("case-a")
+    assert loaded_state == committed
+    assert loaded_registry == _registry()
 
 
 def test_load_recovers_previous_registry_after_process_crash(tmp_path: Path) -> None:
@@ -647,6 +729,59 @@ def test_same_case_concurrent_stale_commits_cannot_both_succeed(
     assert state.last_run_id == "run-a"
     assert state.processed_submission_ids == ["sub-a"]
     assert [event.event_id for event in registry.events] == ["evt-a"]
+
+
+def test_cross_process_run_lock_waits_beyond_msvcrt_retry_window(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+    acquired_marker = tmp_path / "child-acquired"
+    child_script = (
+        "from pathlib import Path\n"
+        "import sys, time\n"
+        "from signaldart.state_store import ReplayStateStore\n"
+        "with ReplayStateStore(Path(sys.argv[1])).run_lock('case-a'):\n"
+        "    Path(sys.argv[2]).write_text('locked', encoding='utf-8')\n"
+        "    time.sleep(10.5)\n"
+    )
+    child_environment = os.environ.copy()
+    child_environment["PYTHONPATH"] = os.pathsep.join(
+        filter(
+            None,
+            (
+                str(Path(__file__).parents[1] / "src"),
+                child_environment.get("PYTHONPATH"),
+            ),
+        )
+    )
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            child_script,
+            str(state_root),
+            str(acquired_marker),
+        ],
+        cwd=Path(__file__).parents[1],
+        env=child_environment,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not acquired_marker.exists() and time.monotonic() < deadline:
+            if child.poll() is not None:
+                pytest.fail(f"lock holder exited early with {child.returncode}")
+            time.sleep(0.05)
+        assert acquired_marker.exists()
+
+        started = time.monotonic()
+        with ReplayStateStore(state_root).run_lock("case-a"):
+            elapsed = time.monotonic() - started
+
+        assert elapsed >= 9.5
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        child.wait(timeout=10)
 
 
 def test_expected_state_cas_rejects_stage_regression_with_equal_payload(

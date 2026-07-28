@@ -114,6 +114,9 @@ outputs/<run_id>/evidence.csv
 outputs/<run_id>/run_log.json
 ```
 
+`run_log.json`의 `failures`에는 실패 기업·제출·파이프라인 단계와
+민감한 예외 원문을 제외한 `error_code`를 구조화해 기록합니다.
+
 영속 상태:
 
 ```text

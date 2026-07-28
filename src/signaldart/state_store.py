@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import stat
 import struct
+import time
 from contextlib import contextmanager
 from collections.abc import Callable
 from pathlib import Path
@@ -290,9 +292,35 @@ class ReplayStateStore:
             except Exception:
                 pass
         except Exception as exc:
-            if state_replaced:
+            state_replaced = state_replaced or self._file_matches_hash(
+                state_path,
+                _sha256(state_bytes),
+            )
+            if state_replaced and self._file_matches_hash(
+                registry_path,
+                registry_hash,
+            ):
                 self._remove_known_files(case_root, _TRANSACTION_NAMES)
                 return committed_state
+            if state_replaced:
+                raise StateCommitError(
+                    "committed state marker has no matching registry after "
+                    f"replacement failure: {exc}"
+                ) from exc
+            registry_replaced = registry_replaced or (
+                (
+                    had_old_state
+                    and old_registry_hash is not None
+                    and not self._file_matches_hash(
+                        registry_path,
+                        old_registry_hash,
+                    )
+                )
+                or (
+                    not had_old_state
+                    and os.path.lexists(os.fspath(registry_path))
+                )
+            )
             rollback_error = self._restore_authoritative_registry(
                 registry_path=registry_path,
                 previous_registry_path=previous_registry_path,
@@ -519,8 +547,24 @@ class ReplayStateStore:
             if os.name == "nt":
                 import msvcrt
 
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+                contention_errnos = {
+                    errno.EACCES,
+                    errno.EAGAIN,
+                    getattr(errno, "EDEADLK", 36),
+                    getattr(errno, "EDEADLOCK", 36),
+                }
+                while True:
+                    try:
+                        os.lseek(descriptor, 0, os.SEEK_SET)
+                        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if (
+                            exc.errno not in contention_errnos
+                            and getattr(exc, "winerror", None) != 33
+                        ):
+                            raise
+                        time.sleep(0.1)
             else:
                 import fcntl
 

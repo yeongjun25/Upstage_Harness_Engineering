@@ -25,6 +25,7 @@
     "portfolio_metrics_generated",
     "analysis_findings_generated",
     "warnings",
+    "failures",
     "output_path"
   ],
   "properties": {
@@ -115,6 +116,44 @@
       "uniqueItems": true,
       "items": {
         "type": "string"
+      }
+    },
+    "failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "corp_code",
+          "submission_id",
+          "pipeline_step",
+          "error_code"
+        ],
+        "properties": {
+          "schema_version": {
+            "const": "1.0"
+          },
+          "corp_code": {
+            "type": "string",
+            "pattern": "^\\d{8}$"
+          },
+          "submission_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "pipeline_step": {
+            "enum": [
+              "submission_processing",
+              "dependency_resolution",
+              "final_analysis"
+            ]
+          },
+          "error_code": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+          }
+        }
       }
     },
     "output_path": {

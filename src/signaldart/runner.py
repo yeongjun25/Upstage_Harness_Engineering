@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -53,6 +53,7 @@ from signaldart.schemas import (
     ReplayState,
     ReportingBundle,
     RunContext,
+    RunFailure,
     RunLog,
     RunStatus,
     RunnerDependencies,
@@ -123,6 +124,11 @@ class _SubmissionOutcome:
 class _Failure:
     submission_id: str
     corp_code: str
+    pipeline_step: Literal[
+        "submission_processing",
+        "dependency_resolution",
+        "final_analysis",
+    ]
     error: Exception
 
 
@@ -261,11 +267,35 @@ def _run_replay_locked(
     partial_corps: set[str] = set()
     event_processed_ids: set[str] = set()
     new_submission_ids_by_event: dict[str, set[str]] = {}
+    failed_predecessors: list[
+        tuple[DisclosureSummary, CBSubmissionSnapshot]
+    ] = []
     document_fallback_count = 0
 
     for submission_id in ordered_new_ids:
         disclosure = disclosure_by_id[submission_id]
         snapshot = snapshot_by_id[submission_id]
+        if any(
+            _depends_on_failed_predecessor(
+                disclosure,
+                snapshot,
+                predecessor_disclosure,
+                predecessor_snapshot,
+            )
+            for predecessor_disclosure, predecessor_snapshot in failed_predecessors
+        ):
+            failures.append(
+                _Failure(
+                    submission_id=submission_id,
+                    corp_code=disclosure.corp_code,
+                    pipeline_step="dependency_resolution",
+                    error=RunnerExecutionError(
+                        "submission deferred after a same-event predecessor failed"
+                    ),
+                )
+            )
+            failed_predecessors.append((disclosure, snapshot))
+            continue
         try:
             outcome = _process_new_submission(
                 disclosure=disclosure,
@@ -287,9 +317,11 @@ def _run_replay_locked(
                 _Failure(
                     submission_id=submission_id,
                     corp_code=disclosure.corp_code,
+                    pipeline_step="submission_processing",
                     error=exc,
                 )
             )
+            failed_predecessors.append((disclosure, snapshot))
             continue
         working_registry = outcome.registry
         if outcome.processed:
@@ -348,6 +380,7 @@ def _run_replay_locked(
                 failure = _Failure(
                     submission_id=failed_submission_id,
                     corp_code=event.corp_code,
+                    pipeline_step="final_analysis",
                     error=exc,
                 )
                 if new_event_submissions:
@@ -386,11 +419,12 @@ def _run_replay_locked(
     query_end = bundle.stage.as_of_datetime.date()
     lookback_days = max(1, settings.monitoring.recent_event_lookback_days)
     query_start = query_end - timedelta(days=lookback_days - 1)
-    scope_company_count = (
-        len(watchlist)
+    scope_corp_codes = (
+        {entry.corp_code for entry in watchlist}
         if bundle.scope is AnalysisScope.WATCHLIST
-        else len({item.corp_code for item in bundle.disclosures})
+        else {item.corp_code for item in bundle.disclosures}
     )
+    scope_company_count = len(scope_corp_codes)
     portfolio = aggregate_portfolio_findings(
         analyzed_events,
         results,
@@ -407,6 +441,8 @@ def _run_replay_locked(
     narratives: list[NarrativeResult] = []
     for analysis in analyses:
         solar_request = _build_solar_request(analysis)
+        if not _has_grounded_narrative_input(solar_request):
+            continue
         try:
             narrative = generate_solar_with_cache(
                 solar_request,
@@ -425,6 +461,8 @@ def _run_replay_locked(
                 mode=AiMode.FAKE,
                 prompt_version=settings.solar.prompt_version,
             )
+        if not narrative.response.evidence_ids:
+            continue
         narratives.append(narrative)
         run_warnings.extend(narrative.warning_codes)
 
@@ -434,10 +472,28 @@ def _run_replay_locked(
         for warning in result.warning_codes
     )
     unique_warnings = sorted(set(run_warnings), key=str)
+    run_failures = sorted(
+        (
+            RunFailure(
+                corp_code=failure.corp_code,
+                submission_id=failure.submission_id,
+                pipeline_step=failure.pipeline_step,
+                error_code=_failure_error_code(failure.error),
+            )
+            for failure in failures
+        ),
+        key=lambda failure: (
+            failure.corp_code,
+            failure.submission_id,
+            failure.pipeline_step,
+            failure.error_code,
+        ),
+    )
     company_counts = _company_counts(
         results,
         failures,
         partial_corps=partial_corps,
+        company_universe=scope_corp_codes,
     )
     if failures and not results:
         raise RunnerExecutionError(
@@ -476,6 +532,7 @@ def _run_replay_locked(
         portfolio_metrics_generated=True,
         analysis_findings_generated=True,
         warnings=unique_warnings,
+        failures=run_failures,
         output_path=str(final_output_path),
     )
     reporting_bundle = ReportingBundle(
@@ -1000,6 +1057,29 @@ def _process_new_submission(
     )
 
 
+def _depends_on_failed_predecessor(
+    disclosure: DisclosureSummary,
+    snapshot: CBSubmissionSnapshot,
+    predecessor_disclosure: DisclosureSummary,
+    predecessor_snapshot: CBSubmissionSnapshot,
+) -> bool:
+    if (
+        not disclosure.is_correction
+        or predecessor_disclosure.corp_code != disclosure.corp_code
+    ):
+        return False
+    comparable_keys = [
+        key
+        for key in ("board_decision_date", "bond_round", "bond_kind")
+        if getattr(snapshot, key) is not None
+        and getattr(predecessor_snapshot, key) is not None
+    ]
+    return bool(comparable_keys) and all(
+        getattr(snapshot, key) == getattr(predecessor_snapshot, key)
+        for key in comparable_keys
+    )
+
+
 def _extract_document(
     *,
     disclosure: DisclosureSummary,
@@ -1375,23 +1455,49 @@ def _signal_statement(code: str) -> str:
     return f"{code} 규칙이 충족되었습니다."
 
 
+def _has_grounded_narrative_input(request: SolarRequest) -> bool:
+    return any(signal.evidence_ids for signal in request.signals) or any(
+        change.evidence_ids for change in request.changes
+    )
+
+
+def _failure_error_code(error: Exception) -> str:
+    name = re.sub(
+        r"(?<!^)(?=[A-Z])",
+        "_",
+        error.__class__.__name__,
+    ).upper()
+    name = re.sub(r"[^A-Z0-9_]", "_", name)
+    name = re.sub(r"_+", "_", name).strip("_")
+    if not name or not name[0].isalpha():
+        name = f"ERROR_{name}" if name else "UNKNOWN_ERROR"
+    return name[:64].rstrip("_")
+
+
 def _company_counts(
     results: Sequence[AnalysisResult],
     failures: Sequence[_Failure],
     *,
     partial_corps: set[str],
+    company_universe: set[str],
 ) -> tuple[int, int, int]:
     result_by_corp: dict[str, list[AnalysisResult]] = {}
     for result in results:
         result_by_corp.setdefault(result.corp_code, []).append(result)
     failed_corps = {failure.corp_code for failure in failures}
     observed = set(result_by_corp) | failed_corps | partial_corps
+    outside = observed - company_universe
+    if outside:
+        raise RunnerExecutionError(
+            "company result is outside the active analysis scope: "
+            + ", ".join(sorted(outside))
+        )
     succeeded = partial = failed = 0
-    for corp_code in observed:
+    for corp_code in company_universe:
         corp_results = result_by_corp.get(corp_code, [])
         if corp_code in partial_corps:
             partial += 1
-        elif not corp_results:
+        elif corp_code in failed_corps and not corp_results:
             failed += 1
         elif corp_code in failed_corps or any(
             result.data_quality is not DataQuality.COMPLETE

@@ -142,7 +142,7 @@ def test_pilot_company_count_comes_from_pilot_case_not_watchlist(
 
     harness = make_harness(tmp_path, replay_loader=pilot_loader)
 
-    run_replay(
+    run_log = run_replay(
         request(harness, "T1", reset_state=True),
         harness.dependencies,
     )
@@ -150,6 +150,28 @@ def test_pilot_company_count_comes_from_pilot_case_not_watchlist(
     analysis = harness.reporter.bundles[-1].portfolio_analyses[0]
     assert analysis.scope is AnalysisScope.PILOT
     assert analysis.company_count == 1
+    assert (
+        run_log.companies_succeeded
+        + run_log.companies_partial
+        + run_log.companies_failed
+        == 1
+    )
+
+
+def test_watchlist_company_counts_cover_the_full_active_watchlist(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+
+    run_log = run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    assert run_log.watchlist_count == 8
+    assert run_log.companies_succeeded == 7
+    assert run_log.companies_partial == 1
+    assert run_log.companies_failed == 0
 
 
 def test_events_processed_counts_events_not_same_event_submissions(
@@ -647,6 +669,21 @@ def test_failed_submission_is_not_committed_and_is_retried(tmp_path: Path) -> No
     assert failed.run_status == "partial_success"
     assert failed.new_submissions_found == 1
     assert failed.events_processed == 0
+    assert failed.model_dump(mode="json")["failures"] == [
+        {
+            "schema_version": "1.0",
+            "corp_code": "00126380",
+            "submission_id": "20260710000002",
+            "pipeline_step": "submission_processing",
+            "error_code": "RUNTIME_ERROR",
+        }
+    ]
+    published_run_log = yaml.safe_load(
+        (Path(failed.output_path) / "run_log.json").read_text("utf-8")
+    )
+    assert published_run_log["failures"] == failed.model_dump(mode="json")[
+        "failures"
+    ]
     assert failed_state.processed_submission_ids == ["20260701000001"]
     assert failed_registry.events[0].correction_count == 0
 
@@ -658,6 +695,125 @@ def test_failed_submission_is_not_committed_and_is_retried(tmp_path: Path) -> No
         "20260710000002",
     ]
     assert retried_registry.events[0].correction_count == 1
+
+
+def test_correction_depending_on_failed_same_stage_original_is_retried(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    independent_submission_id = "20260702000003"
+
+    def dependent_stage_loader(
+        cases_root: Path,
+        case_id: str,
+        stage: str,
+    ) -> ReplayBundle:
+        bundle = load_replay_case(cases_root, case_id, "T2")
+        original_disclosure = bundle.disclosures[0]
+        original_snapshot = bundle.cb_records[0]
+        independent_disclosure = original_disclosure.model_copy(
+            update={
+                "submission_id": independent_submission_id,
+                "corp_code": "00000002",
+                "corp_name": "Example Two",
+                "receipt_date": date(2026, 7, 2),
+            }
+        )
+        independent_snapshot = original_snapshot.model_copy(
+            update={
+                "submission_id": independent_submission_id,
+                "corp_code": "00000002",
+                "receipt_date": date(2026, 7, 2),
+                "sources": {
+                    field: source.model_copy(
+                        update={"source_submission_id": independent_submission_id}
+                    )
+                    for field, source in original_snapshot.sources.items()
+                },
+            }
+        )
+        expanded_stage = bundle.stage.model_copy(
+            update={
+                "visible_submission_ids": (
+                    *bundle.stage.visible_submission_ids,
+                    independent_submission_id,
+                )
+            }
+        )
+        expanded_manifest = bundle.manifest.model_copy(
+            update={
+                "stages": tuple(
+                    expanded_stage if item.name == "T2" else item
+                    for item in bundle.manifest.stages
+                )
+            }
+        )
+        return ReplayBundle.model_validate(
+            bundle.model_copy(
+                update={
+                    "manifest": expanded_manifest,
+                    "stage": expanded_stage,
+                    "disclosures": (
+                        *bundle.disclosures,
+                        independent_disclosure,
+                    ),
+                    "cb_records": (
+                        *bundle.cb_records,
+                        independent_snapshot,
+                    ),
+                }
+            ).model_dump(mode="python")
+        )
+
+    harness = make_harness(tmp_path, replay_loader=dependent_stage_loader)
+    real_process = runner_module._process_new_submission
+    original_attempts = 0
+
+    def fail_original_once(**kwargs: Any) -> Any:
+        nonlocal original_attempts
+        disclosure = kwargs["disclosure"]
+        if (
+            disclosure.submission_id == "20260701000001"
+            and original_attempts == 0
+        ):
+            original_attempts += 1
+            raise RuntimeError("transient original failure")
+        return real_process(**kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            runner_module,
+            "_process_new_submission",
+            fail_original_once,
+        )
+        first = run_replay(
+            request(harness, "T2", reset_state=True),
+            harness.dependencies,
+        )
+
+    first_state, first_registry = harness.state_store.load(
+        "replay_loader_case"
+    )
+    assert first.run_status == "partial_success"
+    assert first_state.processed_submission_ids == [independent_submission_id]
+    assert [event.corp_code for event in first_registry.events] == ["00000002"]
+    assert harness.reporter.bundles[-1].narratives == []
+
+    second = run_replay(request(harness, "T2"), harness.dependencies)
+    second_state, second_registry = harness.state_store.load(
+        "replay_loader_case"
+    )
+    assert second.new_submissions_found == 2
+    assert second_state.processed_submission_ids == [
+        "20260701000001",
+        independent_submission_id,
+        "20260710000002",
+    ]
+    original_event = next(
+        event for event in second_registry.events
+        if event.corp_code == "00126380"
+    )
+    assert original_event.correction_count == 1
 
 
 def test_final_analysis_failure_rolls_back_new_id_and_registry_then_retries(
