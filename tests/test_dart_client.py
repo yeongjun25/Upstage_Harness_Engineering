@@ -217,3 +217,68 @@ def test_download_document_xml_error_raises(monkeypatch, tmp_path):
 
     with pytest.raises(dart_client.DartAPIError):
         dart_client.download_document("20260710000001", str(tmp_path / "downloads"))
+
+
+def test_download_document_no_file_status_returns_none(monkeypatch, tmp_path):
+    # 2026-07-28 실제 API로 확인: status 014 = "파일이 존재하지 않습니다" — 013처럼 정상적인
+    # "결과 없음"이며 오류가 아니다.
+    no_file_xml = b"<result><status>014</status><message>\xed\x8c\x8c\xec\x9d\xbc \xec\x97\x86\xec\x9d\x8c</message></result>"
+
+    def fake_get(url, params, timeout):
+        return _FakeResponse(content=no_file_xml)
+
+    monkeypatch.setattr(dart_client.requests, "get", fake_get)
+
+    result = dart_client.download_document("20260710000001", str(tmp_path / "downloads"))
+
+    assert result is None
+    assert not (tmp_path / "downloads" / "20260710000001.zip").exists()
+
+
+# --- handoff_exporter.py 전용 raw bytes 함수 ---
+
+
+def test_fetch_disclosure_pages_raw_returns_exact_bytes_per_page(monkeypatch):
+    page_1_body = {"status": "000", "message": "정상", "page_no": 1, "total_page": 2, "list": []}
+    page_2_body = {"status": "000", "message": "정상", "page_no": 2, "total_page": 2, "list": []}
+    page_1_bytes = json.dumps(page_1_body).encode("utf-8")
+    page_2_bytes = json.dumps(page_2_body).encode("utf-8")
+
+    def fake_get(url, params, timeout):
+        body = page_1_body if params["page_no"] == 1 else page_2_body
+        raw = page_1_bytes if params["page_no"] == 1 else page_2_bytes
+        return _FakeResponse(json_body=body, content=raw)
+
+    monkeypatch.setattr(dart_client.requests, "get", fake_get)
+
+    pages = dart_client.fetch_disclosure_pages_raw("00126380", "20260101", "20260131")
+
+    assert pages == [page_1_bytes, page_2_bytes]
+
+
+def test_fetch_cb_records_raw_returns_exact_bytes(monkeypatch):
+    body = {"status": "000", "message": "정상", "list": [{"rcept_no": "1"}]}
+    raw = json.dumps(body).encode("utf-8")
+
+    def fake_get(url, params, timeout):
+        return _FakeResponse(json_body=body, content=raw)
+
+    monkeypatch.setattr(dart_client.requests, "get", fake_get)
+
+    result = dart_client.fetch_cb_records_raw("00126380", "20260101", "20260131")
+
+    assert result == raw
+
+
+def test_fetch_financials_raw_returns_exact_bytes(monkeypatch):
+    body = {"status": "000", "message": "정상", "list": [{"account_id": "ifrs-full_Assets"}]}
+    raw = json.dumps(body).encode("utf-8")
+
+    def fake_get(url, params, timeout):
+        return _FakeResponse(json_body=body, content=raw)
+
+    monkeypatch.setattr(dart_client.requests, "get", fake_get)
+
+    result = dart_client.fetch_financials_raw("00126380", "2025", "11011", "CFS")
+
+    assert result == raw

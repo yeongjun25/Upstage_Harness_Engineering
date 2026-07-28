@@ -3,6 +3,8 @@ outputs/
 state/
 data/raw/*
 !data/raw/.gitkeep
+handoff/
+signaldart-handoff-*.zip
 __pycache__/
 *.pyc
 .venv/
