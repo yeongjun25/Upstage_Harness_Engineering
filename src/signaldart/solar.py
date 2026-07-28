@@ -87,12 +87,18 @@ _BASE_FORBIDDEN_PATTERNS = (
         r"(?:정정|변경)(?:의)?사유(?:는|가))"
     ),
     re.compile(
-        r"(?:invest(?:ment|ing)?|buy|sell|trad(?:e|ing)|purchas(?:e|ing)|"
+        r"(?:investin|investing|investment(?:advice|recommendation)|"
+        r"buy|sell|trad(?:e|ing)|purchas(?:e|ing)|"
         r"acquir(?:e|ing)|default|bankrupt(?:cy)?|insolv(?:ency|ent)|"
         r"paymentfailure|failuretopay|unabletopay|creditrating|"
+        r"failuretoservicedebt|debtservicefailure|"
         r"legal(?:violation|judgment|breach)|"
         r"regulatory(?:violation|breach)|lawviolation|violateslaw|"
-        r"illegal|unlawful|because|causedby|dueto|stems?from|results?from|"
+        r"regulations?(?:were)?breached|regulations?contravention|"
+        r"illegal|unlawful|hold(?:this|the)?stock|"
+        r"golong(?:on)?(?:this|the)?stock|"
+        r"recommend(?:this|the)?company|"
+        r"because|causedby|drivenby|dueto|stems?from|results?from|"
         r"attributableto|arisingfrom)"
     ),
 )
@@ -100,8 +106,47 @@ _FIXED_NEXT_CHECKS = (
     "공시 원문과 구조화 필드의 일치 여부 확인",
     "변경 사유와 후속 공시 확인",
 )
+_NEXT_CHECK_ALTERNATIVES = (
+    (
+        "공시 원문과 구조화 필드의 일치 여부 확인",
+        "공시 원문 대조 확인",
+    ),
+    (
+        "변경 사유와 후속 공시 확인",
+        "후속 공시 존재 여부 확인",
+    ),
+)
 _FIXED_DISCLAIMER = (
     "공개 공시와 사전 정의 규칙에 따른 검토 후보이며 투자·부도·법률 판단이 아닙니다."
+)
+_CONFUSABLE_ASCII = str.maketrans(
+    {
+        "а": "a",
+        "е": "e",
+        "і": "i",
+        "ј": "j",
+        "к": "k",
+        "м": "m",
+        "н": "h",
+        "о": "o",
+        "р": "p",
+        "с": "c",
+        "т": "t",
+        "у": "u",
+        "х": "x",
+        "ѕ": "s",
+        "α": "a",
+        "ε": "e",
+        "ι": "i",
+        "κ": "k",
+        "μ": "m",
+        "ν": "v",
+        "ο": "o",
+        "ρ": "p",
+        "τ": "t",
+        "υ": "u",
+        "χ": "x",
+    }
 )
 
 
@@ -239,7 +284,11 @@ def _normalise_response(
 
 
 def _normalise_forbidden_text(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value).casefold()
+    normalized = (
+        unicodedata.normalize("NFKC", value)
+        .casefold()
+        .translate(_CONFUSABLE_ASCII)
+    )
     return "".join(character for character in normalized if character.isalnum())
 
 
@@ -333,8 +382,8 @@ def _allowed_grounding_tokens(
     request: SolarRequest,
 ) -> tuple[set[str], set[tuple[str, str]], set[str]]:
     texts = [
-        _fixed_headline(request),
-        *_FIXED_NEXT_CHECKS,
+        _permitted_headline(request),
+        *_permitted_next_checks(request),
         _FIXED_DISCLAIMER,
         *_grounded_fact_claims(request),
     ]
@@ -359,6 +408,27 @@ def _evidence_universe(request: SolarRequest) -> set[str]:
 
 def _fixed_headline(request: SolarRequest) -> str:
     return f"{request.company} CB 공시 추가 확인 권장"
+
+
+def _permitted_headline(request: SolarRequest) -> str:
+    for candidate in (
+        _fixed_headline(request),
+        "CB 공시 추가 확인 권장",
+        "공시 검토 항목",
+    ):
+        if not _contains_prohibited_language(candidate, request):
+            return candidate
+    return "—"
+
+
+def _permitted_next_checks(request: SolarRequest) -> tuple[str, ...]:
+    selected: list[str] = []
+    for alternatives in _NEXT_CHECK_ALTERNATIVES:
+        for candidate in alternatives:
+            if not _contains_prohibited_language(candidate, request):
+                selected.append(candidate)
+                break
+    return tuple(selected)
 
 
 def _grounded_fact_claims(request: SolarRequest) -> set[str]:
@@ -445,13 +515,24 @@ def validate_solar_response(
             return SolarValidationResult(False, reasons=("forbidden_claim",))
 
     if (
-        normalized.headline != _fixed_headline(request)
-        or tuple(normalized.next_checks) != _FIXED_NEXT_CHECKS
+        normalized.headline != _permitted_headline(request)
+        or tuple(normalized.next_checks) != _permitted_next_checks(request)
         or normalized.limitations != [_FIXED_DISCLAIMER]
         or any(claim not in change_fact_evidence for claim in normalized.what_changed)
         or any(claim not in signal_fact_evidence for claim in normalized.why_review)
     ):
         return SolarValidationResult(False, reasons=("grounding",))
+
+    for claim in normalized.what_changed:
+        if not _evidence_tokens_in_text(claim).issubset(
+            change_fact_evidence[claim]
+        ):
+            return SolarValidationResult(False, reasons=("evidence",))
+    for claim in normalized.why_review:
+        if not _evidence_tokens_in_text(claim).issubset(
+            signal_fact_evidence[claim]
+        ):
+            return SolarValidationResult(False, reasons=("evidence",))
 
     required_fact_evidence = {
         evidence_id
@@ -462,7 +543,10 @@ def validate_solar_response(
         for claim in normalized.why_review
         for evidence_id in signal_fact_evidence[claim]
     }
-    if not required_fact_evidence.issubset(response_ids):
+    if (
+        response_ids != required_fact_evidence
+        or len(normalized.evidence_ids) != len(response_ids)
+    ):
         return SolarValidationResult(False, reasons=("evidence",))
 
     return SolarValidationResult(True, response=normalized)
@@ -541,10 +625,10 @@ def _fallback_response(request: SolarRequest) -> SolarResponse:
         }
     )
     return SolarResponse(
-        headline=_fixed_headline(request),
+        headline=_permitted_headline(request),
         what_changed=what_changed,
         why_review=why_review,
-        next_checks=list(_FIXED_NEXT_CHECKS),
+        next_checks=list(_permitted_next_checks(request)),
         limitations=[_FIXED_DISCLAIMER],
         evidence_ids=evidence_ids,
     )
@@ -621,10 +705,12 @@ def _fallback(
     warnings: Sequence[WarningCode] = (),
 ) -> NarrativeResult:
     response = _fallback_response(request)
-    validate_json_schema(
-        response.model_dump(mode="json"),
-        _solar_schema(),
-    )
+    validation = validate_solar_response(response, request)
+    if not validation.valid or validation.response is None:
+        raise SolarGenerationError(
+            "deterministic Solar fallback violated its grounded contract"
+        )
+    response = validation.response
     return _narrative(
         response,
         source="deterministic_template",
@@ -647,13 +733,6 @@ def generate_with_cache(
     if not isinstance(mode, AiMode):
         raise SolarGenerationError("Solar mode must be an AiMode")
     network_capable = getattr(generator, "network_capable", None)
-    if (
-        mode is AiMode.FAKE
-        and network_capable is not False
-        or mode is AiMode.PREFER_LIVE
-        and network_capable is not True
-    ):
-        return _fallback(request, (WarningCode.SOLAR_VALIDATION_FAILED,))
     adapter_version = getattr(generator, "adapter_version", None)
     if not isinstance(adapter_version, str) or not adapter_version:
         return _fallback(request, (WarningCode.SOLAR_VALIDATION_FAILED,))
@@ -685,6 +764,21 @@ def generate_with_cache(
         if hit is not None:
             return _narrative(hit, source="cache", warnings=warnings)
         return _fallback(request, warnings)
+
+    if mode is AiMode.FAKE and network_capable is not False:
+        return _fallback(request, (WarningCode.SOLAR_VALIDATION_FAILED,))
+    if mode is AiMode.PREFER_LIVE and network_capable is not True:
+        hit, warnings = cached()
+        if hit is not None:
+            return _narrative(
+                hit,
+                source="cache",
+                warnings=warnings,
+            )
+        return _fallback(
+            request,
+            [WarningCode.SOLAR_VALIDATION_FAILED, *warnings],
+        )
 
     provider_warnings: list[WarningCode] = []
     try:
@@ -815,6 +909,31 @@ class UpstageSolarGenerator:
             raise SolarGenerationError("Solar credential is unavailable")
         provider_request = canonicalize_solar_request(request)
         response_schema = canonical_json_bytes(_solar_schema()).decode("utf-8")
+        permitted_contract = canonical_json_bytes(
+            {
+                "headline": _permitted_headline(request),
+                "what_changed_claims": {
+                    claim: sorted(evidence_ids)
+                    for claim, evidence_ids in sorted(
+                        _change_fact_evidence(request).items()
+                    )
+                    if not _contains_prohibited_language(claim, request)
+                },
+                "why_review_claims": {
+                    claim: sorted(evidence_ids)
+                    for claim, evidence_ids in sorted(
+                        _signal_fact_evidence(request).items()
+                    )
+                    if not _contains_prohibited_language(claim, request)
+                },
+                "next_checks": list(_permitted_next_checks(request)),
+                "limitations": [_FIXED_DISCLAIMER],
+                "evidence_ids_rule": (
+                    "Use the sorted exact union of evidence IDs owned by the "
+                    "selected what_changed and why_review claims; no extras."
+                ),
+            }
+        ).decode("utf-8")
         payload = {
             "model": self.model,
             "temperature": 0,
@@ -826,6 +945,9 @@ class UpstageSolarGenerator:
                         "Return exactly one JSON object matching the supplied "
                         "SignalDART SolarResponse contract. Use only supplied "
                         "facts and evidence IDs; do not alter analytical status. "
+                        "Copy headline, selected claim strings, next_checks, and "
+                        "limitations exactly from the permitted response contract. "
+                        f"Permitted response contract: {permitted_contract}. "
                         f"Response JSON Schema: {response_schema}"
                     ),
                 },

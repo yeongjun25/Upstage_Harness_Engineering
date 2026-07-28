@@ -607,8 +607,6 @@ def test_nested_evidence_linked_change_claim_is_valid() -> None:
         evidence_ids=[
             "EV-001",
             "EV-002",
-            "EV-003",
-            "EV-004",
             "EV-010",
             "EV-011",
         ],
@@ -1108,6 +1106,179 @@ def test_deterministic_fallback_omits_forbidden_change_values(
     assert "EV-010" not in result.response.evidence_ids
 
 
+@pytest.mark.parametrize(
+    "solar_request",
+    (
+        request_factory().model_copy(update={"company": "buy shares now"}),
+        request_factory().model_copy(
+            update={
+                "forbidden_claims": [
+                    *request_factory().forbidden_claims,
+                    "변경 사유와 후속 공시 확인",
+                ]
+            }
+        ),
+    ),
+)
+def test_deterministic_fallback_always_passes_public_validation(
+    tmp_path: Path,
+    solar_request: SolarRequest,
+) -> None:
+    result = generate_with_cache(
+        solar_request,
+        FakeGenerator(SolarGenerationError("no provider")),
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
+    validation = validate_solar_response(result.response, solar_request)
+    assert result.source == "deterministic_template"
+    assert validation.valid is True
+    assert validation.response == result.response
+
+
+@pytest.mark.parametrize(
+    "unsafe_statement",
+    (
+        "hold this stock",
+        "go long on this stock",
+        "we recommend this company",
+        "the correction was driven by funding pressure",
+        "regulations were breached",
+        "failure to service debt is likely",
+        "bуy shares now",
+    ),
+)
+def test_semantic_and_mixed_script_prohibited_claims_are_rejected_everywhere(
+    tmp_path: Path,
+    unsafe_statement: str,
+) -> None:
+    request = request_factory()
+    unsafe_signal = request.signals[0].model_copy(
+        update={"statement": unsafe_statement}
+    )
+    request = request.model_copy(
+        update={"signals": [unsafe_signal, *request.signals[1:]]}
+    )
+    provider_response = response_factory(
+        why_review=[unsafe_statement],
+    )
+
+    validation = validate_solar_response(provider_response, request)
+    fallback = generate_with_cache(
+        request,
+        FakeGenerator(SolarGenerationError("no provider")),
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
+    assert validation.valid is False
+    assert validation.reasons == ("forbidden_claim",)
+    assert unsafe_statement not in fallback.response.why_review
+    assert unsafe_statement not in fallback.rendered_text
+
+
+def test_prefer_live_capability_rejection_uses_same_key_valid_cache(
+    tmp_path: Path,
+) -> None:
+    request = request_factory()
+    cache = ValidatedJsonCache(tmp_path)
+    generate_with_cache(
+        request,
+        FakeGenerator(response_factory()),
+        cache,
+        mode=AiMode.FAKE,
+    )
+    unavailable = FakeGenerator(
+        SolarGenerationError("non-network adapter must not run")
+    )
+
+    result = generate_with_cache(
+        request,
+        unavailable,
+        cache,
+        mode=AiMode.PREFER_LIVE,
+    )
+
+    assert result.source == "cache"
+    assert result.fallback_used is False
+    assert unavailable.call_count == 0
+
+
+def test_inline_evidence_must_belong_to_its_selected_fact() -> None:
+    unsafe_change = FieldChange(
+        dimension=ChangeDimension.COUNTERPARTY,
+        field="counterparty_metadata.name",
+        before="확인 전",
+        after="Subscriber [EV-001]",
+        direction="changed",
+        material=True,
+        evidence_ids=["EV-010"],
+    )
+    request = request_factory().model_copy(update={"changes": [unsafe_change]})
+    response = response_factory(
+        what_changed=[
+            "counterparty_metadata.name: 확인 전 → Subscriber [EV-001] [EV-010]"
+        ],
+        why_review=[],
+        evidence_ids=["EV-010"],
+    )
+
+    validation = validate_solar_response(response, request)
+
+    assert validation.valid is False
+    assert validation.reasons == ("evidence",)
+
+
+def test_response_evidence_ids_must_exactly_support_selected_facts() -> None:
+    response = response_factory(
+        what_changed=[],
+        why_review=[],
+        evidence_ids=["EV-001"],
+    )
+
+    validation = validate_solar_response(response, request_factory())
+
+    assert validation.valid is False
+    assert validation.reasons == ("evidence",)
+
+
+def test_investment_securities_proper_noun_is_not_treated_as_advice(
+    tmp_path: Path,
+) -> None:
+    change = FieldChange(
+        dimension=ChangeDimension.COUNTERPARTY,
+        field="counterparty_metadata.name",
+        before="확인 전",
+        after="Korea Investment Securities",
+        direction="changed",
+        material=True,
+        evidence_ids=["EV-010"],
+    )
+    request = request_factory().model_copy(update={"changes": [change]})
+    claim = (
+        "counterparty_metadata.name: 확인 전 → Korea Investment Securities "
+        "[EV-010]"
+    )
+    provider = response_factory(
+        what_changed=[claim],
+        why_review=[],
+        evidence_ids=["EV-010"],
+    )
+
+    validation = validate_solar_response(provider, request)
+    fallback = generate_with_cache(
+        request,
+        FakeGenerator(SolarGenerationError("no provider")),
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
+    assert validation.valid is True
+    assert claim in fallback.response.what_changed
+    assert "EV-010" in fallback.response.evidence_ids
+
+
 def test_strict_provider_parser_accepts_only_plain_json_message_content() -> None:
     response = response_factory()
     payload = {
@@ -1289,6 +1460,12 @@ def test_upstage_generator_uses_exact_injected_model_endpoint_and_token() -> Non
     assert '"schema_version"' in system_prompt
     assert '"what_changed"' in system_prompt
     assert '"why_review"' in system_prompt
+    assert "A기업 CB 공시 추가 확인 권장" in system_prompt
+    assert PAYMENT_DATE_CHANGE_CLAIM in system_prompt
+    assert "조달액은 총자산의 15.0%입니다." in system_prompt
+    assert "공시 원문과 구조화 필드의 일치 여부 확인" in system_prompt
+    assert "변경 사유와 후속 공시 확인" in system_prompt
+    assert "투자·부도·법률 판단이 아닙니다." in system_prompt
     assert "secret-token" not in json.dumps(call["json"], ensure_ascii=False)
 
 
