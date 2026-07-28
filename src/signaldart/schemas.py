@@ -379,7 +379,10 @@ class CBSubmissionSnapshot(StrictModel):
                 conflict.structured_candidate,
                 conflict.document_candidate,
             ):
-                if candidate.source.source_submission_id != self.submission_id:
+                if (
+                    candidate.source.source_submission_id != self.submission_id
+                    and candidate.source.source_type != "document_ai"
+                ):
                     raise ValueError(
                         "conflict candidate source_submission_id must match snapshot"
                     )
@@ -389,7 +392,10 @@ class CBSubmissionSnapshot(StrictModel):
                 "sources must contain exactly the adopted present canonical F5 paths"
             )
         for path, source in self.sources.items():
-            if source.source_submission_id != self.submission_id:
+            if (
+                source.source_submission_id != self.submission_id
+                and source.source_type != "document_ai"
+            ):
                 raise ValueError(
                     "D2 source_submission_id must match snapshot submission_id"
                 )
@@ -463,6 +469,27 @@ class CBEvent(StrictModel):
             and self.latest_snapshot.status is not self.status
         ):
             raise ValueError("explicit latest snapshot status must match event status")
+        event_submission_ids = set(self.submission_ids)
+        for snapshot in self.snapshot_history:
+            source_locations = [
+                *snapshot.sources.values(),
+                *(
+                    candidate.source
+                    for conflict in snapshot.conflicts
+                    for candidate in (
+                        conflict.structured_candidate,
+                        conflict.document_candidate,
+                    )
+                ),
+            ]
+            if any(
+                source.source_type == "document_ai"
+                and source.source_submission_id not in event_submission_ids
+                for source in source_locations
+            ):
+                raise ValueError(
+                    "document_ai source must identify a submission in the event"
+                )
         return self
 
 

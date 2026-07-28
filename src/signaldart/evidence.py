@@ -481,10 +481,18 @@ def validate_f5_change_evidence_coverage(
             for parent in parents
             if parent.claim_code == f"F5_AFTER:{change.field}"
         )
+        before_source_is_bound = (
+            before.source_submission_id
+            == change_vector.from_submission_id
+            or (
+                before.source_type == "document_ai"
+                and before.source_submission_id
+                == change_vector.to_submission_id
+            )
+        )
         if (
             before.submission_id != change_vector.from_submission_id
-            or before.source_submission_id
-            != change_vector.from_submission_id
+            or not before_source_is_bound
             or after.submission_id != change_vector.to_submission_id
             or after.source_submission_id != change_vector.to_submission_id
             or before.normalized_value != change.before

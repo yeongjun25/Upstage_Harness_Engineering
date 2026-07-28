@@ -79,6 +79,8 @@ class PortfolioAggregationContext:
     company_count: int
     query_start_date: date
     query_end_date: date
+    submission_ids: tuple[str, ...] | None = None
+    correction_submission_ids: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -97,6 +99,40 @@ class PortfolioAggregationContext:
             or self.query_start_date > self.query_end_date
         ):
             raise ScopeMixError("query date bounds are invalid")
+        if (self.submission_ids is None) != (
+            self.correction_submission_ids is None
+        ):
+            raise ScopeMixError(
+                "submission IDs and correction submission IDs "
+                "must be provided together"
+            )
+        if self.submission_ids is not None:
+            if (
+                not all(
+                    isinstance(item, str) and item.strip()
+                    for item in self.submission_ids
+                )
+                or len(self.submission_ids) != len(set(self.submission_ids))
+            ):
+                raise ScopeMixError(
+                    "submission IDs must be unique nonblank strings"
+                )
+            assert self.correction_submission_ids is not None
+            if (
+                not all(
+                    isinstance(item, str) and item.strip()
+                    for item in self.correction_submission_ids
+                )
+                or len(self.correction_submission_ids)
+                != len(set(self.correction_submission_ids))
+                or not set(self.correction_submission_ids).issubset(
+                    self.submission_ids
+                )
+            ):
+                raise ScopeMixError(
+                    "correction submission IDs must be a unique subset "
+                    "of submission IDs"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +163,8 @@ def _revalidate_context(context: Any) -> PortfolioAggregationContext:
             company_count=context.company_count,
             query_start_date=context.query_start_date,
             query_end_date=context.query_end_date,
+            submission_ids=context.submission_ids,
+            correction_submission_ids=context.correction_submission_ids,
         )
     except (AttributeError, ScopeMixError, TypeError) as error:
         raise ScopeMixError("aggregation context is invalid") from error
@@ -171,6 +209,30 @@ def _validate_inputs(
         ):
             raise ScopeMixError(
                 f"event {event.event_id} filing_date is outside query bounds"
+            )
+    if context.submission_ids is not None:
+        context_submission_ids = set(context.submission_ids)
+        context_correction_ids = set(
+            context.correction_submission_ids or ()
+        )
+        if not seen_submissions.issubset(context_submission_ids):
+            raise ScopeMixError(
+                "event submissions must belong to context submission IDs"
+            )
+        event_correction_ids = {
+            submission_id
+            for event in events
+            for submission_id in event.submission_ids[1:]
+        }
+        event_original_ids = {
+            event.original_submission_id for event in events
+        }
+        if (
+            not event_correction_ids.issubset(context_correction_ids)
+            or event_original_ids & context_correction_ids
+        ):
+            raise ScopeMixError(
+                "context correction IDs contradict event version roles"
             )
 
     results = tuple(
@@ -411,12 +473,16 @@ def aggregate_portfolio_findings(
     corrected_evidence = _result_evidence(
         corrected_event_ids, results_by_event
     )
-    submission_count = sum(
-        len(event.submission_ids) for event in validated.events
+    submission_count = (
+        len(context.submission_ids)
+        if context.submission_ids is not None
+        else sum(len(event.submission_ids) for event in validated.events)
     )
     event_count = len(validated.events)
-    correction_submission_count = sum(
-        event.correction_count for event in validated.events
+    correction_submission_count = (
+        len(context.correction_submission_ids)
+        if context.correction_submission_ids is not None
+        else sum(event.correction_count for event in validated.events)
     )
 
     metrics: list[PortfolioMetric] = [

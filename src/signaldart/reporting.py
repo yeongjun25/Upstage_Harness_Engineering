@@ -634,11 +634,11 @@ class ClaimLedger:
                 [after.evidence_id],
             )
             before_submission = self.evidence_value(
-                before.source_submission_id or before.submission_id,
+                before.submission_id,
                 [before.evidence_id],
             )
             after_submission = self.evidence_value(
-                after.source_submission_id or after.submission_id,
+                after.submission_id,
                 [after.evidence_id],
             )
             provenance = self.evidence_ids(

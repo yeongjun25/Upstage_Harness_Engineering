@@ -10,7 +10,8 @@ import uuid
 from contextlib import contextmanager
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -19,8 +20,8 @@ from pydantic import ValidationError
 from signaldart.ai_cache import ValidatedJsonCache
 from signaldart.config import load_settings_bytes, load_watchlist_bytes
 from signaldart.document_ai import extract_with_cache as extract_document_with_cache
-from signaldart.event_registry import match_or_create_event, replace_event
-from signaldart.evidence import build_source_evidence_builder
+from signaldart.event_registry import match_or_create_event
+from signaldart.evidence import EvidenceBuilder, build_source_evidence_builder
 from signaldart.financial_pipeline import (
     build_financial_snapshot,
     load_account_mapping,
@@ -39,6 +40,7 @@ from signaldart.schemas import (
     AppSettings,
     CBEvent,
     CBSubmissionSnapshot,
+    ConflictCandidate,
     CorrectionChangeVector,
     DataQuality,
     DisclosureSummary,
@@ -46,20 +48,24 @@ from signaldart.schemas import (
     DocumentExtractionRequest,
     EvidenceDraft,
     EvidenceRecord,
+    EvaluationStatus,
     EventRegistry,
     NarrativeResult,
     ReplayBundle,
     ReplayRunRequest,
     ReplayState,
     ReportingBundle,
+    ReviewPriority,
     RunContext,
     RunFailure,
     RunLog,
     RunStatus,
     RunnerDependencies,
+    SignalEvaluation,
     SolarRequest,
     SolarSignal,
     SourceLocation,
+    StructuredDocumentConflict,
     WarningCode,
     WatchlistEntry,
 )
@@ -271,18 +277,18 @@ def _run_replay_locked(
         tuple[DisclosureSummary, CBSubmissionSnapshot]
     ] = []
     document_fallback_count = 0
+    query_end = bundle.stage.as_of_datetime.date()
+    lookback_days = max(1, settings.monitoring.recent_event_lookback_days)
+    query_start = query_end - timedelta(days=lookback_days - 1)
 
     for submission_id in ordered_new_ids:
         disclosure = disclosure_by_id[submission_id]
         snapshot = snapshot_by_id[submission_id]
-        if any(
-            _depends_on_failed_predecessor(
-                disclosure,
-                snapshot,
-                predecessor_disclosure,
-                predecessor_snapshot,
-            )
-            for predecessor_disclosure, predecessor_snapshot in failed_predecessors
+        if _should_defer_correction(
+            disclosure,
+            snapshot,
+            working_registry,
+            failed_predecessors,
         ):
             failures.append(
                 _Failure(
@@ -340,12 +346,20 @@ def _run_replay_locked(
 
     analyses: list[_EventAnalysis]
     final_analysis_failures: list[_Failure] = []
+    terminal_failed_events: list[
+        tuple[CBEvent, DisclosureSummary | None, _Failure]
+    ] = []
     while True:
         candidate_analyses: list[_EventAnalysis] = []
-        terminal_failures: list[_Failure] = []
+        terminal_failures: list[
+            tuple[CBEvent, DisclosureSummary | None, _Failure]
+        ] = []
         rollback_failures: list[_Failure] = []
         rollback_event_ids: set[str] = set()
         for event in sorted(working_registry.events, key=lambda item: item.event_id):
+            filing_date = event.latest_snapshot.receipt_date
+            if not query_start <= filing_date <= query_end:
+                continue
             disclosure = disclosure_by_id.get(event.latest_submission_id)
             try:
                 if disclosure is None:
@@ -387,11 +401,17 @@ def _run_replay_locked(
                     rollback_event_ids.add(event.event_id)
                     rollback_failures.append(failure)
                 else:
-                    terminal_failures.append(failure)
+                    terminal_failures.append(
+                        (event, disclosure, failure)
+                    )
 
         if not rollback_event_ids:
             analyses = candidate_analyses
-            final_analysis_failures.extend(terminal_failures)
+            terminal_failed_events = terminal_failures
+            final_analysis_failures.extend(
+                failure
+                for _, _, failure in terminal_failures
+            )
             break
 
         final_analysis_failures.extend(rollback_failures)
@@ -406,6 +426,22 @@ def _run_replay_locked(
         )
 
     failures.extend(final_analysis_failures)
+    if failures and not analyses:
+        raise RunnerExecutionError(
+            "all Replay event analyses failed; state was not advanced"
+        )
+    analyses.extend(
+        _failed_event_analysis(
+            event=event,
+            disclosure=disclosure,
+            failure=failure,
+            run_id=run_id,
+            scope=bundle.scope,
+            stage=bundle.stage.name,
+            watchlist=watchlist,
+        )
+        for event, disclosure, failure in terminal_failed_events
+    )
 
     results = [analysis.result for analysis in analyses]
     evidence = _merge_analysis_evidence(analyses)
@@ -416,15 +452,25 @@ def _run_replay_locked(
     ]
     analyzed_events = [analysis.event for analysis in analyses]
 
-    query_end = bundle.stage.as_of_datetime.date()
-    lookback_days = max(1, settings.monitoring.recent_event_lookback_days)
-    query_start = query_end - timedelta(days=lookback_days - 1)
     scope_corp_codes = (
         {entry.corp_code for entry in watchlist}
         if bundle.scope is AnalysisScope.WATCHLIST
         else {item.corp_code for item in bundle.disclosures}
     )
     scope_company_count = len(scope_corp_codes)
+    selected_event_submission_ids = {
+        submission_id
+        for event in analyzed_events
+        for submission_id in event.submission_ids
+    }
+    scoped_disclosures = tuple(
+        disclosure
+        for disclosure in bundle.disclosures
+        if (
+            disclosure.submission_id in selected_event_submission_ids
+            or query_start <= disclosure.receipt_date <= query_end
+        )
+    )
     portfolio = aggregate_portfolio_findings(
         analyzed_events,
         results,
@@ -435,6 +481,15 @@ def _run_replay_locked(
             company_count=scope_company_count,
             query_start_date=query_start,
             query_end_date=query_end,
+            submission_ids=tuple(
+                disclosure.submission_id
+                for disclosure in scoped_disclosures
+            ),
+            correction_submission_ids=tuple(
+                disclosure.submission_id
+                for disclosure in scoped_disclosures
+                if disclosure.is_correction
+            ),
         ),
     )
 
@@ -495,10 +550,6 @@ def _run_replay_locked(
         partial_corps=partial_corps,
         company_universe=scope_corp_codes,
     )
-    if failures and not results:
-        raise RunnerExecutionError(
-            "all Replay event analyses failed; state was not advanced"
-        )
     run_status = (
         RunStatus.PARTIAL_SUCCESS
         if failures
@@ -697,6 +748,39 @@ def _configured_path(raw: str, project_root: Path) -> Path:
     return path if path.is_absolute() else project_root / path
 
 
+def _absolute_unresolved(path: str | Path) -> Path:
+    return Path(os.path.abspath(os.fspath(path)))
+
+
+def _is_link_like(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or bool(
+        callable(is_junction) and is_junction()
+    )
+
+
+def _validate_real_directory_path(path: Path, *, label: str) -> None:
+    current = path
+    while True:
+        try:
+            exists = os.path.lexists(current)
+            if exists and (
+                _is_link_like(current)
+                or not current.is_dir()
+            ):
+                raise RunnerValidationError(
+                    f"writable {label} root must be a real directory path"
+                )
+        except OSError as exc:
+            raise RunnerValidationError(
+                f"could not validate writable {label} root"
+            ) from exc
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+
+
 def _prepare_replay_runtime(
     request: ReplayRunRequest,
     dependencies: RunnerDependencies,
@@ -716,12 +800,13 @@ def _prepare_replay_runtime(
     configured_state_root = _configured_path(
         settings.replay.state_root,
         project_root,
-    ).resolve()
-    output_root = _configured_path(
-        settings.outputs.root_dir,
-        project_root,
-    ).resolve()
-    cache_root = (configured_state_root.parent / "cache").resolve()
+    )
+    output_root = _configured_path(settings.outputs.root_dir, project_root)
+    configured_state_root = _absolute_unresolved(configured_state_root)
+    output_root = _absolute_unresolved(output_root)
+    cache_root = _absolute_unresolved(
+        configured_state_root.parent / "cache"
+    )
     _validate_writable_roots(
         cases_root=cases_root,
         configured_state_root=configured_state_root,
@@ -764,25 +849,30 @@ def _validate_writable_roots(
     fixture_root = cases_root.resolve()
     actual_state_value = getattr(state_store, "root", None)
     actual_state_root = (
-        Path(actual_state_value).resolve()
+        _absolute_unresolved(actual_state_value)
         if actual_state_value is not None
         else None
     )
+    configured_state_root = _absolute_unresolved(configured_state_root)
+    output_root = _absolute_unresolved(output_root)
+    cache_root = _absolute_unresolved(cache_root)
     writable_roots = [
-        ("replay state", configured_state_root.resolve()),
-        ("output", output_root.resolve()),
-        ("runtime cache", cache_root.resolve()),
+        ("replay state", configured_state_root),
+        ("output", output_root),
+        ("runtime cache", cache_root),
     ]
     if (
         actual_state_root is not None
-        and actual_state_root != configured_state_root.resolve()
+        and actual_state_root != configured_state_root
     ):
         writable_roots.append(("injected state store", actual_state_root))
 
     for label, writable_root in writable_roots:
-        if _is_relative_to(writable_root, fixture_root) or _is_relative_to(
+        _validate_real_directory_path(writable_root, label=label)
+        comparable_root = writable_root.resolve()
+        if _is_relative_to(comparable_root, fixture_root) or _is_relative_to(
             fixture_root,
-            writable_root,
+            comparable_root,
         ):
             raise RunnerValidationError(
                 f"writable {label} root must be separate from Replay fixtures"
@@ -790,7 +880,7 @@ def _validate_writable_roots(
 
     if (
         actual_state_root is not None
-        and actual_state_root != configured_state_root.resolve()
+        and actual_state_root != configured_state_root
     ):
         raise RunnerValidationError(
             "injected state store root does not match replay.state_root"
@@ -1025,14 +1115,21 @@ def _process_new_submission(
     )
     if document_result.source != "not_required":
         enriched = _apply_document_result(snapshot, document_result)
-        event = _event_with_latest_snapshot(event, enriched)
+        event = _event_with_latest_snapshot(
+            event,
+            enriched,
+            document_result=document_result,
+        )
 
     existing_event_ids = {item.event_id for item in candidate_registry.events}
     if event.event_id in existing_event_ids:
         if event != next(
             item for item in candidate_registry.events if item.event_id == event.event_id
         ):
-            candidate_registry = replace_event(candidate_registry, event)
+            candidate_registry = _replace_processed_event(
+                candidate_registry,
+                event,
+            )
     else:
         candidate_registry = EventRegistry(
             events=[*candidate_registry.events, event]
@@ -1057,6 +1154,39 @@ def _process_new_submission(
     )
 
 
+def _replace_processed_event(
+    registry: EventRegistry,
+    event: CBEvent,
+) -> EventRegistry:
+    indexes = [
+        index
+        for index, current in enumerate(registry.events)
+        if current.event_id == event.event_id
+    ]
+    if len(indexes) != 1:
+        raise RunnerExecutionError(
+            f"processed event is absent from registry: {event.event_id}"
+        )
+    current = registry.events[indexes[0]]
+    prefix_length = len(current.submission_ids)
+    if (
+        current.corp_code != event.corp_code
+        or current.original_submission_id != event.original_submission_id
+        or event.submission_ids[:prefix_length] != current.submission_ids
+    ):
+        raise RunnerExecutionError(
+            "processed event rewrote its committed identity"
+        )
+    events = list(registry.events)
+    events[indexes[0]] = event
+    try:
+        return EventRegistry(events=events)
+    except ValidationError as exc:
+        raise RunnerExecutionError(
+            f"processed event produced an invalid registry: {exc}"
+        ) from exc
+
+
 def _depends_on_failed_predecessor(
     disclosure: DisclosureSummary,
     snapshot: CBSubmissionSnapshot,
@@ -1077,6 +1207,38 @@ def _depends_on_failed_predecessor(
     return bool(comparable_keys) and all(
         getattr(snapshot, key) == getattr(predecessor_snapshot, key)
         for key in comparable_keys
+    )
+
+
+def _should_defer_correction(
+    disclosure: DisclosureSummary,
+    snapshot: CBSubmissionSnapshot,
+    registry: EventRegistry,
+    failed_predecessors: Sequence[
+        tuple[DisclosureSummary, CBSubmissionSnapshot]
+    ],
+) -> bool:
+    if not disclosure.is_correction or not failed_predecessors:
+        return False
+    try:
+        preview = match_or_create_event(
+            disclosure,
+            snapshot,
+            _clone_registry(registry),
+        )
+    except Exception:
+        # Let normal processing surface the actual matching error.
+        return False
+    if preview.event is not None:
+        return False
+    return any(
+        _depends_on_failed_predecessor(
+            disclosure,
+            snapshot,
+            predecessor_disclosure,
+            predecessor_snapshot,
+        )
+        for predecessor_disclosure, predecessor_snapshot in failed_predecessors
     )
 
 
@@ -1149,6 +1311,9 @@ def _apply_document_result(
                 page=change.source_page,
                 section=change.source_section,
             )
+            payload["raw_values"][change.field] = _document_json_value(
+                change.after
+            )
 
     conflicts = {
         conflict.field_path: conflict for conflict in snapshot.conflicts
@@ -1172,6 +1337,104 @@ def _apply_document_result(
         raise RunnerExecutionError(
             f"Document AI enrichment produced an invalid snapshot: {exc}"
         ) from exc
+
+
+def _apply_document_before(
+    snapshot: CBSubmissionSnapshot,
+    result: DocumentExtractionResult,
+    *,
+    source_submission_id: str,
+) -> CBSubmissionSnapshot:
+    if not result.usable_changes or result.extraction is None:
+        return snapshot
+    payload = snapshot.model_dump(mode="python")
+    presence = dict(payload["field_presence"])
+    sources = dict(payload["sources"])
+    conflicts = {
+        conflict.field_path: conflict for conflict in snapshot.conflicts
+    }
+    warnings = list(snapshot.warning_codes)
+
+    for change in result.extraction.changed_fields:
+        source = SourceLocation(
+            source_type="document_ai",
+            source_submission_id=source_submission_id,
+            page=change.source_page,
+            section=change.source_section,
+        )
+        if change.field in conflicts:
+            if WarningCode.STRUCTURED_DOCUMENT_CONFLICT not in warnings:
+                warnings.append(WarningCode.STRUCTURED_DOCUMENT_CONFLICT)
+            continue
+        if presence[change.field]:
+            structured_value = _snapshot_field_value(snapshot, change.field)
+            if structured_value == change.before:
+                continue
+            structured_source = sources.get(change.field)
+            if structured_source is None:
+                raise RunnerExecutionError(
+                    "present prior snapshot field has no source"
+                )
+            conflicts[change.field] = StructuredDocumentConflict(
+                field_path=change.field,
+                structured_candidate=ConflictCandidate(
+                    value=_document_json_value(structured_value),
+                    source=structured_source,
+                ),
+                document_candidate=ConflictCandidate(
+                    value=_document_json_value(change.before),
+                    source=source,
+                ),
+            )
+            _clear_conflicted_path(
+                payload,
+                change.field,
+                presence,
+                sources,
+            )
+            presence[change.field] = True
+            sources.pop(change.field, None)
+            if WarningCode.STRUCTURED_DOCUMENT_CONFLICT not in warnings:
+                warnings.append(WarningCode.STRUCTURED_DOCUMENT_CONFLICT)
+            continue
+        if not _set_snapshot_path(payload, change.field, change.before):
+            if WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE not in warnings:
+                warnings.append(WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE)
+            continue
+        presence[change.field] = True
+        sources[change.field] = source
+        payload["raw_values"][change.field] = _document_json_value(
+            change.before
+        )
+
+    payload["field_presence"] = presence
+    payload["sources"] = sources
+    payload["conflicts"] = list(conflicts.values())
+    payload["warning_codes"] = warnings
+    try:
+        return CBSubmissionSnapshot.model_validate(payload)
+    except ValidationError as exc:
+        raise RunnerExecutionError(
+            "Document AI before-value enrichment produced an invalid snapshot"
+        ) from exc
+
+
+def _snapshot_field_value(
+    snapshot: CBSubmissionSnapshot,
+    path: str,
+) -> Any:
+    value: Any = snapshot
+    for component in path.split("."):
+        value = getattr(value, component) if value is not None else None
+    return value
+
+
+def _document_json_value(value: Any) -> Any:
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    return value
 
 
 def _set_snapshot_path(payload: dict[str, Any], path: str, value: Any) -> bool:
@@ -1231,8 +1494,16 @@ def _clear_conflicted_path(
 def _event_with_latest_snapshot(
     event: CBEvent,
     snapshot: CBSubmissionSnapshot,
+    *,
+    document_result: DocumentExtractionResult,
 ) -> CBEvent:
     history = [*event.snapshot_history[:-1], snapshot]
+    if len(history) >= 2:
+        history[-2] = _apply_document_before(
+            history[-2],
+            document_result,
+            source_submission_id=snapshot.submission_id,
+        )
     status = snapshot.status or event.status
     try:
         return CBEvent.model_validate(
@@ -1363,6 +1634,113 @@ def _analyse_event(
         result=result,
         evidence=evidence,
         vector=vector,
+    )
+
+
+def _failed_event_analysis(
+    *,
+    event: CBEvent,
+    disclosure: DisclosureSummary | None,
+    failure: _Failure,
+    run_id: str,
+    scope: AnalysisScope,
+    stage: str,
+    watchlist: Sequence[WatchlistEntry],
+) -> _EventAnalysis:
+    builder = EvidenceBuilder(run_id, replay_stage=stage)
+    sources = [
+        builder.add_source(
+            EvidenceDraft(
+                run_id=run_id,
+                corp_code=event.corp_code,
+                event_id=event.event_id,
+                submission_id=event.latest_submission_id,
+                claim_code=claim_code,
+                source_type="event_registry",
+                source_submission_id=event.latest_submission_id,
+                field_or_account=field_or_account,
+                normalized_value=value,
+            )
+        )
+        for claim_code, field_or_account, value in (
+            ("EVENT_ID", "event_id", event.event_id),
+            (
+                "LATEST_SUBMISSION",
+                "latest_submission_id",
+                event.latest_submission_id,
+            ),
+            (
+                "FILING_DATE",
+                "latest_snapshot.receipt_date",
+                event.latest_snapshot.receipt_date,
+            ),
+        )
+    ]
+    failure_code = _failure_error_code(failure.error)
+    calculation = builder.add_calculation(
+        EvidenceDraft(
+            run_id=run_id,
+            corp_code=event.corp_code,
+            event_id=event.event_id,
+            submission_id=event.latest_submission_id,
+            claim_code="FAILED_ANALYSIS",
+            source_type="calculation",
+            source_submission_id=event.latest_submission_id,
+            field_or_account="data_quality",
+            formula="terminal committed-event analysis failure",
+            result={
+                "data_quality": DataQuality.FAILED.value,
+                "error_code": failure_code,
+            },
+        ),
+        tuple(source.evidence_id for source in sources),
+    )
+    signals = [
+        SignalEvaluation(
+            code=code,
+            evaluation_status=(
+                EvaluationStatus.NOT_APPLICABLE
+                if code == "F5" and event.correction_count == 0
+                else EvaluationStatus.NOT_EVALUATED
+            ),
+        )
+        for code in ("F1", "F2", "F3", "F4", "F5")
+    ]
+    corp_name = next(
+        (
+            item.corp_name
+            for item in watchlist
+            if item.corp_code == event.corp_code
+        ),
+        (
+            disclosure.corp_name
+            if disclosure is not None and disclosure.corp_name
+            else event.corp_code
+        ),
+    )
+    result = AnalysisResult(
+        event_id=event.event_id,
+        scope=scope,
+        corp_code=event.corp_code,
+        corp_name=corp_name,
+        latest_submission_id=event.latest_submission_id,
+        filing_date=event.latest_snapshot.receipt_date,
+        review_priority=ReviewPriority.REVIEW,
+        data_quality=DataQuality.FAILED,
+        signals=signals,
+        correction_count=event.correction_count,
+        evidence_ids=sorted(
+            [
+                calculation.evidence_id,
+                *(source.evidence_id for source in sources),
+            ]
+        ),
+    )
+    return _EventAnalysis(
+        event=event,
+        result=result,
+        evidence=builder.records,
+        vector=None,
     )
 
 

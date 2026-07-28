@@ -564,6 +564,12 @@ def test_daily_review_renders_f5_before_after_values_with_evidence_ids() -> None
         "EV-F5-BEFORE-DATE",
         claim_code="F5_BEFORE:payment_date",
         normalized_value=date(2026, 8, 1),
+    ).model_copy(
+        update={
+            "submission_id": "20260701000001",
+            "source_type": "document_ai",
+            "source_submission_id": SUBMISSION_ID,
+        }
     )
     after = evidence_record(
         "EV-F5-AFTER-DATE",
@@ -585,4 +591,8 @@ def test_daily_review_renders_f5_before_after_values_with_evidence_ids() -> None
     )
 
     assert "payment_date: 2026-08-01 → 2026-09-15" in text
+    assert (
+        "접수번호 20260701000001 → 20260710000002"
+        in text
+    )
     assert "EV-F5-AFTER-DATE|EV-F5-BEFORE-DATE|EV-F5-DIFF-DATE" in text
