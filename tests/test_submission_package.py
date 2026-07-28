@@ -763,6 +763,27 @@ def test_secret_scan_does_not_blanket_skip_superpowers(tmp_path: Path) -> None:
     assert ".superpowers/user-content/credential.txt" in _scan_secrets(package)
 
 
+def test_secret_scan_skips_nested_worktrees_and_vendored_dependencies(
+    tmp_path: Path,
+) -> None:
+    package = tmp_path / "package"
+    for relative in (
+        ".worktrees/other-checkout/review.diff",
+        "node_modules/example/vendor.js",
+    ):
+        path = package / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "UPSTAGE_API_KEY="
+            + "sk-"
+            + "live-"
+            + "1234567890abcdefghijklmnop\n",
+            encoding="utf-8",
+        )
+
+    assert _scan_secrets(package) == ()
+
+
 def test_manifest_tamper_and_secret_or_live_claim_are_detected(
     tmp_path: Path,
 ) -> None:

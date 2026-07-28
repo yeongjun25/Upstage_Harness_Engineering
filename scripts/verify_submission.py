@@ -196,10 +196,12 @@ _POSITIVE_CAPABILITY_CLAIMS = (
 )
 _SKIP_SECRET_DIRECTORIES = {
     ".git",
+    ".worktrees",
     ".venv",
     "__pycache__",
     ".pytest_cache",
     ".ruff_cache",
+    "node_modules",
 }
 _SKIP_SECRET_RELATIVE_DIRECTORIES = {
     # Local implementation reports are ignored by Git and are not submission
