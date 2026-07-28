@@ -15,6 +15,7 @@ from signaldart.schemas import (
     CBEvent,
     CBSubmissionSnapshot,
     ConflictCandidate,
+    EventStatus,
     EventRegistry,
     ReplayState,
     SourceLocation,
@@ -285,7 +286,7 @@ def test_commit_rejects_document_source_submission_not_marked_processed(
 
     with pytest.raises(
         StateCommitError,
-        match="rewrite committed history",
+        match="registry submissions must be processed",
     ):
         store.commit(
             "case-a",
@@ -414,6 +415,96 @@ def test_commit_rejects_arbitrary_committed_prefix_rewrite(
             "case-a",
             candidate_state,
             EventRegistry(events=[candidate_event]),
+            expected_state=initial,
+        )
+
+
+def test_commit_rejects_event_status_rewrite_without_new_snapshot(
+    tmp_path: Path,
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    original = event_factory(correction_count=0)
+    snapshot = original.latest_snapshot
+    presence = dict(snapshot.field_presence)
+    sources = dict(snapshot.sources)
+    presence["status"] = False
+    sources.pop("status")
+    snapshot = CBSubmissionSnapshot.model_validate(
+        snapshot.model_copy(
+            update={
+                "status": None,
+                "field_presence": presence,
+                "sources": sources,
+            }
+        ).model_dump(mode="python")
+    )
+    original = CBEvent.model_validate(
+        original.model_copy(
+            update={
+                "latest_snapshot": snapshot,
+                "snapshot_history": (snapshot,),
+            }
+        ).model_dump(mode="python")
+    )
+    initial = store.commit(
+        "case-a",
+        _state(
+            "case-a",
+            processed_submission_ids=[original.original_submission_id],
+        ),
+        EventRegistry(events=[original]),
+    )
+    rewritten = CBEvent.model_validate(
+        original.model_copy(
+            update={"status": EventStatus.WITHDRAWN}
+        ).model_dump(mode="python")
+    )
+
+    with pytest.raises(StateCommitError, match="rewrite committed history"):
+        store.commit(
+            "case-a",
+            _state(
+                "case-a",
+                stage="T2",
+                processed_submission_ids=[original.original_submission_id],
+                run_id="run-t2",
+            ),
+            EventRegistry(events=[rewritten]),
+            expected_state=initial,
+        )
+
+
+def test_commit_rejects_any_appended_registry_version_not_processed(
+    tmp_path: Path,
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    original = event_factory(correction_count=0)
+    initial = store.commit(
+        "case-a",
+        _state(
+            "case-a",
+            processed_submission_ids=[original.original_submission_id],
+        ),
+        EventRegistry(events=[original]),
+    )
+    candidate = event_factory(correction_count=2)
+
+    with pytest.raises(
+        StateCommitError,
+        match="registry submissions must be processed",
+    ):
+        store.commit(
+            "case-a",
+            _state(
+                "case-a",
+                stage="T2",
+                processed_submission_ids=[
+                    "20260710000001",
+                    "20260710000002",
+                ],
+                run_id="run-t2",
+            ),
+            EventRegistry(events=[candidate]),
             expected_state=initial,
         )
 
@@ -651,12 +742,12 @@ def test_state_marker_post_rename_verification_failure_acknowledges_commit(
             run_id="run-001",
             processed_submission_ids=["20260710000001"],
         ),
-        _registry(),
+        _registry(correction_count=0),
     )
 
     loaded_state, loaded_registry = ReplayStateStore(root).load("case-a")
     assert loaded_state == committed
-    assert loaded_registry == _registry()
+    assert loaded_registry == _registry(correction_count=0)
 
 
 def test_load_recovers_previous_registry_after_process_crash(tmp_path: Path) -> None:
@@ -713,7 +804,7 @@ def test_first_interrupted_commit_recovers_to_empty_state(tmp_path: Path) -> Non
         ReplayStateStore(root, fault_injector=crash).commit(
             "case-a",
             _state("case-a"),
-            _registry(),
+            _registry(correction_count=0),
         )
 
     recovered_state, recovered_registry = ReplayStateStore(root).load("case-a")
@@ -1027,7 +1118,10 @@ def test_same_case_concurrent_stale_commits_cannot_both_succeed(
                 "case-a",
                 _state(
                     "case-a",
-                    processed_submission_ids=["sub-a"],
+                    processed_submission_ids=[
+                        "20260710000001",
+                        "20260710000002",
+                    ],
                     run_id="run-a",
                 ),
                 _registry(event_id="evt-a"),
@@ -1042,7 +1136,10 @@ def test_same_case_concurrent_stale_commits_cannot_both_succeed(
                 "case-a",
                 _state(
                     "case-a",
-                    processed_submission_ids=["sub-b"],
+                    processed_submission_ids=[
+                        "20260710000001",
+                        "20260710000002",
+                    ],
                     run_id="run-b",
                 ),
                 _registry(event_id="evt-b"),
@@ -1069,7 +1166,10 @@ def test_same_case_concurrent_stale_commits_cannot_both_succeed(
     assert isinstance(outcomes["b"], StateCommitError)
     state, registry = ReplayStateStore(state_root).load("case-a")
     assert state.last_run_id == "run-a"
-    assert state.processed_submission_ids == ["sub-a"]
+    assert state.processed_submission_ids == [
+        "20260710000001",
+        "20260710000002",
+    ]
     assert [event.event_id for event in registry.events] == ["evt-a"]
 
 

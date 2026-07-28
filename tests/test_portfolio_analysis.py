@@ -22,8 +22,11 @@ from signaldart.schemas import (
     AnalysisScope,
     CBEvent,
     ChangeDimension,
+    ConfidenceLevel,
+    CorrectionKind,
     CorrectionChangeVector,
     DataQuality,
+    DisclosureSummary,
     EvidenceDraft,
     EvaluationStatus,
     FieldChange,
@@ -31,6 +34,7 @@ from signaldart.schemas import (
     PortfolioMetric,
     ReviewPriority,
     SignalEvaluation,
+    SourceLocation,
     WarningCode,
 )
 from tests.factories import event_factory
@@ -77,6 +81,65 @@ def aggregation_context(
         company_count=company_count,
         query_start_date=query_start_date,
         query_end_date=query_end_date,
+    )
+
+
+def typed_submission_context(
+    event: CBEvent,
+    *,
+    evidence_mutation: dict[str, object] | None = None,
+    extra_evidence: bool = False,
+) -> PortfolioAggregationContext:
+    snapshot = event.snapshot_history[0]
+    submission = DisclosureSummary(
+        submission_id=snapshot.submission_id,
+        corp_code=event.corp_code,
+        corp_name="Example Corp",
+        receipt_date=snapshot.receipt_date,
+        raw_report_name="전환사채권발행결정",
+        normalized_type="convertible_bond_issuance_decision",
+        is_correction=False,
+        correction_kind=CorrectionKind.NONE,
+    )
+    builder = EvidenceBuilder(
+        run_id="run-portfolio",
+        replay_stage="T2",
+    )
+    record = builder.add_source(
+        EvidenceDraft(
+            run_id=builder.run_id,
+            corp_code=event.corp_code,
+            event_id=event.event_id,
+            submission_id=submission.submission_id,
+            claim_code="PORTFOLIO_SUBMISSION",
+            source_type="disclosure_registry",
+            source_submission_id=submission.submission_id,
+            field_or_account="submission_id",
+            normalized_value=submission.submission_id,
+        )
+    )
+    if evidence_mutation:
+        record = record.model_copy(update=evidence_mutation)
+    evidence = [record]
+    if extra_evidence:
+        evidence.append(
+            record.model_copy(
+                update={
+                    "evidence_id": "EV-EXTRA",
+                    "submission_id": None,
+                }
+            )
+        )
+    return PortfolioAggregationContext(
+        run_id=builder.run_id,
+        scope=AnalysisScope.WATCHLIST,
+        company_count=1,
+        query_start_date=date(2026, 1, 1),
+        query_end_date=date(2026, 12, 31),
+        submissions=(submission,),
+        submission_evidence=tuple(evidence),
+        company_corp_codes=(event.corp_code,),
+        stage="T2",
     )
 
 
@@ -320,6 +383,57 @@ def test_public_boundary_revalidates_a_mutated_context() -> None:
 
     with pytest.raises(ScopeMixError, match="context"):
         aggregate_portfolio_findings((), (), (), context)
+
+
+def test_typed_submission_evidence_rejects_unbound_extra_record() -> None:
+    event = portfolio_event(
+        "evt-submission-extra",
+        submission_prefix="202607100000",
+    )
+
+    with pytest.raises(ScopeMixError, match="cover every"):
+        aggregate_portfolio_findings(
+            (event,),
+            (result_for(event),),
+            (),
+            typed_submission_context(event, extra_evidence=True),
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"raw_value": "invented"},
+        {"unit": "submission"},
+        {"formula": "invented"},
+        {"result": 1},
+        {
+            "source_location": SourceLocation(
+                source_type="fixture",
+                source_path="invented.json",
+            )
+        },
+        {"confidence": ConfidenceLevel.HIGH},
+    ],
+)
+def test_typed_submission_evidence_requires_exact_source_shape(
+    mutation: dict[str, object],
+) -> None:
+    event = portfolio_event(
+        "evt-submission-shape",
+        submission_prefix="202607100001",
+    )
+
+    with pytest.raises(ScopeMixError, match="bound to its disclosure"):
+        aggregate_portfolio_findings(
+            (event,),
+            (result_for(event),),
+            (),
+            typed_submission_context(
+                event,
+                evidence_mutation=mutation,
+            ),
+        )
 
 
 def test_empty_scope_emits_all_metrics_zero_rows_and_explicit_limitations() -> None:

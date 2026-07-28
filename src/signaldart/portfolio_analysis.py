@@ -366,7 +366,11 @@ def _validate_inputs(
                 evidence_by_submission[record.submission_id].append(
                     record
                 )
-        if set(evidence_by_submission) != set(context_submissions):
+        if (
+            len(context.submission_evidence)
+            != len(context_submissions)
+            or set(evidence_by_submission) != set(context_submissions)
+        ):
             raise ScopeMixError(
                 "submission evidence must cover every typed submission exactly"
             )
@@ -393,7 +397,13 @@ def _validate_inputs(
                 or record.source_type != "disclosure_registry"
                 or record.source_submission_id != submission_id
                 or record.field_or_account != "submission_id"
+                or record.raw_value is not None
                 or record.normalized_value != submission_id
+                or record.unit is not None
+                or record.formula is not None
+                or record.result is not None
+                or record.source_location is not None
+                or record.confidence is not None
                 or record.parent_evidence_ids
             ):
                 raise ScopeMixError(

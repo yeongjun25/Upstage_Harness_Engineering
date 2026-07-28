@@ -34,6 +34,7 @@ from signaldart.schemas import (
     WarningCode,
 )
 from signaldart.state_store import ReplayStateStore, StateCommitError
+from tests.factories import event_factory
 from tests.test_output_contracts import evidence_record
 from tests.test_replay_integration import (
     CASE_SOURCE,
@@ -181,6 +182,44 @@ def _loader_with_two_corrections(
     )
 
 
+def _loader_with_recent_distinct_history(
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    bundle = load_replay_case(cases_root, case_id, stage)
+    history = event_factory(
+        correction_count=0,
+        event_id="history-20260708",
+        receipt_date=date(2026, 7, 8),
+        submission_prefix="202607080000",
+    )
+    return ReplayBundle.model_validate(
+        bundle.model_copy(
+            update={"history_events": (history,)}
+        ).model_dump(mode="python")
+    )
+
+
+def _loader_with_older_history_inside_400_days(
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    bundle = load_replay_case(cases_root, case_id, stage)
+    history = event_factory(
+        correction_count=0,
+        event_id="history-20250625",
+        receipt_date=date(2025, 6, 25),
+        submission_prefix="202506250000",
+    )
+    return ReplayBundle.model_validate(
+        bundle.model_copy(
+            update={"history_events": (history,)}
+        ).model_dump(mode="python")
+    )
+
+
 def test_t1_t2_and_same_t2_rerun_are_idempotent_with_unique_outputs(
     tmp_path: Path,
 ) -> None:
@@ -315,6 +354,88 @@ def test_selected_correction_counts_its_pre_window_original_version(
     assert portfolio.submission_count == 2
     assert portfolio.correction_submission_count == 1
     assert portfolio.event_count == 1
+
+
+def test_f1_short_lookback_excludes_corrected_current_original(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_recent_distinct_history,
+    )
+    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
+    payload["monitoring"]["recent_event_lookback_days"] = 5
+    harness.config_path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    run_replay(
+        request(harness, "T2", reset_state=True),
+        harness.dependencies,
+    )
+
+    signal = next(
+        item
+        for item in harness.reporter.bundles[-1].results[0].signals
+        if item.code == "F1"
+    )
+    assert signal.value == 1
+    assert signal.evaluation_status == "not_triggered"
+
+
+def test_f1_long_lookback_accepts_history_older_than_365_days(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_older_history_inside_400_days,
+    )
+    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
+    payload["monitoring"]["recent_event_lookback_days"] = 400
+    harness.config_path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    result = run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    signal = next(
+        item
+        for item in harness.reporter.bundles[-1].results[0].signals
+        if item.code == "F1"
+    )
+    assert result.events_processed == 1
+    assert signal.value == 2
+    assert signal.evaluation_status == "triggered"
+
+
+def test_f1_zero_config_uses_one_day_effective_window(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
+    payload["monitoring"]["recent_event_lookback_days"] = 0
+    harness.config_path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    window_evidence = [
+        record
+        for record in harness.reporter.bundles[-1].evidence
+        if record.claim_code == "F1_WINDOW"
+    ]
+    assert len(window_evidence) == 1
+    assert window_evidence[0].normalized_value == 1
 
 
 def test_pilot_company_count_comes_from_pilot_case_not_watchlist(
@@ -1006,6 +1127,37 @@ def _loader_with_document_only_payment_dates(
     )
 
 
+def _loader_with_document_only_counterparty_metadata(
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    bundle = _loader_with_correction_document(cases_root, case_id, stage)
+    snapshots = []
+    for snapshot in bundle.cb_records:
+        presence = dict(snapshot.field_presence)
+        sources = dict(snapshot.sources)
+        raw_values = dict(snapshot.raw_values)
+        presence["counterparty_metadata"] = False
+        sources.pop("counterparty_metadata", None)
+        raw_values.pop("counterparty_metadata", None)
+        snapshots.append(
+            snapshot.model_copy(
+                update={
+                    "counterparty_metadata": {},
+                    "field_presence": presence,
+                    "sources": sources,
+                    "raw_values": raw_values,
+                }
+            )
+        )
+    return ReplayBundle.model_validate(
+        bundle.model_copy(update={"cb_records": snapshots}).model_dump(
+            mode="python"
+        )
+    )
+
+
 def _loader_with_prior_structured_payment_only(
     cases_root: Path,
     case_id: str,
@@ -1029,6 +1181,38 @@ def _loader_with_prior_structured_payment_only(
                     "payment_date": None,
                     "field_presence": presence,
                     "sources": sources,
+                    "raw_values": raw_values,
+                }
+            )
+        )
+    return ReplayBundle.model_validate(
+        bundle.model_copy(update={"cb_records": snapshots}).model_dump(
+            mode="python"
+        )
+    )
+
+
+def _loader_with_prior_explicit_null_payment(
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    bundle = _loader_with_prior_structured_payment_only(
+        cases_root,
+        case_id,
+        stage,
+    )
+    snapshots = []
+    for snapshot in bundle.cb_records:
+        if snapshot.submission_id != "20260701000001":
+            snapshots.append(snapshot)
+            continue
+        raw_values = dict(snapshot.raw_values)
+        raw_values["payment_date"] = None
+        snapshots.append(
+            snapshot.model_copy(
+                update={
+                    "payment_date": None,
                     "raw_values": raw_values,
                 }
             )
@@ -1074,6 +1258,55 @@ def _loader_with_prior_collateral_details(
                         exists=True,
                         amount_krw=100,
                         provider="Example Provider",
+                    ),
+                    "field_presence": presence,
+                    "sources": sources,
+                    "raw_values": raw_values,
+                }
+            )
+        )
+    return ReplayBundle.model_validate(
+        bundle.model_copy(update={"cb_records": snapshots}).model_dump(
+            mode="python"
+        )
+    )
+
+
+def _loader_with_ordered_collateral_fields(
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    bundle = _loader_with_correction_document(cases_root, case_id, stage)
+    snapshots = []
+    for snapshot in bundle.cb_records:
+        is_original = snapshot.submission_id == "20260701000001"
+        presence = dict(snapshot.field_presence)
+        sources = dict(snapshot.sources)
+        raw_values = dict(snapshot.raw_values)
+        template_source = snapshot.sources["amount_krw"]
+        presence["collateral.exists"] = True
+        sources["collateral.exists"] = template_source.model_copy(
+            update={"source_path": "cvbdIsDecsn.collateral.exists"}
+        )
+        raw_values["collateral.exists"] = True
+        amount = None if is_original else 200
+        if amount is not None:
+            presence["collateral.amount_krw"] = True
+            sources[
+                "collateral.amount_krw"
+            ] = template_source.model_copy(
+                update={
+                    "source_path": "cvbdIsDecsn.collateral.amount_krw"
+                }
+            )
+            raw_values["collateral.amount_krw"] = amount
+        snapshots.append(
+            snapshot.model_copy(
+                update={
+                    "collateral": CollateralTerms(
+                        exists=True,
+                        amount_krw=amount,
                     ),
                     "field_presence": presence,
                     "sources": sources,
@@ -1176,6 +1409,110 @@ class NullBeforeDocumentExtractor:
                     source_page=2,
                     source_section=None,
                 )
+            ],
+        )
+
+
+class NullCollateralBeforeExtractor:
+    adapter_version = "upstage-document-parse-v1"
+    network_capable = False
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def extract(self, request: Any) -> DocumentExtraction:
+        self.calls += 1
+        return DocumentExtraction(
+            submission_id=request.submission_id,
+            changed_fields=[
+                DocumentChangedField(
+                    field="collateral.exists",
+                    before=None,
+                    after=True,
+                    evidence_text="담보 여부 신규 기재",
+                    source_page=4,
+                    source_section=None,
+                )
+            ],
+        )
+
+
+class NullCounterpartyMetadataBeforeExtractor:
+    adapter_version = "upstage-document-parse-v1"
+    network_capable = False
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def extract(self, request: Any) -> DocumentExtraction:
+        self.calls += 1
+        return DocumentExtraction(
+            submission_id=request.submission_id,
+            changed_fields=[
+                DocumentChangedField(
+                    field="counterparty_metadata",
+                    before=None,
+                    after={"country": "KR"},
+                    evidence_text="인수인 정보 신규 기재",
+                    source_page=5,
+                    source_section=None,
+                )
+            ],
+        )
+
+
+class OrderedCollateralExtractor:
+    adapter_version = "upstage-document-parse-v1"
+    network_capable = False
+
+    def extract(self, request: Any) -> DocumentExtraction:
+        return DocumentExtraction(
+            submission_id=request.submission_id,
+            changed_fields=[
+                DocumentChangedField(
+                    field="collateral.amount_krw",
+                    before=100,
+                    after=200,
+                    evidence_text="담보금액 정정",
+                    source_page=3,
+                    source_section=None,
+                ),
+                DocumentChangedField(
+                    field="collateral.exists",
+                    before=False,
+                    after=True,
+                    evidence_text="담보 여부 정정",
+                    source_page=4,
+                    source_section=None,
+                ),
+            ],
+        )
+
+
+class DuplicatePaymentDocumentExtractor:
+    adapter_version = "upstage-document-parse-v1"
+    network_capable = False
+
+    def extract(self, request: Any) -> DocumentExtraction:
+        return DocumentExtraction(
+            submission_id=request.submission_id,
+            changed_fields=[
+                DocumentChangedField(
+                    field="payment_date",
+                    before="2026-09-01",
+                    after="2026-10-01",
+                    evidence_text="첫 행",
+                    source_page=2,
+                    source_section=None,
+                ),
+                DocumentChangedField(
+                    field="payment_date",
+                    before="2026-09-15",
+                    after="2026-10-15",
+                    evidence_text="중복 행",
+                    source_page=3,
+                    source_section=None,
+                ),
             ],
         )
 
@@ -1325,6 +1662,31 @@ def test_document_ai_prior_conflict_commits_after_normal_t1_then_t2(
     )
 
 
+def test_document_ai_explicit_null_structured_value_can_be_quarantined(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_prior_explicit_null_payment,
+        document_extractor=BeforeAfterDocumentExtractor(),
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    result = run_replay(request(harness, "T2"), harness.dependencies)
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    prior, current = registry.events[0].snapshot_history
+    assert result.events_processed == 1
+    assert prior.payment_date is None
+    assert prior.conflicts[0].structured_candidate.value is None
+    assert prior.conflicts[0].document_candidate.value == "2026-09-01"
+    assert current.payment_date == date(2026, 10, 1)
+
+
 def test_document_ai_unsupported_nested_before_does_not_rewrite_prior_warning(
     tmp_path: Path,
 ) -> None:
@@ -1378,6 +1740,132 @@ def test_document_ai_explicit_null_before_commits_as_known_absence(
     assert prior.raw_values["payment_date"] is None
     assert prior.sources["payment_date"].source_type == "document_ai"
     assert current.payment_date == date(2026, 10, 1)
+
+
+def test_document_ai_null_collateral_before_commits_and_reruns(
+    tmp_path: Path,
+) -> None:
+    extractor = NullCollateralBeforeExtractor()
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_correction_document,
+        document_extractor=extractor,
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    result = run_replay(request(harness, "T2"), harness.dependencies)
+    rerun = run_replay(request(harness, "T2"), harness.dependencies)
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    prior, current = registry.events[0].snapshot_history
+    assert result.events_processed == 1
+    assert rerun.new_submissions_found == 0
+    assert extractor.calls == 1
+    assert prior.collateral is None
+    assert prior.field_presence["collateral.exists"] is True
+    assert prior.raw_values["collateral.exists"] is None
+    assert (
+        prior.sources["collateral.exists"].source_submission_id
+        == current.submission_id
+    )
+    assert current.collateral is not None
+    assert current.collateral.exists is True
+
+
+def test_document_ai_null_counterparty_metadata_before_commits_and_reruns(
+    tmp_path: Path,
+) -> None:
+    extractor = NullCounterpartyMetadataBeforeExtractor()
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_document_only_counterparty_metadata,
+        document_extractor=extractor,
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    result = run_replay(request(harness, "T2"), harness.dependencies)
+    rerun = run_replay(request(harness, "T2"), harness.dependencies)
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    prior, current = registry.events[0].snapshot_history
+    assert result.events_processed == 1
+    assert rerun.new_submissions_found == 0
+    assert extractor.calls == 1
+    assert prior.counterparty_metadata == {}
+    assert prior.field_presence["counterparty_metadata"] is True
+    assert prior.raw_values["counterparty_metadata"] is None
+    assert (
+        prior.sources["counterparty_metadata"].source_submission_id
+        == current.submission_id
+    )
+    assert current.counterparty_metadata == {"country": "KR"}
+
+
+def test_document_ai_collateral_order_clears_transient_prior_raw_values(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_ordered_collateral_fields,
+        document_extractor=OrderedCollateralExtractor(),
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    result = run_replay(request(harness, "T2"), harness.dependencies)
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    prior, current = registry.events[0].snapshot_history
+    assert result.events_processed == 1
+    assert prior.collateral is None
+    assert [conflict.field_path for conflict in prior.conflicts] == [
+        "collateral.exists"
+    ]
+    assert not any(
+        path.startswith("collateral.") for path in prior.raw_values
+    )
+    assert current.collateral is not None
+    assert current.collateral.amount_krw == 200
+
+
+def test_document_ai_duplicate_changed_field_fails_closed(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_document_only_payment_dates,
+        document_extractor=DuplicatePaymentDocumentExtractor(),
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    result = run_replay(request(harness, "T2"), harness.dependencies)
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    assert result.events_processed == 1
+    assert registry.events[0].correction_count == 1
+    assert all(
+        snapshot.payment_date is None
+        for snapshot in registry.events[0].snapshot_history
+    )
+    assert (
+        WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE
+        in result.warnings
+    )
 
 
 def test_document_ai_collateral_root_conflict_clears_prior_details_on_t2(

@@ -221,7 +221,11 @@ def test_coverage_rejects_a_calculation_phase_record_used_as_a_source_root() -> 
 @pytest.mark.parametrize(
     ("code", "source_claims", "calculation_claims"),
     [
-        ("F1", ("F1_EVENT", "F1_EVENT"), ("F1_COUNT",)),
+        (
+            "F1",
+            ("F1_WINDOW", "F1_EVENT", "F1_EVENT"),
+            ("F1_COUNT",),
+        ),
         ("F3", ("F3_CURRENT", "F3_PRIOR"), ("F3_RESULT",)),
         (
             "F4",
@@ -241,7 +245,7 @@ def test_triggered_signal_requires_complete_semantic_parent_chain(
 ) -> None:
     builder = evidence.EvidenceBuilder(run_id="run-a")
     source_values = (
-        (date(2026, 7, 1), date(2026, 7, 10))
+        (365, date(2026, 7, 1), date(2026, 7, 10))
         if code == "F1"
         else tuple(index + 1 for index in range(len(source_claims)))
     )
@@ -265,7 +269,10 @@ def test_triggered_signal_requires_complete_semantic_parent_chain(
                 update={
                     "formula": "deterministic formula",
                     "result": (
-                        len(source_claims)
+                        sum(
+                            item == "F1_EVENT"
+                            for item in source_claims
+                        )
                         if claim == "F1_COUNT"
                         else {"material": True}
                         if claim == "F5_DIFF"

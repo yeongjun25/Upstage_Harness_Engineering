@@ -1481,7 +1481,13 @@ def _apply_document_result(
     )
     for field_path in result.conflicts:
         path = field_path.field_path
-        _clear_conflicted_path(payload, path, presence, sources)
+        _clear_conflicted_path(
+            payload,
+            path,
+            presence,
+            sources,
+            payload["raw_values"],
+        )
         presence[path] = True
         sources.pop(path, None)
 
@@ -1549,6 +1555,7 @@ def _apply_document_before(
                 change.field,
                 presence,
                 sources,
+                payload["raw_values"],
             )
             presence[change.field] = True
             sources.pop(change.field, None)
@@ -1596,7 +1603,11 @@ def _document_json_value(value: Any) -> Any:
 def _set_snapshot_path(payload: dict[str, Any], path: str, value: Any) -> bool:
     parts = path.split(".")
     if len(parts) == 1:
-        payload[path] = value
+        payload[path] = (
+            {}
+            if path == "counterparty_metadata" and value is None
+            else value
+        )
         return True
     root, leaf = parts
     nested = payload.get(root)
@@ -1608,6 +1619,9 @@ def _set_snapshot_path(payload: dict[str, Any], path: str, value: Any) -> bool:
         if nested is None:
             if leaf != "exists":
                 return False
+            if value is None:
+                payload[root] = None
+                return True
             nested = {
                 "exists": value,
                 "collateral_type": None,
@@ -1629,6 +1643,7 @@ def _clear_conflicted_path(
     path: str,
     presence: dict[str, bool],
     sources: dict[str, Any],
+    raw_values: dict[str, Any],
 ) -> None:
     parts = path.split(".")
     if len(parts) == 1:
@@ -1642,6 +1657,7 @@ def _clear_conflicted_path(
             if candidate_path.startswith("collateral."):
                 presence[candidate_path] = False
                 sources.pop(candidate_path, None)
+                raw_values.pop(candidate_path, None)
         return
     if isinstance(nested, dict):
         nested[leaf] = None
@@ -1688,6 +1704,10 @@ def _analyse_event(
     watchlist: Sequence[WatchlistEntry],
     account_mapping: Mapping[str, Any],
 ) -> _EventAnalysis:
+    effective_lookback_days = max(
+        1,
+        settings.monitoring.recent_event_lookback_days,
+    )
     selection = select_latest_financial_report(
         bundle.financial_candidates,
         disclosure,
@@ -1707,7 +1727,7 @@ def _analyse_event(
         event=event,
         registry=registry,
         fixture_history=bundle.history_events,
-        lookback_days=settings.monitoring.recent_event_lookback_days,
+        lookback_days=effective_lookback_days,
     )
     corp_name = next(
         (
@@ -1737,6 +1757,7 @@ def _analyse_event(
         financial_snapshot=financial_snapshot,
         recent_event_count=len(recent_events),
         recent_events=recent_events,
+        recent_event_lookback_days=effective_lookback_days,
         f1_history_complete=True,
         change_vector=provisional,
         warning_codes=warning_codes,
@@ -1956,12 +1977,9 @@ def _recent_events(
             item
             for item in combined.values()
             if item.corp_code == event.corp_code
-            and (
-                item.event_id == event.event_id
-                or earliest
-                <= item.snapshot_history[0].receipt_date
-                <= event.latest_snapshot.receipt_date
-            )
+            and earliest
+            <= item.snapshot_history[0].receipt_date
+            <= event.latest_snapshot.receipt_date
         ),
         key=lambda item: item.event_id,
     )

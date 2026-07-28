@@ -178,8 +178,17 @@ def normalise_document_extraction(value: DocumentExtraction | dict[str, Any]) ->
     else:
         raise DocumentExtractionError("document provider returned an unsupported type")
     try:
+        changed_fields = [
+            _coerce_changed_field(item)
+            for item in extraction.changed_fields
+        ]
+        field_paths = [item.field for item in changed_fields]
+        if len(field_paths) != len(set(field_paths)):
+            raise DocumentExtractionError(
+                "document changed fields must use unique canonical paths"
+            )
         return extraction.model_copy(
-            update={"changed_fields": [_coerce_changed_field(item) for item in extraction.changed_fields]}
+            update={"changed_fields": changed_fields}
         )
     except (TypeError, ValueError, ValidationError) as error:
         if isinstance(error, DocumentExtractionError):

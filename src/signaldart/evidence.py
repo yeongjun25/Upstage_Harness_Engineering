@@ -230,7 +230,19 @@ def _lineage_draft(
 def _f1_history_drafts(context: AnalysisContext) -> list[EvidenceDraft]:
     if not context.f1_history_complete:
         return []
-    return [
+    window = EvidenceDraft(
+        run_id=context.run_id,
+        corp_code=context.event.corp_code,
+        event_id=context.event.event_id,
+        submission_id=context.current_snapshot.submission_id,
+        claim_code="F1_WINDOW",
+        source_type="monitoring_config",
+        source_submission_id=context.current_snapshot.submission_id,
+        field_or_account="recent_event_lookback_days",
+        normalized_value=context.recent_event_lookback_days,
+        unit="days",
+    )
+    events = [
         EvidenceDraft(
             run_id=context.run_id,
             corp_code=event.corp_code,
@@ -245,6 +257,7 @@ def _f1_history_drafts(context: AnalysisContext) -> list[EvidenceDraft]:
         )
         for event in sorted(context.recent_events, key=lambda item: item.event_id)
     ]
+    return [window, *events]
 
 
 def build_source_evidence_builder(context: AnalysisContext) -> EvidenceBuilder:
@@ -321,12 +334,27 @@ def _f1_complete(records: list[EvidenceRecord]) -> bool:
         for record in records
         if record.evidence_phase == "source" and record.claim_code == "F1_EVENT"
     ]
-    if len(events) < 2 or len({record.event_id for record in events}) != len(events):
+    if len({record.event_id for record in events}) != len(events):
         return False
     if any(not isinstance(record.normalized_value, date) for record in events):
         return False
+    windows = [
+        record
+        for record in records
+        if record.evidence_phase == "source"
+        and record.claim_code == "F1_WINDOW"
+    ]
+    if (
+        len(windows) != 1
+        or isinstance(windows[0].normalized_value, bool)
+        or not isinstance(windows[0].normalized_value, int)
+        or windows[0].normalized_value < 1
+    ):
+        return False
     records_by_id = {record.evidence_id: record for record in records}
-    event_ids = {record.evidence_id for record in events}
+    source_ids = {
+        record.evidence_id for record in [*events, *windows]
+    }
     for record in records:
         if record.evidence_phase != "calculation" or record.claim_code != "F1_COUNT":
             continue
@@ -334,8 +362,16 @@ def _f1_complete(records: list[EvidenceRecord]) -> bool:
         if parents is None:
             continue
         if (
-            {parent.evidence_id for parent in parents} == event_ids
-            and all(parent.claim_code == "F1_EVENT" for parent in parents)
+            {parent.evidence_id for parent in parents} == source_ids
+            and sum(
+                parent.claim_code == "F1_WINDOW"
+                for parent in parents
+            )
+            == 1
+            and all(
+                parent.claim_code in {"F1_EVENT", "F1_WINDOW"}
+                for parent in parents
+            )
             and record.formula is not None
             and record.result == len(events)
         ):

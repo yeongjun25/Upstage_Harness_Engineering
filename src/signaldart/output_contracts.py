@@ -11,7 +11,7 @@ import json
 import math
 import re
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -362,10 +362,9 @@ def _validate_evidence_owner_graph(
     return event_corps
 
 
-def _is_portfolio_submission_evidence(record: Any) -> bool:
+def _is_submission_metric_evidence(record: Any) -> bool:
     return (
-        record.event_id is None
-        and record.corp_code is not None
+        record.corp_code is not None
         and record.evidence_phase == "source"
         and record.claim_code
         in {
@@ -377,8 +376,40 @@ def _is_portfolio_submission_evidence(record: Any) -> bool:
         and record.source_submission_id == record.submission_id
         and record.field_or_account == "submission_id"
         and record.normalized_value == record.submission_id
+        and record.raw_value is None
+        and record.unit is None
+        and record.formula is None
+        and record.result is None
+        and record.source_location is None
+        and record.confidence is None
         and not record.parent_evidence_ids
     )
+
+
+def _looks_like_submission_metric_evidence(record: Any) -> bool:
+    return (
+        record.evidence_phase == "source"
+        and record.source_type == "disclosure_registry"
+        and record.field_or_account == "submission_id"
+    )
+
+
+def _is_portfolio_submission_evidence(record: Any) -> bool:
+    return (
+        record.event_id is None
+        and record.corp_code is not None
+        and _is_submission_metric_evidence(record)
+    )
+
+
+def _allowed_submission_metric_codes(record: Any) -> set[str]:
+    allowed = {
+        "submission_count",
+        "submission_overcount_rate_pct",
+    }
+    if record.claim_code == "PORTFOLIO_CORRECTION_SUBMISSION":
+        allowed.add("correction_submission_count")
+    return allowed
 
 
 def _require_owned_references(
@@ -443,6 +474,14 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
         ):
             raise OutputValidationError(
                 f"evidence {record.evidence_id} stage does not match run context"
+            )
+        if (
+            _looks_like_submission_metric_evidence(record)
+            and not _is_submission_metric_evidence(record)
+        ):
+            raise OutputValidationError(
+                f"evidence {record.evidence_id} has malformed portfolio "
+                "submission provenance"
             )
     _validate_parent_graph(bundle)
     evidence_event_corps = _validate_evidence_owner_graph(evidence_by_id)
@@ -543,6 +582,17 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
             for metric in analysis.metrics
             for event_id in metric.event_ids
         }
+        analysis_corp_codes = {
+            corp_code
+            for event_id in analysis_event_ids
+            if (
+                corp_code := result_event_corps.get(
+                    event_id,
+                    evidence_event_corps.get(event_id),
+                )
+            )
+            is not None
+        }
         for event_id in sorted(analysis_event_ids):
             previous_scope = scope_by_event_id.setdefault(event_id, analysis.scope)
             if previous_scope is not analysis.scope:
@@ -590,6 +640,22 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                 metric.evidence_ids,
                 evidence_by_id,
             )
+            for closure_id in closure_ids:
+                closure_record = evidence_by_id[closure_id]
+                if closure_record.corp_code is not None:
+                    analysis_corp_codes.add(closure_record.corp_code)
+                if (
+                    _is_submission_metric_evidence(closure_record)
+                    and metric.metric_code
+                    not in _allowed_submission_metric_codes(
+                        closure_record
+                    )
+                ):
+                    raise OutputValidationError(
+                        f"portfolio metric {analysis.scope.value}/"
+                        f"{metric.metric_code} cannot use submission "
+                        f"evidence {closure_id}"
+                    )
             for evidence_id in sorted(closure_ids):
                 previous_scope = scope_by_evidence_id.setdefault(
                     evidence_id,
@@ -601,7 +667,30 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                     )
             for evidence_id in metric.evidence_ids:
                 record = evidence_by_id[evidence_id]
+                if (
+                    record.evidence_phase == "source"
+                    and record.claim_code.startswith("PORTFOLIO_")
+                    and not _is_submission_metric_evidence(record)
+                ):
+                    raise OutputValidationError(
+                        f"portfolio metric {analysis.scope.value}/"
+                        f"{metric.metric_code} has malformed portfolio "
+                        f"source evidence {evidence_id}"
+                    )
                 if record.event_id is not None:
+                    if (
+                        analysis.scope is context.scope
+                        and not _is_submission_metric_evidence(record)
+                        and not any(
+                            evidence_id in result.evidence_ids
+                            for result in bundle.results
+                        )
+                    ):
+                        raise OutputValidationError(
+                            f"portfolio metric {analysis.scope.value}/"
+                            f"{metric.metric_code} evidence {evidence_id} "
+                            "is not part of a validated result"
+                        )
                     if record.event_id not in metric_event_ids:
                         raise OutputValidationError(
                             f"portfolio metric {analysis.scope.value}/"
@@ -620,23 +709,6 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                         )
                     continue
                 if _is_portfolio_submission_evidence(record):
-                    allowed_submission_metrics = {
-                        "submission_count",
-                        "submission_overcount_rate_pct",
-                    }
-                    if (
-                        record.claim_code
-                        == "PORTFOLIO_CORRECTION_SUBMISSION"
-                    ):
-                        allowed_submission_metrics.add(
-                            "correction_submission_count"
-                        )
-                    if metric.metric_code not in allowed_submission_metrics:
-                        raise OutputValidationError(
-                            f"portfolio metric {analysis.scope.value}/"
-                            f"{metric.metric_code} cannot use submission "
-                            f"evidence {evidence_id}"
-                        )
                     continue
                 closure_event_ids = {
                     evidence_by_id[closure_id].event_id
@@ -651,6 +723,113 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                         f"{metric.metric_code} portfolio calculation "
                         "does not belong to its event IDs"
                     )
+
+        if len(analysis_corp_codes) > analysis.company_count:
+            raise OutputValidationError(
+                f"portfolio analysis {analysis.scope.value} company_count "
+                "is smaller than its evidence-backed company scope"
+            )
+
+        submission_metric = metric_by_code["submission_count"]
+        event_metric = metric_by_code["event_count"]
+        correction_metric = metric_by_code[
+            "correction_submission_count"
+        ]
+        overcount_metric = metric_by_code[
+            "submission_overcount_rate_pct"
+        ]
+
+        def submission_records(metric: Any) -> dict[str, Any]:
+            records = [
+                evidence_by_id[evidence_id]
+                for evidence_id in _evidence_closure_ids(
+                    metric.evidence_ids,
+                    evidence_by_id,
+                )
+                if _is_submission_metric_evidence(
+                    evidence_by_id[evidence_id]
+                )
+            ]
+            by_submission = {
+                record.submission_id: record for record in records
+            }
+            if len(records) != len(by_submission):
+                raise OutputValidationError(
+                    f"portfolio metric {analysis.scope.value}/"
+                    f"{metric.metric_code} has duplicate submission "
+                    "provenance"
+                )
+            return by_submission
+
+        submissions = submission_records(submission_metric)
+        corrections = {
+            submission_id: record
+            for submission_id, record in submissions.items()
+            if record.claim_code
+            == "PORTFOLIO_CORRECTION_SUBMISSION"
+        }
+        correction_records = submission_records(correction_metric)
+        overcount_records = submission_records(overcount_metric)
+        corrected_event_ids = {
+            record.event_id
+            for record in corrections.values()
+            if record.event_id is not None
+        }
+        events_with_correction_metric = metric_by_code[
+            "events_with_correction"
+        ]
+        if (
+            submission_metric.count != len(submissions)
+            or correction_metric.count != len(corrections)
+            or set(correction_records) != set(corrections)
+            or set(overcount_records) != set(submissions)
+            or set(correction_metric.event_ids)
+            != corrected_event_ids
+            or set(events_with_correction_metric.event_ids)
+            != corrected_event_ids
+            or events_with_correction_metric.count
+            != len(corrected_event_ids)
+        ):
+            raise OutputValidationError(
+                f"portfolio analysis {analysis.scope.value} submission "
+                "metrics do not match their source evidence"
+            )
+
+        event_ids = set(submission_metric.event_ids)
+        if (
+            set(event_metric.event_ids) != event_ids
+            or event_metric.count != len(event_ids)
+            or (
+                analysis.scope is context.scope
+                and event_ids != set(result_event_ids)
+            )
+        ):
+            raise OutputValidationError(
+                f"portfolio analysis {analysis.scope.value} event_count "
+                "does not match its event IDs"
+            )
+        expected_overcount = len(submissions) - len(event_ids)
+        expected_rate = (
+            (
+                Decimal(expected_overcount)
+                / Decimal(len(submissions))
+                * Decimal("100")
+            ).quantize(
+                Decimal("0.0000000001"),
+                rounding=ROUND_HALF_UP,
+            )
+            if submissions
+            else None
+        )
+        if (
+            overcount_metric.count != expected_overcount
+            or overcount_metric.denominator != len(submissions)
+            or overcount_metric.rate_pct != expected_rate
+        ):
+            raise OutputValidationError(
+                f"portfolio analysis {analysis.scope.value} submission "
+                "overcount metric is inconsistent"
+            )
 
     fallback_count = sum(
         narrative.llm_fallback_count_increment for narrative in bundle.narratives

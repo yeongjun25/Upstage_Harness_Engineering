@@ -625,7 +625,11 @@ def evaluate_signals(context: AnalysisContext, evidence: EvidenceBuilder, config
     if not context.f1_history_complete:
         signals.append(_signal("F1", EvaluationStatus.NOT_EVALUATED, threshold=config.f1_repeated_cb_event_count))
     else:
-        parents = [record.evidence_id for record in evidence.records if record.claim_code == "F1_EVENT"]
+        parents = [
+            record.evidence_id
+            for record in evidence.records
+            if record.claim_code in {"F1_EVENT", "F1_WINDOW"}
+        ]
         calc = _calc(evidence, current, context.event.event_id, "F1_COUNT", "recent_event_count", "count(distinct original event_id)", context.recent_event_count, parents)
         status = EvaluationStatus.TRIGGERED if context.recent_event_count >= config.f1_repeated_cb_event_count else EvaluationStatus.NOT_TRIGGERED
         signals.append(_signal("F1", status, value=context.recent_event_count, threshold=config.f1_repeated_cb_event_count, formula="count(distinct original event_id)", evidence_ids=[calc] if calc else []))

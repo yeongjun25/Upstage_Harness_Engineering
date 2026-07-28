@@ -46,6 +46,7 @@ CASE_ID = "correction-demo"
 STAGE = "T2"
 EVENT_ID = "CB-00126380-20260710-1"
 SUBMISSION_ID = "20260710000002"
+ORIGINAL_SUBMISSION_ID = "20260701000001"
 
 REQUIRED_METRIC_CODES = (
     "submission_count",
@@ -110,6 +111,34 @@ def evidence_record(
     )
 
 
+def portfolio_submission_evidence(
+    evidence_id: str,
+    submission_id: str,
+    *,
+    correction: bool,
+    event_id: str | None = EVENT_ID,
+    corp_code: str = "00126380",
+) -> EvidenceRecord:
+    return EvidenceRecord(
+        evidence_id=evidence_id,
+        run_id=RUN_ID,
+        corp_code=corp_code,
+        event_id=event_id,
+        submission_id=submission_id,
+        claim_code=(
+            "PORTFOLIO_CORRECTION_SUBMISSION"
+            if correction
+            else "PORTFOLIO_SUBMISSION"
+        ),
+        stage=STAGE,
+        evidence_phase="source",
+        source_type="disclosure_registry",
+        source_submission_id=submission_id,
+        field_or_account="submission_id",
+        normalized_value=submission_id,
+    )
+
+
 def reporting_bundle_factory(
     *,
     extra_sentence: str | None = None,
@@ -164,6 +193,16 @@ def reporting_bundle_factory(
             claim_code="F5_IMPORTANT_CORRECTION",
             result=True,
             parent_evidence_ids=["EV-SUBMISSION"],
+        ),
+        portfolio_submission_evidence(
+            "EV-PORTFOLIO-ORIGINAL",
+            ORIGINAL_SUBMISSION_ID,
+            correction=False,
+        ),
+        portfolio_submission_evidence(
+            "EV-PORTFOLIO-CORRECTION",
+            SUBMISSION_ID,
+            correction=True,
         ),
     ]
     signals = [
@@ -237,7 +276,54 @@ def reporting_bundle_factory(
             if code.startswith("dimension_count_")
             else None
         )
-        if code == "submission_overcount_rate_pct":
+        if code == "submission_count":
+            metrics.append(
+                PortfolioMetric(
+                    run_id=RUN_ID,
+                    scope=scope,
+                    metric_code=code,
+                    count=2,
+                    event_ids=[EVENT_ID],
+                    evidence_ids=[
+                        "EV-PORTFOLIO-ORIGINAL",
+                        "EV-PORTFOLIO-CORRECTION",
+                    ],
+                )
+            )
+        elif code == "event_count":
+            metrics.append(
+                PortfolioMetric(
+                    run_id=RUN_ID,
+                    scope=scope,
+                    metric_code=code,
+                    count=1,
+                    event_ids=[EVENT_ID],
+                    evidence_ids=["EV-SUBMISSION"],
+                )
+            )
+        elif code == "correction_submission_count":
+            metrics.append(
+                PortfolioMetric(
+                    run_id=RUN_ID,
+                    scope=scope,
+                    metric_code=code,
+                    count=1,
+                    event_ids=[EVENT_ID],
+                    evidence_ids=["EV-PORTFOLIO-CORRECTION"],
+                )
+            )
+        elif code == "events_with_correction":
+            metrics.append(
+                PortfolioMetric(
+                    run_id=RUN_ID,
+                    scope=scope,
+                    metric_code=code,
+                    count=1,
+                    event_ids=[EVENT_ID],
+                    evidence_ids=["EV-SUBMISSION"],
+                )
+            )
+        elif code == "submission_overcount_rate_pct":
             metrics.append(
                 PortfolioMetric(
                     run_id=RUN_ID,
@@ -248,7 +334,10 @@ def reporting_bundle_factory(
                     denominator=2,
                     rate_pct=Decimal("50.0"),
                     event_ids=[EVENT_ID],
-                    evidence_ids=["EV-SUBMISSION"],
+                    evidence_ids=[
+                        "EV-PORTFOLIO-ORIGINAL",
+                        "EV-PORTFOLIO-CORRECTION",
+                    ],
                 )
             )
         else:
@@ -622,8 +711,16 @@ def test_portfolio_calculation_closure_must_stay_with_metric_events() -> None:
     ).model_copy(update={"event_id": None, "corp_code": None})
     analysis = bundle.portfolio_analyses[0]
     metrics = list(analysis.metrics)
-    metrics[0] = metrics[0].model_copy(
-        update={"evidence_ids": [portfolio_root.evidence_id]}
+    metric_index = next(
+        index
+        for index, metric in enumerate(metrics)
+        if metric.metric_code == "signal_count_F1"
+    )
+    metrics[metric_index] = metrics[metric_index].model_copy(
+        update={
+            "event_ids": [EVENT_ID],
+            "evidence_ids": [portfolio_root.evidence_id],
+        }
     )
     valid = bundle.model_copy(
         update={
@@ -656,6 +753,214 @@ def test_portfolio_calculation_closure_must_stay_with_metric_events() -> None:
         validate_reporting_bundle(invalid)
 
 
+@pytest.mark.parametrize("indirect", [False, True])
+def test_submission_evidence_cannot_back_non_submission_metric(
+    indirect: bool,
+) -> None:
+    bundle = reporting_bundle_factory()
+    analysis = bundle.portfolio_analyses[0]
+    metrics = list(analysis.metrics)
+    event_index = next(
+        index
+        for index, metric in enumerate(metrics)
+        if metric.metric_code == "event_count"
+    )
+    evidence = list(bundle.evidence)
+    evidence_id = "EV-PORTFOLIO-ORIGINAL"
+    if indirect:
+        root = evidence_record(
+            "EV-LAUNDERED-SUBMISSION",
+            claim_code="PORTFOLIO_CALCULATION",
+            result=1,
+            parent_evidence_ids=[
+                "EV-PORTFOLIO-ORIGINAL",
+                "EV-SUBMISSION",
+            ],
+        ).model_copy(
+            update={
+                "event_id": None,
+                "corp_code": None,
+                "submission_id": None,
+            }
+        )
+        evidence.append(root)
+        evidence_id = root.evidence_id
+    metrics[event_index] = metrics[event_index].model_copy(
+        update={"evidence_ids": [evidence_id]}
+    )
+
+    with pytest.raises(
+        OutputValidationError,
+        match="cannot use submission evidence",
+    ):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "portfolio_analyses": [
+                        analysis.model_copy(update={"metrics": metrics})
+                    ],
+                    "evidence": evidence,
+                }
+            )
+        )
+
+
+def test_portfolio_submission_counts_are_recomputed_from_evidence() -> None:
+    bundle = reporting_bundle_factory()
+    analysis = bundle.portfolio_analyses[0]
+    metrics = []
+    for metric in analysis.metrics:
+        if metric.metric_code == "submission_count":
+            metric = metric.model_copy(update={"count": 999})
+        elif metric.metric_code == "correction_submission_count":
+            metric = metric.model_copy(update={"count": 998})
+        elif metric.metric_code == "submission_overcount_rate_pct":
+            metric = metric.model_copy(
+                update={
+                    "count": 998,
+                    "denominator": 999,
+                    "rate_pct": Decimal("99.8998998999"),
+                }
+            )
+        metrics.append(metric)
+    forged = analysis.model_copy(
+        update={
+            "submission_count": 999,
+            "correction_submission_count": 998,
+            "metrics": metrics,
+        }
+    )
+
+    with pytest.raises(
+        OutputValidationError,
+        match="source evidence",
+    ):
+        validate_reporting_bundle(
+            bundle.model_copy(update={"portfolio_analyses": [forged]})
+        )
+
+
+def test_malformed_submission_source_cannot_enable_consistent_undercount() -> None:
+    bundle = reporting_bundle_factory()
+    evidence = [
+        record.model_copy(update={"claim_code": "GENERIC_SOURCE"})
+        if record.evidence_id == "EV-PORTFOLIO-CORRECTION"
+        else record
+        for record in bundle.evidence
+    ]
+    analysis = bundle.portfolio_analyses[0]
+    metrics = []
+    for metric in analysis.metrics:
+        if metric.metric_code == "submission_count":
+            metric = metric.model_copy(
+                update={
+                    "count": 1,
+                    "evidence_ids": ["EV-PORTFOLIO-ORIGINAL"],
+                }
+            )
+        elif metric.metric_code == "correction_submission_count":
+            metric = metric.model_copy(
+                update={
+                    "count": 0,
+                    "event_ids": [],
+                    "evidence_ids": [],
+                }
+            )
+        elif metric.metric_code == "events_with_correction":
+            metric = metric.model_copy(
+                update={
+                    "count": 0,
+                    "event_ids": [],
+                    "evidence_ids": [],
+                }
+            )
+        elif metric.metric_code == "submission_overcount_rate_pct":
+            metric = metric.model_copy(
+                update={
+                    "count": 0,
+                    "denominator": 1,
+                    "rate_pct": Decimal("0"),
+                    "evidence_ids": ["EV-PORTFOLIO-ORIGINAL"],
+                }
+            )
+        metrics.append(metric)
+    forged = analysis.model_copy(
+        update={
+            "submission_count": 1,
+            "correction_submission_count": 0,
+            "events_with_correction": 0,
+            "metrics": metrics,
+        }
+    )
+
+    with pytest.raises(
+        OutputValidationError,
+        match="malformed portfolio submission provenance",
+    ):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "portfolio_analyses": [forged],
+                    "evidence": evidence,
+                }
+            )
+        )
+
+
+def test_portfolio_company_count_bounds_eventless_submission_scope() -> None:
+    bundle = reporting_bundle_factory()
+    extra = portfolio_submission_evidence(
+        "EV-PORTFOLIO-FOREIGN",
+        "20260711000003",
+        correction=False,
+        event_id=None,
+        corp_code="00999999",
+    )
+    analysis = bundle.portfolio_analyses[0]
+    metrics = []
+    for metric in analysis.metrics:
+        if metric.metric_code == "submission_count":
+            metric = metric.model_copy(
+                update={
+                    "count": 3,
+                    "evidence_ids": [
+                        *metric.evidence_ids,
+                        extra.evidence_id,
+                    ],
+                }
+            )
+        elif metric.metric_code == "submission_overcount_rate_pct":
+            metric = metric.model_copy(
+                update={
+                    "count": 2,
+                    "denominator": 3,
+                    "rate_pct": Decimal("66.6666666667"),
+                    "evidence_ids": [
+                        *metric.evidence_ids,
+                        extra.evidence_id,
+                    ],
+                }
+            )
+        metrics.append(metric)
+    mixed = analysis.model_copy(
+        update={
+            "company_count": 1,
+            "submission_count": 3,
+            "metrics": metrics,
+        }
+    )
+
+    with pytest.raises(OutputValidationError, match="company_count"):
+        validate_reporting_bundle(
+            bundle.model_copy(
+                update={
+                    "portfolio_analyses": [mixed],
+                    "evidence": [*bundle.evidence, extra],
+                }
+            )
+        )
+
+
 def test_evidence_ids_are_unique_and_parent_graph_resolves_without_cycles() -> None:
     bundle = reporting_bundle_factory()
     duplicate = [*bundle.evidence, bundle.evidence[0]]
@@ -663,7 +968,14 @@ def test_evidence_ids_are_unique_and_parent_graph_resolves_without_cycles() -> N
         validate_reporting_bundle(bundle.model_copy(update={"evidence": duplicate}))
 
     unresolved = list(bundle.evidence)
-    unresolved[-1] = unresolved[-1].model_copy(
+    unresolved_index = next(
+        index
+        for index, record in enumerate(unresolved)
+        if record.evidence_id == "EV-F5"
+    )
+    unresolved[unresolved_index] = unresolved[
+        unresolved_index
+    ].model_copy(
         update={"parent_evidence_ids": ["EV-MISSING"]}
     )
     with pytest.raises(OutputValidationError, match="EV-MISSING"):
@@ -723,18 +1035,42 @@ def test_scope_separation_rejects_mixing_but_allows_two_separate_analyses() -> N
             "corp_code": "00999999",
         }
     )
-    distinct_pilot_metrics = [
-        metric.model_copy(
-            update={
-                "scope": AnalysisScope.PILOT,
-                "event_ids": [pilot_event_id] if metric.event_ids else [],
-                "evidence_ids": [pilot_evidence.evidence_id]
-                if metric.evidence_ids
-                else [],
-            }
+    pilot_original = portfolio_submission_evidence(
+        "EV-PILOT-ORIGINAL",
+        "20260701000003",
+        correction=False,
+        event_id=pilot_event_id,
+        corp_code="00999999",
+    )
+    pilot_correction = portfolio_submission_evidence(
+        "EV-PILOT-CORRECTION",
+        "20260710000004",
+        correction=True,
+        event_id=pilot_event_id,
+        corp_code="00999999",
+    )
+    distinct_pilot_metrics = []
+    for metric in watchlist.metrics:
+        update = {
+            "scope": AnalysisScope.PILOT,
+            "event_ids": [pilot_event_id] if metric.event_ids else [],
+            "evidence_ids": [pilot_evidence.evidence_id]
+            if metric.evidence_ids
+            else [],
+        }
+        if metric.metric_code in {
+            "submission_count",
+            "submission_overcount_rate_pct",
+        }:
+            update["evidence_ids"] = [
+                pilot_original.evidence_id,
+                pilot_correction.evidence_id,
+            ]
+        elif metric.metric_code == "correction_submission_count":
+            update["evidence_ids"] = [pilot_correction.evidence_id]
+        distinct_pilot_metrics.append(
+            metric.model_copy(update=update)
         )
-        for metric in watchlist.metrics
-    ]
     distinct_pilot = watchlist.model_copy(
         update={
             "scope": AnalysisScope.PILOT,
@@ -745,7 +1081,12 @@ def test_scope_separation_rejects_mixing_but_allows_two_separate_analyses() -> N
     distinct = bundle.model_copy(
         update={
             "portfolio_analyses": [distinct_pilot, watchlist],
-            "evidence": [*bundle.evidence, pilot_evidence],
+            "evidence": [
+                *bundle.evidence,
+                pilot_evidence,
+                pilot_original,
+                pilot_correction,
+            ],
         }
     )
     assert validate_reporting_bundle(distinct) is distinct

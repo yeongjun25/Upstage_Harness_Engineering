@@ -39,6 +39,7 @@ NonBlankString = Annotated[
     str, StringConstraints(min_length=1, pattern=r".*\S.*", strict=True)
 ]
 NonNegativeInt = Annotated[int, Field(ge=0, strict=True)]
+PositiveInt = Annotated[int, Field(gt=0, strict=True)]
 NonNegativeDecimal = Annotated[Decimal, Field(ge=0)]
 ReportCode = Literal["11011", "11012", "11013", "11014"]
 FinancialStatementDivision = Literal["CFS", "OFS"]
@@ -503,6 +504,15 @@ def _validate_disjoint_event_membership(events: list[CBEvent], context: str) -> 
         if overlap:
             raise ValueError(f"{context} requires disjoint submission_id membership")
         seen_submission_ids.update(event.submission_ids)
+
+
+def _lookback_window_start(as_of: date, lookback_days: int) -> date:
+    return date.fromordinal(
+        max(
+            date.min.toordinal(),
+            as_of.toordinal() - max(1, lookback_days) + 1,
+        )
+    )
 
 
 class EventRegistry(StrictModel):
@@ -1051,6 +1061,7 @@ class AnalysisContext(StrictModel):
     financial_snapshot: FinancialSnapshot | None = None
     recent_event_count: NonNegativeInt = 0
     recent_events: list[CBEvent] = Field(default_factory=list)
+    recent_event_lookback_days: PositiveInt = 365
     f1_history_complete: bool = False
     change_vector: CorrectionChangeVector | None = None
     warning_codes: list[WarningCode] = Field(default_factory=list)
@@ -1075,19 +1086,31 @@ class AnalysisContext(StrictModel):
         if any(event.corp_code != self.event.corp_code for event in self.recent_events):
             raise ValueError("recent_events corp_code must match event")
         if self.f1_history_complete:
+            window_start = _lookback_window_start(
+                self.current_snapshot.receipt_date,
+                self.recent_event_lookback_days,
+            )
             current_events = [
                 event
                 for event in self.recent_events
                 if event.event_id == self.event.event_id
             ]
-            if len(current_events) != 1 or current_events[0] != self.event:
+            current_in_window = (
+                self.event.snapshot_history[0].receipt_date
+                >= window_start
+            )
+            if (
+                len(current_events) != int(current_in_window)
+                or current_events
+                and current_events[0] != self.event
+            ):
                 raise ValueError(
-                    "complete F1 history must include current event exactly once"
+                    "complete F1 history must include the current event "
+                    "exactly when its original filing is in-window"
                 )
             _validate_disjoint_event_membership(
                 self.recent_events, "complete F1 history"
             )
-            window_start = self.current_snapshot.receipt_date - timedelta(days=364)
             if any(
                 event.snapshot_history[0].receipt_date < window_start
                 or event.snapshot_history[0].receipt_date
@@ -1277,6 +1300,7 @@ class AnalysisInputBundle(StrictModel):
     event: CBEvent
     financial_snapshot: FinancialSnapshot | None = None
     recent_events: list[CBEvent] = Field(default_factory=list)
+    recent_event_lookback_days: PositiveInt = 365
     f1_history_complete: bool
 
     @model_validator(mode="after")
@@ -1323,19 +1347,31 @@ class AnalysisInputBundle(StrictModel):
         if any(event.corp_code != corp_code for event in self.recent_events):
             raise ValueError("recent_events corp_code must match disclosure")
         if self.f1_history_complete:
+            window_start = _lookback_window_start(
+                self.disclosure.receipt_date,
+                self.recent_event_lookback_days,
+            )
             current_events = [
                 event
                 for event in self.recent_events
                 if event.event_id == self.event.event_id
             ]
-            if len(current_events) != 1 or current_events[0] != self.event:
+            current_in_window = (
+                self.event.snapshot_history[0].receipt_date
+                >= window_start
+            )
+            if (
+                len(current_events) != int(current_in_window)
+                or current_events
+                and current_events[0] != self.event
+            ):
                 raise ValueError(
-                    "complete F1 history must include current event exactly once"
+                    "complete F1 history must include the current event "
+                    "exactly when its original filing is in-window"
                 )
             _validate_disjoint_event_membership(
                 self.recent_events, "complete F1 history"
             )
-            window_start = self.disclosure.receipt_date - timedelta(days=364)
             if any(
                 event.snapshot_history[0].receipt_date < window_start
                 or event.snapshot_history[0].receipt_date > self.disclosure.receipt_date

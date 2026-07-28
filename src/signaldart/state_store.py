@@ -138,7 +138,6 @@ def _is_document_before_transition(
         current_source = current.sources.get(path)
         if (
             not current.field_presence[path]
-            or _snapshot_path_value(current, path) in (None, {})
             or current_source is None
             or conflict.structured_candidate.value
             != _snapshot_path_value(current, path, json_mode=True)
@@ -154,6 +153,7 @@ def _is_document_before_transition(
             path,
             presence,
             sources,
+            raw_values,
         )
         presence[path] = True
         sources.pop(path, None)
@@ -177,11 +177,22 @@ def _is_document_before_transition(
             return False
         presence[path] = True
         sources[path] = candidate.sources[path]
-        raw_values[path] = _snapshot_path_value(
+        if path not in candidate.raw_values:
+            return False
+        expected_raw_value = _snapshot_path_value(
             candidate,
             path,
             json_mode=True,
         )
+        if (
+            path == "counterparty_metadata"
+            and value == {}
+            and candidate.raw_values.get(path) is None
+        ):
+            expected_raw_value = None
+        if candidate.raw_values.get(path) != expected_raw_value:
+            return False
+        raw_values[path] = expected_raw_value
 
     payload["field_presence"] = presence
     payload["sources"] = sources
@@ -202,7 +213,11 @@ def _set_snapshot_path_payload(
 ) -> bool:
     parts = path.split(".")
     if len(parts) == 1:
-        payload[path] = value
+        payload[path] = (
+            {}
+            if path == "counterparty_metadata" and value is None
+            else value
+        )
         return True
     root, leaf = parts
     nested = payload.get(root)
@@ -215,6 +230,9 @@ def _set_snapshot_path_payload(
         if nested is None:
             if leaf != "exists":
                 return False
+            if value is None:
+                payload[root] = None
+                return True
             nested = {
                 "exists": value,
                 "collateral_type": None,
@@ -237,6 +255,7 @@ def _clear_snapshot_path_payload(
     path: str,
     presence: dict[str, bool],
     sources: dict[str, Any],
+    raw_values: dict[str, Any],
 ) -> None:
     parts = path.split(".")
     if len(parts) == 1:
@@ -250,6 +269,7 @@ def _clear_snapshot_path_payload(
             if candidate_path.startswith("collateral."):
                 presence[candidate_path] = False
                 sources.pop(candidate_path, None)
+                raw_values.pop(candidate_path, None)
         return
     if isinstance(nested, dict):
         nested[leaf] = None
@@ -813,6 +833,16 @@ class ReplayStateStore:
         candidate_state: ReplayState,
         candidate_registry: EventRegistry,
     ) -> None:
+        candidate_ids = set(candidate_state.processed_submission_ids)
+        candidate_registry_ids = {
+            submission_id
+            for event in candidate_registry.events
+            for submission_id in event.submission_ids
+        }
+        if not candidate_registry_ids.issubset(candidate_ids):
+            raise StateCommitError(
+                "candidate registry submissions must be processed"
+            )
         if current_state.last_completed_stage is None:
             return
         if (
@@ -823,7 +853,6 @@ class ReplayStateStore:
                 "candidate state inputs differ from the authoritative state"
             )
         current_ids = set(current_state.processed_submission_ids)
-        candidate_ids = set(candidate_state.processed_submission_ids)
         if not current_ids.issubset(candidate_ids):
             raise StateCommitError(
                 "stale state candidate would discard processed submissions"
@@ -848,13 +877,20 @@ class ReplayStateStore:
                     "stale registry candidate would discard an event"
                 )
             prefix_length = len(current_event.snapshot_history)
+            candidate_length = len(candidate_event.snapshot_history)
+            if candidate_length == prefix_length:
+                if candidate_event != current_event:
+                    raise StateCommitError(
+                        "stale registry candidate would rewrite committed history"
+                    )
+                continue
             candidate_prefix = candidate_event.snapshot_history[:prefix_length]
             history_is_append_only = (
-                len(candidate_event.snapshot_history) >= prefix_length
+                candidate_length > prefix_length
                 and candidate_prefix == current_event.snapshot_history
             )
             if not history_is_append_only and not (
-                len(candidate_event.snapshot_history) > prefix_length
+                candidate_length > prefix_length
                 and candidate_event.snapshot_history[
                     prefix_length
                 ].submission_id
