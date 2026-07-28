@@ -17,3 +17,4 @@ collection-summary-*.csv
 data/raw/handoff/
 replay/cases/*
 !replay/cases/.gitkeep
+tmp/
