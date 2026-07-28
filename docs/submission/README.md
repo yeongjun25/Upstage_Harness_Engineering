@@ -11,6 +11,8 @@ Replay-only submission.
 - `assets/2026_Upstage_BDAI_포스터_Agent.종필.pdf`
 
 The screenshot and demo show the final Timely run with the Skill enabled.
+The presentation contains 9 main slides and 3 appendix slides. The narrated
+demo is 90 seconds, 1280×720, H.264 video with an AAC audio stream.
 The verified replay sequence was:
 
 - T1 reset: 1 new disclosure, 1 event
@@ -40,11 +42,11 @@ license review is completed.
 
 ## Reproducibility
 
-- Skill source revision: `e1d4550be2000d96c3f442d56d518c0917e54206`
+- Skill source revision: `613612cc92262ff8bbb20080dac0fedb02416576`
 - Skill ZIP SHA-256:
-  `cd6440f801010c49dbb9b4b0f20131a25d0997b2d8a8b48c48c7e146f6877244`
+  `c3b453994591d3e13d2cf1384795508b0d615a53d6471d11a9030b075b30366c`
 - Final submission ZIP SHA-256:
-  `b896bdba73c0f7250c95413fb663552530d3f033c1acd86124f4331a88ee8e55`
+  `a7b3de88c803c81acf8ecf50b88155221c5dc5483fd4b69f72a270598d3d9f53`
 
 The final archive contains exactly the six files required by the competition:
 the Skill ZIP, Timely screenshot, demo video, presentation PDF, poster PDF,

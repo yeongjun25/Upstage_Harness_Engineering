@@ -1,10 +1,10 @@
 # BDAI Skill final build record
 
-- Repository revision: `e1d4550be2000d96c3f442d56d518c0917e54206`
+- Repository revision: `613612cc92262ff8bbb20080dac0fedb02416576`
 - ZIP filename: `2026_Upstage_BDAI_Skill_Agent.종필.zip`
-- ZIP size: `565502` bytes
+- ZIP size: `565791` bytes
 - ZIP SHA-256:
-  `cd6440f801010c49dbb9b4b0f20131a25d0997b2d8a8b48c48c7e146f6877244`
+  `c3b453994591d3e13d2cf1384795508b0d615a53d6471d11a9030b075b30366c`
 - Packaged files: `117`
 - Packaged source files: `37`
 - Private Replay case ID: `watchlist-8-correction-replay-20260728`
