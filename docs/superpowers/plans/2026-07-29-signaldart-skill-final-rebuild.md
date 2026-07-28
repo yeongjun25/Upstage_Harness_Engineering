@@ -443,6 +443,7 @@ git commit -m "feat: build source-synchronized Timely Skill tree"
 - Modify: `src/signaldart/skill_packaging.py`
 - Modify: `scripts/build_skill_package.py`
 - Modify: `submission/skill-template/scripts/verify_package.py`
+- Modify: `references/sources-and-licenses.md`
 - Modify: `tests/test_skill_packaging.py`
 
 **Interfaces:**
@@ -515,7 +516,10 @@ Expected: FAIL because ZIP and manifest verification are not implemented.
 unlisted files, verifies current repository bytes for every `source_files`
 entry, verifies the declared `skill.md → SKILL.md` archive alias, confirms
 offline configuration, checks exact active company count 8, and loads T1/T2
-using the existing Replay loader.
+using the existing Replay loader. The authoritative
+`references/sources-and-licenses.md` must explicitly mark the packaged raw
+archive boundary as `license_review_required`; a test reads the real tracked
+document so a synthetic fixture cannot hide a missing production marker.
 
 - [ ] **Step 4: Implement deterministic ZIP creation**
 
