@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import re
 from decimal import Decimal
 from pathlib import Path
@@ -37,9 +38,20 @@ _DECIMAL_SIGNAL_FIELDS = frozenset(
 def load_settings(path: Path) -> AppSettings:
     """Load one strict, Replay-only YAML settings document."""
     try:
-        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as error:
+        payload = path.read_bytes()
+    except OSError as error:
         raise ConfigError(f"could not read settings: {error}") from error
+    return load_settings_bytes(payload)
+
+
+def load_settings_bytes(data: bytes) -> AppSettings:
+    """Parse settings from bytes retained by the caller."""
+
+    try:
+        text = data.decode("utf-8")
+        payload = yaml.load(text, Loader=_UniqueKeySafeLoader)
+    except (UnicodeDecodeError, yaml.YAMLError) as error:
+        raise ConfigError(f"could not parse settings: {error}") from error
     if not isinstance(payload, dict):
         raise ConfigError("settings must be a YAML mapping")
     try:
@@ -53,18 +65,30 @@ def load_watchlist(
 ) -> tuple[WatchlistEntry, ...]:
     """Load active companies while preserving eight-digit corporation codes."""
     try:
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            reader = csv.DictReader(stream)
-            if not reader.fieldnames:
-                raise ConfigError("watchlist must include a header row")
-            missing = _REQUIRED_WATCHLIST_COLUMNS.difference(reader.fieldnames)
-            if missing:
-                raise ConfigError(
-                    "missing required watchlist columns: " + ", ".join(sorted(missing))
-                )
-            rows = tuple(_validate_watchlist_row(row) for row in reader)
+        payload = path.read_bytes()
     except OSError as error:
         raise ConfigError(f"could not read watchlist: {error}") from error
+    return load_watchlist_bytes(payload, required_active_count)
+
+
+def load_watchlist_bytes(
+    data: bytes, required_active_count: int = 8
+) -> tuple[WatchlistEntry, ...]:
+    """Parse a watchlist from the exact bytes bound to Replay state."""
+
+    try:
+        stream = io.StringIO(data.decode("utf-8-sig"), newline="")
+    except UnicodeDecodeError as error:
+        raise ConfigError(f"could not decode watchlist: {error}") from error
+    reader = csv.DictReader(stream)
+    if not reader.fieldnames:
+        raise ConfigError("watchlist must include a header row")
+    missing = _REQUIRED_WATCHLIST_COLUMNS.difference(reader.fieldnames)
+    if missing:
+        raise ConfigError(
+            "missing required watchlist columns: " + ", ".join(sorted(missing))
+        )
+    rows = tuple(_validate_watchlist_row(row) for row in reader)
 
     codes = [row.corp_code for row in rows]
     if len(codes) != len(set(codes)):
@@ -73,6 +97,45 @@ def load_watchlist(
     if len(active) != required_active_count:
         raise ConfigError(f"expected exactly {required_active_count} active companies")
     return active
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that refuses ambiguous duplicate mappings."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeySafeLoader,
+    node: yaml.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    result: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in result
+        except TypeError as error:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found an unhashable mapping key",
+                key_node.start_mark,
+            ) from error
+        if duplicate:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found duplicate key: {key!r}",
+                key_node.start_mark,
+            )
+        result[key] = loader.construct_object(value_node, deep=deep)
+    return result
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
 
 
 def _validate_watchlist_row(row: dict[str | None, str | None]) -> WatchlistEntry:

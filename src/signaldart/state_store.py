@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 import re
+import stat
+from contextlib import contextmanager
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from pydantic import ValidationError
 
@@ -39,6 +41,7 @@ _TRANSACTION_NAMES = (
     _PENDING_NEXT_NAME,
 )
 _RESET_NAMES = (_STATE_NAME, _REGISTRY_NAME, *_TRANSACTION_NAMES)
+_LOCK_DIRECTORY_NAME = ".locks"
 
 
 class StateStoreError(RuntimeError):
@@ -76,6 +79,10 @@ class ReplayStateStore:
         self._fault_injector = fault_injector
 
     def load(self, case_id: str) -> tuple[ReplayState, EventRegistry]:
+        with self._case_lock(case_id):
+            return self._load_unlocked(case_id)
+
+    def _load_unlocked(self, case_id: str) -> tuple[ReplayState, EventRegistry]:
         case_root = self._case_root(case_id)
         if not case_root.exists():
             return ReplayState(case_id=case_id), EventRegistry()
@@ -93,7 +100,23 @@ class ReplayStateStore:
                 raise StateRecoveryError(
                     "events.jsonl exists without an authoritative agent_state.json"
                 )
-            self._remove_known_files(case_root, (_REGISTRY_NAME, *_TRANSACTION_NAMES))
+            try:
+                self._remove_known_files(
+                    case_root,
+                    (_STATE_NAME, _REGISTRY_NAME, *_TRANSACTION_NAMES),
+                    strict=True,
+                )
+            except StateValidationError as exc:
+                raise StateRecoveryError(
+                    "could not remove interrupted first-commit state"
+                ) from exc
+            if any(
+                os.path.lexists(os.fspath(case_root / name))
+                for name in (_STATE_NAME, _REGISTRY_NAME, *_TRANSACTION_NAMES)
+            ):
+                raise StateRecoveryError(
+                    "interrupted first-commit state could not be removed"
+                )
             self._remove_case_if_empty(case_root)
             return ReplayState(case_id=case_id), EventRegistry()
 
@@ -123,6 +146,15 @@ class ReplayStateStore:
         state: ReplayState,
         registry: EventRegistry,
     ) -> ReplayState:
+        with self._case_lock(case_id):
+            return self._commit_unlocked(case_id, state, registry)
+
+    def _commit_unlocked(
+        self,
+        case_id: str,
+        state: ReplayState,
+        registry: EventRegistry,
+    ) -> ReplayState:
         case_root = self._case_root(case_id)
         registry_bytes, canonical_registry = self._serialize_registry(registry)
         registry_hash = _sha256(registry_bytes)
@@ -134,7 +166,13 @@ class ReplayStateStore:
         state_bytes = self._serialize_state(committed_state)
 
         # Resolve any prior interruption before beginning a new transaction.
-        self.load(case_id)
+        current_state, current_registry = self._load_unlocked(case_id)
+        self._reject_stale_candidate(
+            current_state,
+            current_registry,
+            committed_state,
+            canonical_registry,
+        )
         case_root.mkdir(parents=True, exist_ok=True)
         self._require_real_directory(case_root)
 
@@ -230,11 +268,25 @@ class ReplayStateStore:
         return committed_state
 
     def reset(self, case_id: str) -> None:
+        with self._case_lock(case_id):
+            self._reset_unlocked(case_id)
+
+    def _reset_unlocked(self, case_id: str) -> None:
         case_root = self._case_root(case_id)
         if not case_root.exists():
             return
         self._require_real_directory(case_root)
-        self._remove_known_files(case_root, _RESET_NAMES)
+        self._remove_known_files(case_root, _RESET_NAMES, strict=True)
+        remaining = [
+            name
+            for name in _RESET_NAMES
+            if os.path.lexists(os.fspath(case_root / name))
+        ]
+        if remaining:
+            raise StateValidationError(
+                "reset did not remove state files: " + ", ".join(remaining)
+            )
+        self._fsync_directory(case_root)
         self._remove_case_if_empty(case_root)
 
     def _case_root(self, case_id: str) -> Path:
@@ -248,6 +300,142 @@ class ReplayStateStore:
                 "case_id must be one safe cross-platform path segment"
             )
         return self.root / case_id
+
+    @contextmanager
+    def _case_lock(self, case_id: str) -> Iterator[None]:
+        # Validate before constructing any path.
+        self._case_root(case_id)
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self._require_real_directory(self.root)
+            lock_root = self.root / _LOCK_DIRECTORY_NAME
+            lock_root.mkdir(exist_ok=True)
+            self._require_real_directory(lock_root)
+        except OSError as exc:
+            raise StateValidationError("could not create state lock directory") from exc
+
+        descriptor = self._open_lock_file(lock_root / f"{case_id}.lock")
+        try:
+            self._lock_descriptor(descriptor)
+            yield
+        finally:
+            self._unlock_descriptor(descriptor)
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+    def _open_lock_file(self, path: Path) -> int:
+        flags = os.O_RDWR | os.O_CREAT
+        flags |= getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(path, flags, 0o600)
+        except OSError as exc:
+            raise StateValidationError("could not open case state lock") from exc
+        try:
+            opened = os.fstat(descriptor)
+            current = os.stat(path, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_nlink != 1
+                or stat.S_ISLNK(current.st_mode)
+                or (opened.st_dev, opened.st_ino)
+                != (current.st_dev, current.st_ino)
+            ):
+                raise StateValidationError(
+                    "case state lock must be one real regular file"
+                )
+            if opened.st_size == 0:
+                os.write(descriptor, b"\0")
+                os.fsync(descriptor)
+            return descriptor
+        except Exception:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            raise
+
+    def _lock_descriptor(self, descriptor: int) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise StateCommitError("could not acquire case state lock") from exc
+
+    def _unlock_descriptor(self, descriptor: int) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+    def _reject_stale_candidate(
+        self,
+        current_state: ReplayState,
+        current_registry: EventRegistry,
+        candidate_state: ReplayState,
+        candidate_registry: EventRegistry,
+    ) -> None:
+        if current_state.last_completed_stage is None:
+            return
+        if (
+            current_state.config_hash != candidate_state.config_hash
+            or current_state.manifest_hash != candidate_state.manifest_hash
+        ):
+            raise StateCommitError(
+                "candidate state inputs differ from the authoritative state"
+            )
+        current_ids = set(current_state.processed_submission_ids)
+        candidate_ids = set(candidate_state.processed_submission_ids)
+        if not current_ids.issubset(candidate_ids):
+            raise StateCommitError(
+                "stale state candidate would discard processed submissions"
+            )
+        if (
+            current_state.last_successful_run_at is not None
+            and candidate_state.last_successful_run_at is not None
+            and candidate_state.last_successful_run_at
+            < current_state.last_successful_run_at
+        ):
+            raise StateCommitError(
+                "stale state candidate predates the authoritative state"
+            )
+
+        candidate_by_id = {
+            event.event_id: event for event in candidate_registry.events
+        }
+        for current_event in current_registry.events:
+            candidate_event = candidate_by_id.get(current_event.event_id)
+            if candidate_event is None:
+                raise StateCommitError(
+                    "stale registry candidate would discard an event"
+                )
+            prefix_length = len(current_event.snapshot_history)
+            if (
+                len(candidate_event.snapshot_history) < prefix_length
+                or candidate_event.snapshot_history[:prefix_length]
+                != current_event.snapshot_history
+            ):
+                raise StateCommitError(
+                    "stale registry candidate would rewrite committed history"
+                )
 
     def _canonicalize_candidate_state(
         self,
@@ -432,7 +620,11 @@ class ReplayStateStore:
             return None
         try:
             if not had_old_state:
-                self._unlink_if_present(registry_path)
+                self._unlink_if_present(registry_path, strict=True)
+                if os.path.lexists(os.fspath(registry_path)):
+                    raise StateRecoveryError(
+                        "new registry remained after first-commit rollback"
+                    )
                 self._fsync_directory(registry_path.parent)
                 return None
             assert expected_hash is not None
@@ -457,7 +649,7 @@ class ReplayStateStore:
             )
 
     def _file_matches_hash(self, path: Path, expected_hash: str) -> bool:
-        if not path.exists():
+        if not os.path.lexists(os.fspath(path)):
             return False
         try:
             return _sha256(self._read_regular_file(path)) == expected_hash
@@ -465,25 +657,112 @@ class ReplayStateStore:
             return False
 
     def _write_fsynced(self, path: Path, payload: bytes) -> None:
-        if path.exists() and path.is_symlink():
-            raise StateCommitError(f"refusing to replace symlink: {path.name}")
-        with path.open("wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        descriptor: int | None = None
+        identity: tuple[int, int] | None = None
+        completed = False
+        try:
+            descriptor = os.open(path, flags, 0o600)
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                raise StateCommitError(
+                    f"state temp path is not one regular file: {path.name}"
+                )
+            identity = (opened.st_dev, opened.st_ino)
+            current = os.stat(path, follow_symlinks=False)
+            if (
+                stat.S_ISLNK(current.st_mode)
+                or (current.st_dev, current.st_ino) != identity
+            ):
+                raise StateCommitError(
+                    f"state temp path changed while opening: {path.name}"
+                )
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                count = os.write(descriptor, view[written:])
+                if count <= 0:
+                    raise OSError("short state write")
+                written += count
+            os.fsync(descriptor)
+            final_handle = os.fstat(descriptor)
+            final_path = os.stat(path, follow_symlinks=False)
+            if (
+                final_handle.st_nlink != 1
+                or stat.S_ISLNK(final_path.st_mode)
+                or (final_handle.st_dev, final_handle.st_ino) != identity
+                or (final_path.st_dev, final_path.st_ino) != identity
+            ):
+                raise StateCommitError(
+                    f"state temp path changed while writing: {path.name}"
+                )
+            completed = True
+        except FileExistsError as exc:
+            raise StateCommitError(
+                f"refusing to overwrite existing state temp path: {path.name}"
+            ) from exc
+        except StateCommitError:
+            raise
+        except OSError as exc:
+            raise StateCommitError(
+                f"could not safely write state temp path: {path.name}"
+            ) from exc
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            if identity is not None and not completed:
+                self._unlink_if_identity(path, identity)
 
     def _read_regular_file(self, path: Path) -> bytes:
-        if path.is_symlink() or not path.is_file():
-            raise StateRecoveryError(f"state path is not a regular file: {path.name}")
+        flags = os.O_RDONLY
+        flags |= getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
         try:
-            stat = path.stat()
-            if stat.st_nlink != 1:
+            descriptor = os.open(path, flags)
+        except OSError as exc:
+            raise StateRecoveryError(
+                f"cannot open state file {path.name}"
+            ) from exc
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
                 raise StateRecoveryError(
-                    f"state path has multiple hard links: {path.name}"
+                    f"state path is not one regular file: {path.name}"
                 )
-            return path.read_bytes()
+            current = os.stat(path, follow_symlinks=False)
+            if (
+                stat.S_ISLNK(current.st_mode)
+                or (opened.st_dev, opened.st_ino)
+                != (current.st_dev, current.st_ino)
+            ):
+                raise StateRecoveryError(
+                    f"state path changed while opening: {path.name}"
+                )
+            chunks: list[bytes] = []
+            while chunk := os.read(descriptor, 1024 * 1024):
+                chunks.append(chunk)
+            final = os.fstat(descriptor)
+            if final.st_nlink != 1:
+                raise StateRecoveryError(
+                    f"state path link count changed while reading: {path.name}"
+                )
+            return b"".join(chunks)
+        except StateRecoveryError:
+            raise
         except OSError as exc:
             raise StateRecoveryError(f"cannot read state file {path.name}: {exc}") from exc
+        finally:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
     def _require_real_directory(self, path: Path) -> None:
         if path.is_symlink() or not path.is_dir():
@@ -492,6 +771,20 @@ class ReplayStateStore:
             )
 
     def _replace(self, source: Path, destination: Path) -> None:
+        try:
+            metadata = os.stat(source, follow_symlinks=False)
+        except OSError as exc:
+            raise StateCommitError(
+                f"cannot inspect state transaction file: {source.name}"
+            ) from exc
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+        ):
+            raise StateCommitError(
+                f"state transaction path is not a regular file: {source.name}"
+            )
         os.replace(source, destination)
 
     def _fault(self, point: str) -> None:
@@ -502,15 +795,37 @@ class ReplayStateStore:
         self,
         case_root: Path,
         names: tuple[str, ...],
+        *,
+        strict: bool = False,
     ) -> None:
         for name in names:
-            self._unlink_if_present(case_root / name)
+            self._unlink_if_present(case_root / name, strict=strict)
 
-    def _unlink_if_present(self, path: Path) -> None:
+    def _unlink_if_present(self, path: Path, *, strict: bool = False) -> None:
         try:
             path.unlink(missing_ok=True)
-        except OSError:
+        except OSError as exc:
+            if strict:
+                raise StateValidationError(
+                    f"could not remove state path: {path.name}"
+                ) from exc
             # Cleanup files are non-authoritative. A later load/reset retries them.
+            pass
+
+    def _unlink_if_identity(
+        self,
+        path: Path,
+        identity: tuple[int, int],
+    ) -> None:
+        try:
+            current = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return
+        if (current.st_dev, current.st_ino) != identity:
+            return
+        try:
+            path.unlink()
+        except OSError:
             pass
 
     def _remove_case_if_empty(self, case_root: Path) -> None:

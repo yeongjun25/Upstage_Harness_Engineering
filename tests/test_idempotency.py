@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 import yaml
 
+import signaldart.runner as runner_module
 from signaldart.output_contracts import OutputValidationError
 from signaldart.replay_loader import load_replay_case
 from signaldart.runner import (
@@ -145,9 +146,81 @@ def test_config_and_manifest_drift_cannot_reuse_committed_case_state(
     drift_dependencies = harness.dependencies.model_copy(
         update={"replay_loader": drifted_loader}
     )
-    with pytest.raises(StateDriftError, match="manifest"):
+    with pytest.raises(RunnerValidationError, match="manifest|watchlist"):
         run_replay(request(harness, "T2"), drift_dependencies)
     assert harness.state_store.load("replay_loader_case") == before
+
+
+def test_watchlist_byte_drift_rejects_t2_without_mutating_state(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+    run_replay(request(harness, "T1", reset_state=True), harness.dependencies)
+    before = harness.state_store.load("replay_loader_case")
+    watchlist_path = tmp_path / "config" / "watchlist.csv"
+    watchlist_path.write_text(
+        watchlist_path.read_text("utf-8").replace(
+            "Example Corp",
+            "Example Corp Renamed",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(StateDriftError, match="config"):
+        run_replay(request(harness, "T2"), harness.dependencies)
+
+    assert harness.state_store.load("replay_loader_case") == before
+
+
+def test_watchlist_scope_rejects_non_member_before_reset(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+    run_replay(request(harness, "T1", reset_state=True), harness.dependencies)
+    before = harness.state_store.load("replay_loader_case")
+    watchlist_path = tmp_path / "config" / "watchlist.csv"
+    watchlist_path.write_text(
+        watchlist_path.read_text("utf-8").replace(
+            "00126380,Example Corp",
+            "00000001,Other Corp",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RunnerValidationError, match="outside.*watchlist"):
+        run_replay(
+            request(harness, "T2", reset_state=True),
+            harness.dependencies,
+        )
+
+    assert harness.state_store.load("replay_loader_case") == before
+
+
+def test_runner_parses_the_exact_config_snapshot_bound_to_state(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+    snapshot = harness.config_path.read_bytes()
+    dependencies = harness.dependencies.model_copy(
+        update={"config_snapshot": snapshot}
+    )
+    changed = yaml.safe_load(snapshot.decode("utf-8"))
+    changed["outputs"]["root_dir"] = str(tmp_path / "changed-output")
+    harness.config_path.write_text(
+        yaml.safe_dump(changed, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    result = run_replay(
+        request(harness, "T1", reset_state=True),
+        dependencies,
+    )
+
+    assert Path(result.output_path).parent == harness.output_root
+    state, _ = harness.state_store.load("replay_loader_case")
+    assert state.config_hash is not None
 
 
 def test_output_failure_does_not_advance_state(tmp_path: Path) -> None:
@@ -276,6 +349,80 @@ def test_failed_submission_is_not_committed_and_is_retried(tmp_path: Path) -> No
         "20260710000002",
     ]
     assert retried_registry.events[0].correction_count == 1
+
+
+def test_final_analysis_failure_rolls_back_new_id_and_registry_then_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = make_harness(tmp_path)
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+    real_analyse_event = runner_module._analyse_event
+    calls = 0
+
+    def fail_only_final_pass(**kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("final analysis failed")
+        return real_analyse_event(**kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            runner_module,
+            "_analyse_event",
+            fail_only_final_pass,
+        )
+        failed = run_replay(request(harness, "T2"), harness.dependencies)
+
+    failed_state, failed_registry = harness.state_store.load(
+        "replay_loader_case"
+    )
+    assert failed.run_status == "partial_success"
+    assert failed.events_processed == 0
+    assert failed.companies_partial == 1
+    assert failed_state.processed_submission_ids == ["20260701000001"]
+    assert failed_registry.events[0].correction_count == 0
+
+    retried = run_replay(request(harness, "T2"), harness.dependencies)
+    retried_state, retried_registry = harness.state_store.load(
+        "replay_loader_case"
+    )
+    assert retried.events_processed == 1
+    assert retried_state.processed_submission_ids == [
+        "20260701000001",
+        "20260710000002",
+    ]
+    assert retried_registry.events[0].correction_count == 1
+
+
+def test_all_event_failures_abort_without_advancing_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = make_harness(tmp_path)
+
+    def fail_every_submission(**kwargs: Any) -> Any:
+        raise RuntimeError("all event work failed")
+
+    monkeypatch.setattr(
+        runner_module,
+        "_process_new_submission",
+        fail_every_submission,
+    )
+    with pytest.raises(RunnerExecutionError, match="all Replay"):
+        run_replay(
+            request(harness, "T1", reset_state=True),
+            harness.dependencies,
+        )
+
+    state, registry = harness.state_store.load("replay_loader_case")
+    assert state.last_completed_stage is None
+    assert state.processed_submission_ids == []
+    assert registry.events == []
 
 
 def _loader_with_unmatched_correction(

@@ -1886,6 +1886,7 @@ class ReplayRunRequest(StrictModel):
 class RunnerDependencies(StrictModel):
     """Runtime dependency container; deliberately outside the JSON exchange contract."""
 
+    config_snapshot: bytes | None = None
     replay_loader: Any
     state_store: Any
     document_extractor: Any

@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
-from scripts.run_agent import build_parser, main
+import signaldart.runner as runner_module
+from scripts.run_agent import build_dependencies, build_parser, main
 from signaldart.config import ConfigError
 from signaldart.replay_loader import ReplayCaseError
 from signaldart.runner import RunnerExecutionError
@@ -195,3 +197,70 @@ def test_cli_runs_the_real_partial_replay_pipeline_without_network(
     state, registry = harness.state_store.load("replay_loader_case")
     assert state.last_completed_stage == "T1"
     assert len(registry.events) == 1
+
+
+def test_cli_dependencies_and_runner_share_one_config_snapshot(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+    snapshot = harness.config_path.read_bytes()
+    dependencies = build_dependencies(harness.config_path)
+    assert dependencies.config_snapshot == snapshot
+    changed = yaml.safe_load(snapshot.decode("utf-8"))
+    changed["outputs"]["root_dir"] = str(tmp_path / "changed-output")
+    harness.config_path.write_text(
+        yaml.safe_dump(changed, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    exit_code = main(
+        [
+            "--config",
+            str(harness.config_path),
+            "--case-id",
+            "replay_loader_case",
+            "--stage",
+            "T1",
+            "--reset-state",
+        ],
+        dependency_factory=lambda path: dependencies,
+    )
+
+    assert exit_code == 0
+    assert harness.output_root.is_dir()
+    assert not (tmp_path / "changed-output").exists()
+
+
+def test_cli_returns_one_when_all_event_work_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness = make_harness(tmp_path)
+
+    def fail_every_submission(**kwargs: Any) -> Any:
+        raise RuntimeError("all event work failed")
+
+    monkeypatch.setattr(
+        runner_module,
+        "_process_new_submission",
+        fail_every_submission,
+    )
+    exit_code = main(
+        [
+            "--config",
+            str(harness.config_path),
+            "--case-id",
+            "replay_loader_case",
+            "--stage",
+            "T1",
+            "--reset-state",
+        ],
+        dependency_factory=lambda path: harness.dependencies,
+    )
+
+    assert exit_code == 1
+    assert "all Replay event analyses failed" in capsys.readouterr().err
+    state, registry = harness.state_store.load("replay_loader_case")
+    assert state.last_completed_stage is None
+    assert not registry.events

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -14,7 +15,7 @@ if __package__ in {None, ""}:
     project_root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(project_root / "src"))
 
-from signaldart.config import ConfigError, load_settings
+from signaldart.config import ConfigError, load_settings_bytes
 from signaldart.document_ai import (
     DocumentExtractionError,
     UpstageDocumentExtractor,
@@ -64,7 +65,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_dependencies(config_path: Path) -> RunnerDependencies:
-    settings = load_settings(config_path)
+    config_snapshot = _read_config_snapshot(config_path)
+    settings = load_settings_bytes(config_snapshot)
     project_root = _configuration_root(config_path)
     state_root = _configured_path(settings.replay.state_root, project_root)
     api_key = os.environ.get("UPSTAGE_API_KEY")
@@ -95,6 +97,7 @@ def build_dependencies(config_path: Path) -> RunnerDependencies:
         narrative_generator = _UnavailableSolarGenerator()
 
     return RunnerDependencies(
+        config_snapshot=config_snapshot,
         replay_loader=load_replay_case,
         state_store=ReplayStateStore(state_root),
         document_extractor=document_extractor,
@@ -102,6 +105,41 @@ def build_dependencies(config_path: Path) -> RunnerDependencies:
         reporter=write_outputs,
         clock=lambda: datetime.now(UTC),
     )
+
+
+def _read_config_snapshot(path: Path) -> bytes:
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise ConfigError("could not open settings snapshot") from exc
+    try:
+        opened = os.fstat(descriptor)
+        current = os.stat(path, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or stat.S_ISLNK(current.st_mode)
+            or (opened.st_dev, opened.st_ino)
+            != (current.st_dev, current.st_ino)
+        ):
+            raise ConfigError(
+                "settings snapshot must be one real regular file"
+            )
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 1024 * 1024):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise ConfigError("could not read settings snapshot") from exc
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
 
 
 def main(

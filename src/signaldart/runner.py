@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -15,7 +16,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from signaldart.ai_cache import ValidatedJsonCache
-from signaldart.config import load_settings, load_watchlist
+from signaldart.config import load_settings_bytes, load_watchlist_bytes
 from signaldart.document_ai import extract_with_cache as extract_document_with_cache
 from signaldart.event_registry import match_or_create_event, replace_event
 from signaldart.evidence import build_source_evidence_builder
@@ -33,6 +34,7 @@ from signaldart.schemas import (
     AiMode,
     AnalysisContext,
     AnalysisResult,
+    AnalysisScope,
     AppSettings,
     CBEvent,
     CBSubmissionSnapshot,
@@ -108,6 +110,7 @@ class _SubmissionOutcome:
     registry: EventRegistry
     processed: bool
     event_processed: bool
+    event_id: str | None = None
     warning_codes: tuple[WarningCode, ...] = ()
     document_ai_fallback_count: int = 0
 
@@ -142,15 +145,20 @@ def run_replay(
         raise RunnerValidationError("stage must be non-blank")
 
     config_path = Path(request.config_path)
-    config_bytes = _read_config_bytes(config_path)
-    settings = load_settings(config_path)
+    config_bytes = (
+        dependencies.config_snapshot
+        if dependencies.config_snapshot is not None
+        else _read_input_bytes(config_path, label="config")
+    )
+    settings = load_settings_bytes(config_bytes)
     project_root = _configuration_root(config_path)
     watchlist_path = _configured_path(
         settings.monitoring.watchlist_path,
         project_root,
     )
-    watchlist = load_watchlist(
-        watchlist_path,
+    watchlist_bytes = _read_input_bytes(watchlist_path, label="watchlist")
+    watchlist = load_watchlist_bytes(
+        watchlist_bytes,
         settings.monitoring.required_active_company_count,
     )
     cases_root = _configured_path(settings.replay.cases_root, project_root)
@@ -163,7 +171,13 @@ def run_replay(
         request.case_id,
         request.stage,
     )
-    config_hash = hashlib.sha256(config_bytes).hexdigest()
+    _validate_manifest_watchlist_binding(
+        bundle.manifest.watchlist_path,
+        watchlist_path,
+        project_root,
+    )
+    _validate_scope_membership(bundle, watchlist)
+    config_hash = _configuration_input_hash(config_bytes, watchlist_bytes)
     manifest_hash = _model_hash(bundle.manifest.model_dump(mode="json"))
 
     state_store = dependencies.state_store
@@ -222,7 +236,8 @@ def run_replay(
     failures: list[_Failure] = []
     run_warnings: list[WarningCode] = []
     partial_corps: set[str] = set()
-    events_processed = 0
+    event_processed_ids: set[str] = set()
+    new_submission_ids_by_event: dict[str, set[str]] = {}
     document_fallback_count = 0
 
     for submission_id in ordered_new_ids:
@@ -256,51 +271,84 @@ def run_replay(
         working_registry = outcome.registry
         if outcome.processed:
             successful_ids.add(submission_id)
-        events_processed += int(outcome.event_processed)
+        if outcome.event_processed:
+            event_processed_ids.add(submission_id)
+            assert outcome.event_id is not None
+            new_submission_ids_by_event.setdefault(
+                outcome.event_id,
+                set(),
+            ).add(submission_id)
         document_fallback_count += outcome.document_ai_fallback_count
         run_warnings.extend(outcome.warning_codes)
         if WarningCode.UNMATCHED_CORRECTION in outcome.warning_codes:
             partial_corps.add(disclosure.corp_code)
 
-    analyses: list[_EventAnalysis] = []
+    analyses: list[_EventAnalysis]
     final_analysis_failures: list[_Failure] = []
-    for event in sorted(working_registry.events, key=lambda item: item.event_id):
-        disclosure = disclosure_by_id.get(event.latest_submission_id)
-        if disclosure is None:
-            final_analysis_failures.append(
-                _Failure(
-                    submission_id=event.latest_submission_id,
-                    corp_code=event.corp_code,
-                    error=RunnerExecutionError(
+    while True:
+        candidate_analyses: list[_EventAnalysis] = []
+        terminal_failures: list[_Failure] = []
+        rollback_failures: list[_Failure] = []
+        rollback_event_ids: set[str] = set()
+        for event in sorted(working_registry.events, key=lambda item: item.event_id):
+            disclosure = disclosure_by_id.get(event.latest_submission_id)
+            try:
+                if disclosure is None:
+                    raise RunnerExecutionError(
                         "committed event is absent from stage-visible disclosures"
-                    ),
+                    )
+                candidate_analyses.append(
+                    _analyse_event(
+                        event=event,
+                        disclosure=disclosure,
+                        registry=working_registry,
+                        bundle=bundle,
+                        settings=settings,
+                        run_id=run_id,
+                        watchlist=watchlist,
+                        account_mapping=account_mapping,
+                    )
                 )
-            )
-            continue
-        try:
-            analyses.append(
-                _analyse_event(
-                    event=event,
-                    disclosure=disclosure,
-                    registry=working_registry,
-                    bundle=bundle,
-                    settings=settings,
-                    run_id=run_id,
-                    watchlist=watchlist,
-                    account_mapping=account_mapping,
+            except Exception as exc:
+                if not settings.execution.continue_on_company_error:
+                    detail = str(exc) or exc.__class__.__name__
+                    raise RunnerExecutionError(detail) from exc
+                new_event_submissions = new_submission_ids_by_event.get(
+                    event.event_id,
+                    set(),
                 )
-            )
-        except Exception as exc:
-            if not settings.execution.continue_on_company_error:
-                detail = str(exc) or exc.__class__.__name__
-                raise RunnerExecutionError(detail) from exc
-            final_analysis_failures.append(
-                _Failure(
-                    submission_id=event.latest_submission_id,
+                failed_submission_id = (
+                    sorted(new_event_submissions)[-1]
+                    if new_event_submissions
+                    else event.latest_submission_id
+                )
+                failure = _Failure(
+                    submission_id=failed_submission_id,
                     corp_code=event.corp_code,
                     error=exc,
                 )
-            )
+                if new_event_submissions:
+                    rollback_event_ids.add(event.event_id)
+                    rollback_failures.append(failure)
+                else:
+                    terminal_failures.append(failure)
+
+        if not rollback_event_ids:
+            analyses = candidate_analyses
+            final_analysis_failures.extend(terminal_failures)
+            break
+
+        final_analysis_failures.extend(rollback_failures)
+        for event_id in rollback_event_ids:
+            rolled_back_ids = new_submission_ids_by_event.pop(event_id)
+            successful_ids.difference_update(rolled_back_ids)
+            event_processed_ids.difference_update(rolled_back_ids)
+        working_registry = _rollback_registry_events(
+            working_registry,
+            committed_registry,
+            rollback_event_ids,
+        )
+
     failures.extend(final_analysis_failures)
 
     results = [analysis.result for analysis in analyses]
@@ -367,6 +415,10 @@ def run_replay(
         failures,
         partial_corps=partial_corps,
     )
+    if failures and not results:
+        raise RunnerExecutionError(
+            "all Replay event analyses failed; state was not advanced"
+        )
     run_status = (
         RunStatus.PARTIAL_SUCCESS
         if failures
@@ -388,7 +440,7 @@ def run_replay(
         run_status=run_status,
         watchlist_count=len(watchlist),
         new_submissions_found=len(new_ids),
-        events_processed=events_processed,
+        events_processed=len(event_processed_ids),
         duplicate_submissions_skipped=len(visible_ids) - len(new_ids),
         companies_succeeded=company_counts[0],
         companies_partial=company_counts[1],
@@ -464,13 +516,47 @@ def _validate_case_id(case_id: str) -> None:
         )
 
 
-def _read_config_bytes(path: Path) -> bytes:
-    if path.is_symlink() or not path.is_file():
-        raise RunnerValidationError("config path must be a regular file")
+def _read_input_bytes(path: Path, *, label: str) -> bytes:
+    """Read one validated input from the same descriptor whose identity is checked."""
+
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
-        return path.read_bytes()
+        descriptor = os.open(path, flags)
     except OSError as exc:
-        raise RunnerValidationError(f"could not read config: {exc}") from exc
+        raise RunnerValidationError(f"could not open {label}") from exc
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            raise RunnerValidationError(
+                f"{label} path must be one regular, non-hard-linked file"
+            )
+        try:
+            current = os.stat(path, follow_symlinks=False)
+        except OSError as exc:
+            raise RunnerValidationError(
+                f"could not inspect {label} path"
+            ) from exc
+        if (
+            stat.S_ISLNK(current.st_mode)
+            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise RunnerValidationError(
+                f"{label} path changed while opening or is a symlink"
+            )
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 1024 * 1024):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise RunnerValidationError(f"could not read {label}") from exc
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
 
 
 def _configuration_root(config_path: Path) -> Path:
@@ -481,6 +567,72 @@ def _configuration_root(config_path: Path) -> Path:
 def _configured_path(raw: str, project_root: Path) -> Path:
     path = Path(raw)
     return path if path.is_absolute() else project_root / path
+
+
+def _validate_manifest_watchlist_binding(
+    declared_path: str,
+    configured_path: Path,
+    project_root: Path,
+) -> None:
+    raw_parts = declared_path.split("/")
+    if (
+        not declared_path
+        or "\x00" in declared_path
+        or "\\" in declared_path
+        or declared_path.startswith("/")
+        or re.match(r"^[A-Za-z]:", declared_path)
+        or any(part in {"", ".", ".."} for part in raw_parts)
+    ):
+        raise RunnerValidationError(
+            "manifest watchlist_path must be a safe relative POSIX path"
+        )
+    relative = PurePosixPath(declared_path)
+    if relative.is_absolute() or relative.as_posix() != declared_path:
+        raise RunnerValidationError(
+            "manifest watchlist_path must be canonical and relative"
+        )
+    declared = project_root.joinpath(*relative.parts).resolve()
+    configured = configured_path.resolve()
+    if declared != configured:
+        raise RunnerValidationError(
+            "configured watchlist does not match manifest watchlist_path"
+        )
+
+
+def _configuration_input_hash(config_bytes: bytes, watchlist_bytes: bytes) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"SignalDART Replay configuration inputs v1\x00")
+    for label, payload in (
+        (b"config.yaml", config_bytes),
+        (b"watchlist.csv", watchlist_bytes),
+    ):
+        digest.update(len(label).to_bytes(2, "big"))
+        digest.update(label)
+        digest.update(len(payload).to_bytes(8, "big"))
+        digest.update(payload)
+    return digest.hexdigest()
+
+
+def _validate_scope_membership(
+    bundle: ReplayBundle,
+    watchlist: Sequence[WatchlistEntry],
+) -> None:
+    if bundle.scope is not AnalysisScope.WATCHLIST:
+        return
+    allowed = {entry.corp_code for entry in watchlist}
+    observed = {
+        *(item.corp_code for item in bundle.disclosures),
+        *(item.corp_code for item in bundle.cb_records),
+        *(item.corp_code for item in bundle.financial_candidates),
+        *(item.corp_code for item in bundle.history_events),
+    }
+    outside = sorted(observed - allowed)
+    if outside:
+        raise RunnerValidationError(
+            "watchlist Replay case contains companies outside the configured "
+            "active watchlist: "
+            + ", ".join(outside)
+        )
 
 
 def _load_bundle(
@@ -647,6 +799,7 @@ def _process_new_submission(
             registry=candidate_registry,
             processed=True,
             event_processed=False,
+            event_id=None,
             warning_codes=tuple(match.warning_codes),
         )
 
@@ -687,6 +840,7 @@ def _process_new_submission(
         registry=candidate_registry,
         processed=True,
         event_processed=True,
+        event_id=event.event_id,
         warning_codes=tuple(document_result.warning_codes),
         document_ai_fallback_count=int(document_result.source == "unavailable"),
     )
@@ -953,12 +1107,16 @@ def _analyse_event(
         context = context.model_copy(update={"change_vector": vector})
     result = evaluate_signals(context, evidence_builder, settings.signals)
     # The report renders event identity, filing date, and visible result values
-    # in addition to signal conclusions. Its result-level provenance therefore
-    # needs the complete event evidence closure, not only signal calculation IDs.
+    # in addition to signal conclusions. Direct result roots must stay owned by
+    # this event; F1 history from other events remains reachable only through
+    # the current event's F1_COUNT calculation parent closure.
     result = result.model_copy(
         update={
             "evidence_ids": sorted(
-                record.evidence_id for record in evidence_builder.records
+                record.evidence_id
+                for record in evidence_builder.records
+                if record.event_id == event.event_id
+                and record.corp_code == event.corp_code
             )
         }
     )
@@ -1119,6 +1277,32 @@ def _clone_registry(registry: EventRegistry) -> EventRegistry:
         return EventRegistry.model_validate(registry.model_dump(mode="python"))
     except (ValidationError, TypeError, ValueError) as exc:
         raise RunnerValidationError(f"invalid committed event registry: {exc}") from exc
+
+
+def _rollback_registry_events(
+    working: EventRegistry,
+    committed: EventRegistry,
+    event_ids: set[str],
+) -> EventRegistry:
+    committed_by_id = {event.event_id: event for event in committed.events}
+    retained = [
+        event
+        for event in working.events
+        if event.event_id not in event_ids
+    ]
+    retained.extend(
+        committed_by_id[event_id]
+        for event_id in sorted(event_ids)
+        if event_id in committed_by_id
+    )
+    try:
+        return EventRegistry(
+            events=sorted(retained, key=lambda event: event.event_id)
+        )
+    except ValidationError as exc:  # pragma: no cover - defensive
+        raise RunnerExecutionError(
+            f"could not roll back failed event analysis: {exc}"
+        ) from exc
 
 
 def _model_hash(value: Any) -> str:

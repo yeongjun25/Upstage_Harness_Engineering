@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from signaldart.config import ConfigError, load_settings, load_watchlist
+from signaldart.config import (
+    ConfigError,
+    load_settings,
+    load_settings_bytes,
+    load_watchlist,
+    load_watchlist_bytes,
+)
 
 
 def valid_watchlist_rows() -> list[dict[str, str]]:
@@ -131,6 +137,28 @@ def test_approved_config_loads_as_replay_only_contract() -> None:
     assert settings.execution.mode == "replay"
     assert settings.monitoring.required_active_company_count == 8
     assert settings.signals.f5_amount_change_krw == 500000000
+
+
+def test_settings_and_watchlist_parse_from_retained_bytes() -> None:
+    config_bytes = Path("config/config.yaml").read_bytes()
+    watchlist_bytes = Path("tests/fixtures/watchlist_valid.csv").read_bytes()
+
+    assert load_settings_bytes(config_bytes) == load_settings(
+        Path("config/config.yaml")
+    )
+    assert load_watchlist_bytes(watchlist_bytes) == load_watchlist(
+        Path("tests/fixtures/watchlist_valid.csv")
+    )
+
+
+def test_settings_bytes_reject_duplicate_yaml_keys() -> None:
+    payload = (
+        Path("config/config.yaml").read_text("utf-8")
+        + "\noutputs:\n  root_dir: changed\n"
+    ).encode("utf-8")
+
+    with pytest.raises(ConfigError, match="duplicate"):
+        load_settings_bytes(payload)
 
 
 def test_percentage_thresholds_are_decimal_safe() -> None:

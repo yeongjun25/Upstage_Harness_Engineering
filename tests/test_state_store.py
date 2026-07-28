@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -358,3 +360,186 @@ def test_reset_preserves_unknown_files_inside_case_directory(tmp_path: Path) -> 
     assert sentinel.read_text("utf-8") == "keep"
     assert not (state_root / "case-a" / "agent_state.json").exists()
     assert not (state_root / "case-a" / "events.jsonl").exists()
+
+
+def test_reset_propagates_authoritative_unlink_failure_and_preserves_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+    store = ReplayStateStore(state_root)
+    committed = store.commit("case-a", _state("case-a"), _registry())
+    original_unlink = Path.unlink
+
+    def deny_state_marker(path: Path, *args: object, **kwargs: object) -> None:
+        if path.name == "agent_state.json":
+            raise PermissionError("marker is protected")
+        original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "unlink", deny_state_marker)
+        with pytest.raises(StateValidationError, match="agent_state"):
+            store.reset("case-a")
+
+    loaded, registry = store.load("case-a")
+    assert loaded == committed
+    assert registry == _registry()
+
+
+def test_first_commit_rollback_retains_recoverable_state_when_unlink_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+
+    def fail_before_marker(point: str) -> None:
+        if point == "before_state_replace":
+            raise RuntimeError("injected marker failure")
+
+    original_unlink = Path.unlink
+
+    def deny_registry(path: Path, *args: object, **kwargs: object) -> None:
+        if path.name == "events.jsonl":
+            raise PermissionError("registry is protected")
+        original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "unlink", deny_registry)
+        with pytest.raises(StateCommitError, match="rollback failed"):
+            ReplayStateStore(
+                state_root,
+                fault_injector=fail_before_marker,
+            ).commit("case-a", _state("case-a"), _registry())
+
+    recovered_state, recovered_registry = ReplayStateStore(state_root).load(
+        "case-a"
+    )
+    assert recovered_state == ReplayState(case_id="case-a")
+    assert recovered_registry == EventRegistry()
+
+
+def test_state_temp_writer_refuses_existing_hardlink_without_touching_target(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+    external = tmp_path / "external.txt"
+    external.write_bytes(b"do not overwrite")
+
+    class HardlinkAttackStore(ReplayStateStore):
+        attacked = False
+
+        def _write_fsynced(self, path: Path, payload: bytes) -> None:
+            if path.name == "events.next.jsonl" and not self.attacked:
+                self.attacked = True
+                os.link(external, path)
+            super()._write_fsynced(path, payload)
+
+    with pytest.raises(StateCommitError, match="overwrite|temp"):
+        HardlinkAttackStore(state_root).commit(
+            "case-a",
+            _state("case-a"),
+            _registry(),
+        )
+
+    assert external.read_bytes() == b"do not overwrite"
+    state, registry = ReplayStateStore(state_root).load("case-a")
+    assert state == ReplayState(case_id="case-a")
+    assert registry == EventRegistry()
+
+
+def test_state_temp_writer_refuses_dangling_symlink_without_creating_target(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+    external = tmp_path / "missing-external.txt"
+
+    class SymlinkAttackStore(ReplayStateStore):
+        attacked = False
+
+        def _write_fsynced(self, path: Path, payload: bytes) -> None:
+            if path.name == "events.next.jsonl" and not self.attacked:
+                self.attacked = True
+                try:
+                    path.symlink_to(external)
+                except OSError as exc:
+                    pytest.skip(f"symlink unavailable: {exc}")
+            super()._write_fsynced(path, payload)
+
+    with pytest.raises(StateCommitError, match="overwrite|temp"):
+        SymlinkAttackStore(state_root).commit(
+            "case-a",
+            _state("case-a"),
+            _registry(),
+        )
+
+    assert not external.exists()
+
+
+def test_same_case_concurrent_stale_commits_cannot_both_succeed(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+    writer_a_paused = threading.Event()
+    release_writer_a = threading.Event()
+    writer_b_started = threading.Event()
+    writer_b_done = threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def pause_writer_a(point: str) -> None:
+        if point == "after_events_next":
+            writer_a_paused.set()
+            assert release_writer_a.wait(timeout=10)
+
+    def write_a() -> None:
+        try:
+            outcomes["a"] = ReplayStateStore(
+                state_root,
+                fault_injector=pause_writer_a,
+            ).commit(
+                "case-a",
+                _state(
+                    "case-a",
+                    processed_submission_ids=["sub-a"],
+                    run_id="run-a",
+                ),
+                _registry(event_id="evt-a"),
+            )
+        except Exception as exc:  # pragma: no cover - asserted below
+            outcomes["a"] = exc
+
+    def write_b() -> None:
+        writer_b_started.set()
+        try:
+            outcomes["b"] = ReplayStateStore(state_root).commit(
+                "case-a",
+                _state(
+                    "case-a",
+                    processed_submission_ids=["sub-b"],
+                    run_id="run-b",
+                ),
+                _registry(event_id="evt-b"),
+            )
+        except Exception as exc:
+            outcomes["b"] = exc
+        finally:
+            writer_b_done.set()
+
+    thread_a = threading.Thread(target=write_a)
+    thread_b = threading.Thread(target=write_b)
+    thread_a.start()
+    assert writer_a_paused.wait(timeout=10)
+    thread_b.start()
+    assert writer_b_started.wait(timeout=10)
+    assert not writer_b_done.wait(timeout=0.2)
+    release_writer_a.set()
+    thread_a.join(timeout=10)
+    thread_b.join(timeout=10)
+
+    assert not thread_a.is_alive()
+    assert not thread_b.is_alive()
+    assert isinstance(outcomes["a"], ReplayState)
+    assert isinstance(outcomes["b"], StateCommitError)
+    state, registry = ReplayStateStore(state_root).load("case-a")
+    assert state.last_run_id == "run-a"
+    assert state.processed_submission_ids == ["sub-a"]
+    assert [event.event_id for event in registry.events] == ["evt-a"]

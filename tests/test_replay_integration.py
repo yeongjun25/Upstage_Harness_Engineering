@@ -82,7 +82,10 @@ def make_harness(
     output_root = tmp_path / "outputs"
     state_root = tmp_path / "state" / "replay"
     payload = yaml.safe_load((PROJECT_ROOT / "config" / "config.yaml").read_text("utf-8"))
-    payload["monitoring"]["watchlist_path"] = str(WATCHLIST_SOURCE)
+    watchlist_path = tmp_path / "config" / "watchlist.csv"
+    watchlist_path.parent.mkdir(parents=True)
+    watchlist_path.write_bytes(WATCHLIST_SOURCE.read_bytes())
+    payload["monitoring"]["watchlist_path"] = "config/watchlist.csv"
     payload["replay"]["cases_root"] = str(CASE_SOURCE.parent)
     payload["replay"]["state_root"] = str(state_root)
     payload["outputs"]["root_dir"] = str(output_root)
@@ -317,6 +320,30 @@ def test_each_target_uses_its_own_financial_cutoff_and_shared_evidence_pipeline(
     assert all(record.run_id == first_bundle.run_context.run_id for record in first_bundle.evidence)
     assert all(record.run_id == second_bundle.run_context.run_id for record in second_bundle.evidence)
     assert first_bundle.run_context.run_id != second_bundle.run_context.run_id
+    for bundle in (first_bundle, second_bundle):
+        evidence_by_id = {
+            record.evidence_id: record for record in bundle.evidence
+        }
+        for result in bundle.results:
+            assert all(
+                evidence_by_id[evidence_id].event_id == result.event_id
+                and evidence_by_id[evidence_id].corp_code == result.corp_code
+                for evidence_id in result.evidence_ids
+            )
+            f1 = next(signal for signal in result.signals if signal.code == "F1")
+            count_roots = [
+                evidence_by_id[evidence_id]
+                for evidence_id in f1.evidence_ids
+                if evidence_by_id[evidence_id].claim_code == "F1_COUNT"
+            ]
+            assert len(count_roots) == 1
+            assert count_roots[0].event_id == result.event_id
+            assert any(
+                evidence_by_id[parent_id].claim_code == "F1_EVENT"
+                and evidence_by_id[parent_id].event_id != result.event_id
+                and evidence_by_id[parent_id].corp_code == result.corp_code
+                for parent_id in count_roots[0].parent_evidence_ids
+            )
 
 
 def test_preseeded_ai_cache_is_copied_from_retained_bytes_to_writable_state(
