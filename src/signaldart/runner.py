@@ -7,6 +7,7 @@ import re
 import stat
 import threading
 import uuid
+from contextlib import contextmanager
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -75,6 +76,8 @@ _WINDOWS_RESERVED_NAMES = {
 }
 _RUN_ID_LOCK = threading.Lock()
 _ISSUED_RUN_IDS: dict[str, int] = {}
+_FALLBACK_RUN_LOCKS_GUARD = threading.Lock()
+_FALLBACK_RUN_LOCKS: dict[tuple[int, str], threading.Lock] = {}
 
 
 class RunnerError(RuntimeError):
@@ -144,6 +147,20 @@ def run_replay(
     if not request.stage.strip():
         raise RunnerValidationError("stage must be non-blank")
 
+    with _exclusive_case_run(dependencies.state_store, request.case_id):
+        return _run_replay_locked(
+            request,
+            dependencies,
+            run_id_factory=run_id_factory,
+        )
+
+
+def _run_replay_locked(
+    request: ReplayRunRequest,
+    dependencies: RunnerDependencies,
+    *,
+    run_id_factory: Callable[[datetime], str] | Callable[[], str] | None,
+) -> RunLog:
     config_path = Path(request.config_path)
     config_bytes = (
         dependencies.config_snapshot
@@ -367,6 +384,11 @@ def run_replay(
     query_end = bundle.stage.as_of_datetime.date()
     lookback_days = max(1, settings.monitoring.recent_event_lookback_days)
     query_start = query_end - timedelta(days=lookback_days - 1)
+    scope_company_count = (
+        len(watchlist)
+        if bundle.scope is AnalysisScope.WATCHLIST
+        else len({item.corp_code for item in bundle.disclosures})
+    )
     portfolio = aggregate_portfolio_findings(
         analyzed_events,
         results,
@@ -374,7 +396,7 @@ def run_replay(
         PortfolioAggregationContext(
             run_id=run_id,
             scope=bundle.scope,
-            company_count=len(watchlist),
+            company_count=scope_company_count,
             query_start_date=query_start,
             query_end_date=query_end,
         ),
@@ -492,8 +514,28 @@ def run_replay(
         manifest_hash=manifest_hash,
         last_run_id=run_id,
     )
-    state_store.commit(bundle.case_id, next_state, working_registry)
+    state_store.commit(
+        bundle.case_id,
+        next_state,
+        working_registry,
+        expected_state=committed_state,
+    )
     return run_log.model_copy(update={"output_path": output_manifest.root})
+
+
+@contextmanager
+def _exclusive_case_run(state_store: Any, case_id: str) -> Any:
+    run_lock = getattr(state_store, "run_lock", None)
+    if callable(run_lock):
+        with run_lock(case_id):
+            yield
+        return
+
+    key = (id(state_store), case_id)
+    with _FALLBACK_RUN_LOCKS_GUARD:
+        lock = _FALLBACK_RUN_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        yield
 
 
 def _revalidate_request(request: ReplayRunRequest) -> ReplayRunRequest:

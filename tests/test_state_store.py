@@ -417,6 +417,34 @@ def test_reset_never_leaves_partial_state_when_registry_unlink_fails(
         assert registry == EventRegistry()
 
 
+@pytest.mark.parametrize(
+    "protected_backup",
+    ("agent_state.reset.json", "events.reset.jsonl"),
+)
+def test_committed_reset_recovers_when_one_backup_cleanup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    protected_backup: str,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+    store = ReplayStateStore(state_root)
+    store.commit("case-a", _state("case-a"), _registry())
+    original_unlink = Path.unlink
+
+    def deny_one_backup(path: Path, *args: object, **kwargs: object) -> None:
+        if path.name == protected_backup:
+            raise PermissionError("reset backup is protected")
+        original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "unlink", deny_one_backup)
+        store.reset("case-a")
+
+    loaded, registry = store.load("case-a")
+    assert loaded == ReplayState(case_id="case-a")
+    assert registry == EventRegistry()
+
+
 def test_first_commit_rollback_retains_recoverable_state_when_unlink_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -476,6 +504,51 @@ def test_state_temp_writer_refuses_existing_hardlink_without_touching_target(
     state, registry = ReplayStateStore(state_root).load("case-a")
     assert state == ReplayState(case_id="case-a")
     assert registry == EventRegistry()
+
+
+def test_state_replace_never_acknowledges_a_source_name_swap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+    external = tmp_path / "attacker-registry.jsonl"
+    external.write_bytes(b'{"attacker":true}\n')
+    original_replace = os.replace
+    attacked = False
+
+    def swap_before_replace(
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        destination: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+    ) -> None:
+        nonlocal attacked
+        source_path = Path(source)
+        if source_path.name == "events.next.jsonl" and not attacked:
+            attacked = True
+            source_path.unlink()
+            os.link(external, source_path)
+        original_replace(source, destination)
+
+    committed: ReplayState | None = None
+    commit_failed = False
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "replace", swap_before_replace)
+        try:
+            committed = ReplayStateStore(state_root).commit(
+                "case-a",
+                _state("case-a"),
+                _registry(),
+            )
+        except StateCommitError:
+            commit_failed = True
+
+    assert external.read_bytes() == b'{"attacker":true}\n'
+    state, registry = ReplayStateStore(state_root).load("case-a")
+    if commit_failed:
+        assert state == ReplayState(case_id="case-a")
+        assert registry == EventRegistry()
+    else:
+        assert state == committed
+        assert registry == _registry()
 
 
 def test_state_temp_writer_refuses_dangling_symlink_without_creating_target(
@@ -574,3 +647,33 @@ def test_same_case_concurrent_stale_commits_cannot_both_succeed(
     assert state.last_run_id == "run-a"
     assert state.processed_submission_ids == ["sub-a"]
     assert [event.event_id for event in registry.events] == ["evt-a"]
+
+
+def test_expected_state_cas_rejects_stage_regression_with_equal_payload(
+    tmp_path: Path,
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    registry = _registry()
+    initial = store.commit(
+        "case-a",
+        _state("case-a", stage="T1", run_id="run-t1"),
+        registry,
+    )
+    advanced = store.commit(
+        "case-a",
+        _state("case-a", stage="T2", run_id="run-t2"),
+        registry,
+        expected_state=initial,
+    )
+
+    with pytest.raises(StateCommitError, match="stale|expected"):
+        store.commit(
+            "case-a",
+            _state("case-a", stage="T1", run_id="stale-t1"),
+            registry,
+            expected_state=initial,
+        )
+
+    state, loaded_registry = store.load("case-a")
+    assert state == advanced
+    assert loaded_registry == registry

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import struct
 from contextlib import contextmanager
 from collections.abc import Callable
 from pathlib import Path
@@ -53,6 +54,8 @@ _RESET_NAMES = (
     *_RESET_TRANSACTION_NAMES,
 )
 _LOCK_DIRECTORY_NAME = ".locks"
+_RUN_LOCK_DIRECTORY_NAME = ".run-locks"
+_EXPECTED_STATE_UNSET = object()
 
 
 class StateStoreError(RuntimeError):
@@ -162,15 +165,24 @@ class ReplayStateStore:
         case_id: str,
         state: ReplayState,
         registry: EventRegistry,
+        *,
+        expected_state: ReplayState | object = _EXPECTED_STATE_UNSET,
     ) -> ReplayState:
         with self._case_lock(case_id):
-            return self._commit_unlocked(case_id, state, registry)
+            return self._commit_unlocked(
+                case_id,
+                state,
+                registry,
+                expected_state=expected_state,
+            )
 
     def _commit_unlocked(
         self,
         case_id: str,
         state: ReplayState,
         registry: EventRegistry,
+        *,
+        expected_state: ReplayState | object,
     ) -> ReplayState:
         case_root = self._case_root(case_id)
         registry_bytes, canonical_registry = self._serialize_registry(registry)
@@ -184,6 +196,23 @@ class ReplayStateStore:
 
         # Resolve any prior interruption before beginning a new transaction.
         current_state, current_registry = self._load_unlocked(case_id)
+        if expected_state is not _EXPECTED_STATE_UNSET:
+            if not isinstance(expected_state, ReplayState):
+                raise StateValidationError(
+                    "expected_state must be a ReplayState"
+                )
+            try:
+                canonical_expected = ReplayState.model_validate(
+                    expected_state.model_dump(mode="python")
+                )
+            except (ValidationError, TypeError, ValueError) as exc:
+                raise StateValidationError(
+                    f"invalid expected_state: {exc}"
+                ) from exc
+            if current_state != canonical_expected:
+                raise StateCommitError(
+                    "stale commit: authoritative state differs from expected_state"
+                )
         self._reject_stale_candidate(
             current_state,
             current_registry,
@@ -288,6 +317,13 @@ class ReplayStateStore:
         with self._case_lock(case_id):
             self._reset_unlocked(case_id)
 
+    @contextmanager
+    def run_lock(self, case_id: str) -> Iterator[None]:
+        """Serialize the full Replay pipeline for one case across processes."""
+
+        with self._named_lock(case_id, _RUN_LOCK_DIRECTORY_NAME):
+            yield
+
     def _reset_unlocked(self, case_id: str) -> None:
         case_root = self._case_root(case_id)
         if not case_root.exists():
@@ -387,8 +423,6 @@ class ReplayStateStore:
         if (
             not state_exists
             and not registry_exists
-            and reset_state_exists
-            and reset_registry_exists
         ):
             self._remove_known_files(
                 case_root,
@@ -416,12 +450,21 @@ class ReplayStateStore:
 
     @contextmanager
     def _case_lock(self, case_id: str) -> Iterator[None]:
+        with self._named_lock(case_id, _LOCK_DIRECTORY_NAME):
+            yield
+
+    @contextmanager
+    def _named_lock(
+        self,
+        case_id: str,
+        directory_name: str,
+    ) -> Iterator[None]:
         # Validate before constructing any path.
         self._case_root(case_id)
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             self._require_real_directory(self.root)
-            lock_root = self.root / _LOCK_DIRECTORY_NAME
+            lock_root = self.root / directory_name
             lock_root.mkdir(exist_ok=True)
             self._require_real_directory(lock_root)
         except OSError as exc:
@@ -898,7 +941,205 @@ class ReplayStateStore:
             raise StateCommitError(
                 f"state transaction path is not a regular file: {source.name}"
             )
+        if os.name == "nt":
+            self._replace_windows_handle_bound(
+                source,
+                destination,
+                expected_inode=metadata.st_ino,
+            )
+            return
+
+        expected_identity = (metadata.st_dev, metadata.st_ino)
         os.replace(source, destination)
+        try:
+            promoted = os.stat(destination, follow_symlinks=False)
+        except OSError as exc:
+            raise StateCommitError(
+                f"state replacement destination disappeared: {destination.name}"
+            ) from exc
+        promoted_identity = (promoted.st_dev, promoted.st_ino)
+        if (
+            stat.S_ISLNK(promoted.st_mode)
+            or not stat.S_ISREG(promoted.st_mode)
+            or promoted.st_nlink != 1
+            or promoted_identity != expected_identity
+        ):
+            self._unlink_if_identity(destination, promoted_identity)
+            raise StateCommitError(
+                f"state replacement source changed: {source.name}"
+            )
+
+    def _replace_windows_handle_bound(
+        self,
+        source: Path,
+        destination: Path,
+        *,
+        expected_inode: int,
+    ) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        class _ByHandleFileInformation(ctypes.Structure):
+            _fields_ = [
+                ("file_attributes", wintypes.DWORD),
+                ("creation_time", wintypes.FILETIME),
+                ("last_access_time", wintypes.FILETIME),
+                ("last_write_time", wintypes.FILETIME),
+                ("volume_serial_number", wintypes.DWORD),
+                ("file_size_high", wintypes.DWORD),
+                ("file_size_low", wintypes.DWORD),
+                ("number_of_links", wintypes.DWORD),
+                ("file_index_high", wintypes.DWORD),
+                ("file_index_low", wintypes.DWORD),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        create_file.restype = wintypes.HANDLE
+        get_information = kernel32.GetFileInformationByHandle
+        get_information.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_ByHandleFileInformation),
+        ]
+        get_information.restype = wintypes.BOOL
+        set_information = kernel32.SetFileInformationByHandle
+        set_information.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        set_information.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+
+        delete_access = 0x00010000
+        read_attributes = 0x00000080
+        share_read_write_delete = 0x00000001 | 0x00000002 | 0x00000004
+        open_existing = 3
+        open_reparse_point = 0x00200000
+        file_attribute_directory = 0x00000010
+        file_attribute_reparse_point = 0x00000400
+        file_rename_information = 3
+
+        handle = create_file(
+            os.fspath(source.absolute()),
+            delete_access | read_attributes,
+            share_read_write_delete,
+            None,
+            open_existing,
+            open_reparse_point,
+            None,
+        )
+        invalid_handle = ctypes.c_void_p(-1).value
+        if handle == invalid_handle:
+            error = ctypes.WinError(ctypes.get_last_error())
+            raise StateCommitError(
+                f"cannot open state transaction handle: {source.name}"
+            ) from error
+
+        try:
+            before = _ByHandleFileInformation()
+            if not get_information(handle, ctypes.byref(before)):
+                error = ctypes.WinError(ctypes.get_last_error())
+                raise StateCommitError(
+                    f"cannot inspect state transaction handle: {source.name}"
+                ) from error
+            before_inode = (
+                before.file_index_high << 32
+            ) | before.file_index_low
+            if (
+                before.file_attributes
+                & (file_attribute_directory | file_attribute_reparse_point)
+                or before.number_of_links != 1
+                or before_inode != expected_inode
+            ):
+                raise StateCommitError(
+                    f"state transaction handle changed: {source.name}"
+                )
+
+            destination_bytes = os.fspath(destination.absolute()).encode(
+                "utf-16-le"
+            )
+            pointer_size = ctypes.sizeof(ctypes.c_void_p)
+            root_offset = 8 if pointer_size == 8 else 4
+            length_offset = root_offset + pointer_size
+            name_offset = length_offset + 4
+            rename_buffer = ctypes.create_string_buffer(
+                name_offset + len(destination_bytes) + 2
+            )
+            struct.pack_into("<I", rename_buffer, 0, 1)
+            struct.pack_into(
+                "<Q" if pointer_size == 8 else "<I",
+                rename_buffer,
+                root_offset,
+                0,
+            )
+            struct.pack_into(
+                "<I",
+                rename_buffer,
+                length_offset,
+                len(destination_bytes),
+            )
+            rename_buffer[
+                name_offset : name_offset + len(destination_bytes)
+            ] = destination_bytes
+            if not set_information(
+                handle,
+                file_rename_information,
+                rename_buffer,
+                len(rename_buffer),
+            ):
+                error = ctypes.WinError(ctypes.get_last_error())
+                raise StateCommitError(
+                    f"state handle replacement failed: {source.name}"
+                ) from error
+
+            after = _ByHandleFileInformation()
+            if not get_information(handle, ctypes.byref(after)):
+                error = ctypes.WinError(ctypes.get_last_error())
+                raise StateCommitError(
+                    f"cannot verify state replacement handle: {source.name}"
+                ) from error
+            after_inode = (after.file_index_high << 32) | after.file_index_low
+            if (
+                after_inode != expected_inode
+                or after.number_of_links != 1
+            ):
+                raise StateCommitError(
+                    f"state handle replacement changed identity: {source.name}"
+                )
+        finally:
+            close_handle(handle)
+
+        try:
+            destination_metadata = os.stat(
+                destination,
+                follow_symlinks=False,
+            )
+        except OSError as exc:
+            raise StateCommitError(
+                f"state replacement destination disappeared: {destination.name}"
+            ) from exc
+        if (
+            destination_metadata.st_ino != expected_inode
+            or stat.S_ISLNK(destination_metadata.st_mode)
+            or not stat.S_ISREG(destination_metadata.st_mode)
+            or destination_metadata.st_nlink != 1
+        ):
+            raise StateCommitError(
+                f"state handle replacement changed identity: {source.name}"
+            )
 
     def _fault(self, point: str) -> None:
         if self._fault_injector is not None:

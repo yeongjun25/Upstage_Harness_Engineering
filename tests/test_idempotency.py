@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from signaldart.runner import (
     run_replay,
 )
 from signaldart.schemas import (
+    AnalysisScope,
     DocumentExtraction,
     ManifestFile,
     ReplayBundle,
@@ -61,6 +63,90 @@ def test_t1_t2_and_same_t2_rerun_are_idempotent_with_unique_outputs(
         "20260701000001",
         "20260710000002",
     )
+
+
+def test_same_case_concurrent_runs_serialize_before_loading_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = make_harness(tmp_path)
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+    original_load = harness.state_store.load
+    load_barrier = threading.Barrier(2)
+    load_calls = 0
+    load_calls_lock = threading.Lock()
+
+    def coordinated_load(case_id: str) -> Any:
+        nonlocal load_calls
+        loaded = original_load(case_id)
+        with load_calls_lock:
+            load_calls += 1
+            call_number = load_calls
+        if call_number <= 2:
+            try:
+                load_barrier.wait(timeout=1)
+            except threading.BrokenBarrierError:
+                pass
+        return loaded
+
+    monkeypatch.setattr(harness.state_store, "load", coordinated_load)
+    results: list[Any] = []
+    errors: list[BaseException] = []
+
+    def invoke() -> None:
+        try:
+            results.append(
+                run_replay(request(harness, "T2"), harness.dependencies)
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=invoke) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=15)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert errors == []
+    assert sorted(result.new_submissions_found for result in results) == [0, 1]
+    assert sorted(result.events_processed for result in results) == [0, 1]
+
+
+def test_pilot_company_count_comes_from_pilot_case_not_watchlist(
+    tmp_path: Path,
+) -> None:
+    def pilot_loader(
+        cases_root: Path,
+        case_id: str,
+        stage: str,
+    ) -> ReplayBundle:
+        bundle = load_replay_case(cases_root, case_id, stage)
+        manifest = bundle.manifest.model_copy(
+            update={"scope": AnalysisScope.PILOT}
+        )
+        return ReplayBundle.model_validate(
+            bundle.model_copy(
+                update={
+                    "scope": AnalysisScope.PILOT,
+                    "manifest": manifest,
+                }
+            ).model_dump(mode="python")
+        )
+
+    harness = make_harness(tmp_path, replay_loader=pilot_loader)
+
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    analysis = harness.reporter.bundles[-1].portfolio_analyses[0]
+    assert analysis.scope is AnalysisScope.PILOT
+    assert analysis.company_count == 1
 
 
 def test_t2_then_t1_is_rejected_without_reset_and_state_is_unchanged(
@@ -254,7 +340,14 @@ def test_state_failure_leaves_old_state_and_promoted_output_for_unique_retry(
         def reset(self, case_id: str) -> None:
             harness.state_store.reset(case_id)
 
-        def commit(self, case_id: str, state: Any, registry: Any) -> Any:
+        def commit(
+            self,
+            case_id: str,
+            state: Any,
+            registry: Any,
+            *,
+            expected_state: Any,
+        ) -> Any:
             raise StateCommitError("injected state failure")
 
     dependencies = harness.dependencies.model_copy(
