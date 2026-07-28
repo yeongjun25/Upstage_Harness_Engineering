@@ -11,6 +11,7 @@ import json
 import os
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -20,9 +21,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 LIST_ENDPOINT = "https://opendart.fss.or.kr/api/list.json"
 CB_ENDPOINT = "https://opendart.fss.or.kr/api/cvbdIsDecsn.json"
+FINANCIAL_ENDPOINT = "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json"
 DOCUMENT_ENDPOINT = "https://opendart.fss.or.kr/api/document.xml"
 RETRYABLE_DART_STATUS = frozenset({"020", "800"})
 NO_DATA_DART_STATUS = frozenset({"013"})
+NO_DOCUMENT_DART_STATUS = "014"
 _SECRET_PARAM_NAMES = frozenset({"crtfc_key", "api_key", "apikey", "authorization"})
 
 
@@ -110,7 +113,7 @@ class DartClient:
                 "page_count": "100",
             }
             response = self._request_json(LIST_ENDPOINT, params)
-            if response is None:
+            if response.payload.get("status") in NO_DATA_DART_STATUS:
                 return tuple(pages)
             payload = response.payload
             try:
@@ -167,8 +170,6 @@ class DartClient:
                 "end_de": first_receipt_end.strftime("%Y%m%d"),
             },
         )
-        if response is None:
-            raise DartResponseError("structured CB response is missing known submissions")
         validated_ids = validate_structured_cb_payload(response.payload, known)
         return RawApiResponse(
             endpoint=response.endpoint,
@@ -178,30 +179,90 @@ class DartClient:
             submission_ids=validated_ids,
         )
 
-    def fetch_document(self, submission_id: str) -> RawBinaryResponse:
+    def fetch_cb_response(
+        self,
+        corp_code: str,
+        start: date,
+        end: date,
+    ) -> RawApiResponse:
+        if start > end:
+            raise ValueError("CB response start must not be after end")
+        response = self._request_json(
+            CB_ENDPOINT,
+            {
+                "crtfc_key": self._api_key,
+                "corp_code": corp_code,
+                "bgn_de": start.strftime("%Y%m%d"),
+                "end_de": end.strftime("%Y%m%d"),
+            },
+        )
+        return RawApiResponse(
+            endpoint=response.endpoint,
+            request_params=response.request_params,
+            content=response.content,
+            payload=response.payload,
+            submission_ids=_submission_ids(_rows(response.payload)),
+        )
+
+    def fetch_financial_response(
+        self,
+        corp_code: str,
+        business_year: int,
+        report_code: str,
+        fs_div: str,
+    ) -> RawApiResponse:
+        return self._request_json(
+            FINANCIAL_ENDPOINT,
+            {
+                "crtfc_key": self._api_key,
+                "corp_code": corp_code,
+                "bsns_year": str(business_year),
+                "reprt_code": report_code,
+                "fs_div": fs_div,
+            },
+        )
+
+    def fetch_document(self, submission_id: str) -> RawBinaryResponse | None:
         if not submission_id:
             raise ValueError("submission_id is required")
         params = {"crtfc_key": self._api_key, "rcept_no": submission_id}
         for attempt in range(1, self.retry_count + 1):
-            failed = False
             try:
                 response = self.session.get(DOCUMENT_ENDPOINT, params=params, timeout=self.timeout_seconds)
                 response.raise_for_status()
-                return RawBinaryResponse(
-                    endpoint=DOCUMENT_ENDPOINT,
-                    request_params=_redacted(params),
-                    content=response.content,
-                    submission_ids=(submission_id,),
-                )
             except Exception:
                 if attempt == self.retry_count:
-                    failed = True
-            if failed:
-                raise DartTemporaryError("OpenDART document request failed") from None
-            self.sleeper(2 ** (attempt - 1))
+                    raise DartTemporaryError(
+                        "OpenDART document request failed"
+                    ) from None
+                self.sleeper(2 ** (attempt - 1))
+                continue
+
+            status = _document_status(response.content)
+            if status == NO_DOCUMENT_DART_STATUS:
+                return None
+            if status in RETRYABLE_DART_STATUS:
+                if attempt == self.retry_count:
+                    raise DartResponseError(
+                        "OpenDART document request exhausted retries"
+                    )
+                self.sleeper(2 ** (attempt - 1))
+                continue
+            if status not in {None, "000"}:
+                raise DartResponseError(
+                    "OpenDART document returned a non-success status"
+                )
+            return RawBinaryResponse(
+                endpoint=DOCUMENT_ENDPOINT,
+                request_params=_redacted(params),
+                content=response.content,
+                submission_ids=(submission_id,),
+            )
         raise AssertionError("retry loop exhausted")
 
-    def _request_json(self, endpoint: str, params: dict[str, str]) -> RawApiResponse | None:
+    def _request_json(
+        self, endpoint: str, params: dict[str, str]
+    ) -> RawApiResponse:
         for attempt in range(1, self.retry_count + 1):
             failed = False
             parsed: Mapping[str, Any] | None = None
@@ -222,7 +283,7 @@ class DartClient:
                 continue
 
             status = parsed.get("status")
-            if status == "000":
+            if status == "000" or status in NO_DATA_DART_STATUS:
                 return RawApiResponse(
                     endpoint=endpoint,
                     request_params=_redacted(params),
@@ -230,8 +291,6 @@ class DartClient:
                     payload=dict(parsed),
                     submission_ids=(),
                 )
-            if status in NO_DATA_DART_STATUS:
-                return None
             if status not in RETRYABLE_DART_STATUS or attempt == self.retry_count:
                 raise DartResponseError("OpenDART returned a non-success status")
             self.sleeper(2 ** (attempt - 1))
@@ -344,6 +403,18 @@ class FixtureCollector:
             path.resolve().relative_to(self.archive_root)
         except ValueError as error:
             raise ValueError("archive destination escapes archive root") from error
+
+
+def _document_status(content: bytes) -> str | None:
+    stripped = content.lstrip()
+    if not stripped.startswith(b"<"):
+        return None
+    try:
+        root = ET.fromstring(stripped)
+    except ET.ParseError:
+        return None
+    status = root.findtext(".//status")
+    return status.strip() if isinstance(status, str) and status.strip() else None
 
 
 def _redacted(params: Mapping[str, str]) -> dict[str, str]:

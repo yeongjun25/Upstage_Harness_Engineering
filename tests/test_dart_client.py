@@ -86,6 +86,66 @@ def test_no_data_status_returns_empty_list() -> None:
     ) == []
 
 
+def test_cb_raw_response_preserves_013_bytes() -> None:
+    raw = b'{"status":"013","message":"none"}'
+    client = DartClient(
+        "secret",
+        session=FakeSession(
+            [FakeResponse({"status": "013", "message": "none"}, content=raw)]
+        ),
+    )
+
+    response = client.fetch_cb_response(
+        "00126380", date(2020, 1, 1), date(2026, 7, 28)
+    )
+
+    assert response.content == raw
+    assert response.payload["status"] == "013"
+    assert response.submission_ids == ()
+
+
+def test_financial_raw_response_preserves_request_context_and_013() -> None:
+    raw = b'{"status":"013","message":"none"}'
+    client = DartClient(
+        "secret",
+        session=FakeSession(
+            [FakeResponse({"status": "013", "message": "none"}, content=raw)]
+        ),
+    )
+
+    response = client.fetch_financial_response(
+        "00605522", 2024, "11011", "CFS"
+    )
+
+    assert response.content == raw
+    assert response.request_params == {
+        "corp_code": "00605522",
+        "bsns_year": "2024",
+        "reprt_code": "11011",
+        "fs_div": "CFS",
+    }
+
+
+def test_document_014_is_an_explicit_absence_without_retry() -> None:
+    session = FakeSession(
+        [
+            FakeResponse(
+                {},
+                content=(
+                    b"<result><status>014</status>"
+                    b"<message>none</message></result>"
+                ),
+            )
+        ]
+    )
+
+    assert (
+        DartClient("secret", session=session).fetch_document("20260710000001")
+        is None
+    )
+    assert len(session.calls) == 1
+
+
 @pytest.mark.parametrize("status", ["020", "800"])
 def test_transient_status_retries_exactly_three_times(status: str) -> None:
     fake_session = FakeSession(

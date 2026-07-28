@@ -11,3 +11,9 @@ data/raw/*
 !data/raw/.gitkeep
 .worktrees/
 .superpowers/sdd/
+handoff/
+signaldart-handoff-*.zip
+collection-summary-*.csv
+data/raw/handoff/
+replay/cases/*
+!replay/cases/.gitkeep
