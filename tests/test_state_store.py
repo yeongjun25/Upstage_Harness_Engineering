@@ -386,6 +386,37 @@ def test_reset_propagates_authoritative_unlink_failure_and_preserves_state(
     assert registry == _registry()
 
 
+def test_reset_never_leaves_partial_state_when_registry_unlink_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state" / "replay"
+    store = ReplayStateStore(state_root)
+    committed = store.commit("case-a", _state("case-a"), _registry())
+    original_unlink = Path.unlink
+
+    def deny_registry(path: Path, *args: object, **kwargs: object) -> None:
+        if path.name == "events.jsonl":
+            raise PermissionError("registry is protected")
+        original_unlink(path, *args, **kwargs)
+
+    reset_failed = False
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "unlink", deny_registry)
+        try:
+            store.reset("case-a")
+        except StateValidationError:
+            reset_failed = True
+
+    loaded, registry = store.load("case-a")
+    if reset_failed:
+        assert loaded == committed
+        assert registry == _registry()
+    else:
+        assert loaded == ReplayState(case_id="case-a")
+        assert registry == EventRegistry()
+
+
 def test_first_commit_rollback_retains_recoverable_state_when_unlink_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

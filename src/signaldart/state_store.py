@@ -33,6 +33,8 @@ _NEXT_REGISTRY_NAME = "events.next.jsonl"
 _PREVIOUS_REGISTRY_NAME = "events.previous.jsonl"
 _PENDING_NAME = "commit.pending.json"
 _PENDING_NEXT_NAME = "commit.pending.next.json"
+_RESET_STATE_BACKUP_NAME = "agent_state.reset.json"
+_RESET_REGISTRY_BACKUP_NAME = "events.reset.jsonl"
 _TRANSACTION_NAMES = (
     _NEXT_STATE_NAME,
     _NEXT_REGISTRY_NAME,
@@ -40,7 +42,16 @@ _TRANSACTION_NAMES = (
     _PENDING_NAME,
     _PENDING_NEXT_NAME,
 )
-_RESET_NAMES = (_STATE_NAME, _REGISTRY_NAME, *_TRANSACTION_NAMES)
+_RESET_TRANSACTION_NAMES = (
+    _RESET_STATE_BACKUP_NAME,
+    _RESET_REGISTRY_BACKUP_NAME,
+)
+_RESET_NAMES = (
+    _STATE_NAME,
+    _REGISTRY_NAME,
+    *_TRANSACTION_NAMES,
+    *_RESET_TRANSACTION_NAMES,
+)
 _LOCK_DIRECTORY_NAME = ".locks"
 
 
@@ -91,6 +102,12 @@ class ReplayStateStore:
         state_path = case_root / _STATE_NAME
         registry_path = case_root / _REGISTRY_NAME
         previous_path = case_root / _PREVIOUS_REGISTRY_NAME
+        if self._recover_reset_transaction(
+            case_root=case_root,
+            state_path=state_path,
+            registry_path=registry_path,
+        ):
+            return ReplayState(case_id=case_id), EventRegistry()
         transaction_present = any(
             (case_root / name).exists() for name in _TRANSACTION_NAMES
         )
@@ -276,18 +293,114 @@ class ReplayStateStore:
         if not case_root.exists():
             return
         self._require_real_directory(case_root)
-        self._remove_known_files(case_root, _RESET_NAMES, strict=True)
-        remaining = [
-            name
-            for name in _RESET_NAMES
-            if os.path.lexists(os.fspath(case_root / name))
-        ]
-        if remaining:
-            raise StateValidationError(
-                "reset did not remove state files: " + ", ".join(remaining)
+
+        current_state, _ = self._load_unlocked(case_id)
+        state_path = case_root / _STATE_NAME
+        registry_path = case_root / _REGISTRY_NAME
+        reset_state_path = case_root / _RESET_STATE_BACKUP_NAME
+        reset_registry_path = case_root / _RESET_REGISTRY_BACKUP_NAME
+        if current_state.last_completed_stage is None:
+            self._remove_known_files(
+                case_root,
+                (*_TRANSACTION_NAMES, *_RESET_TRANSACTION_NAMES),
             )
+            self._remove_case_if_empty(case_root)
+            return
+
+        try:
+            state_bytes = self._read_regular_file(state_path)
+            registry_bytes = self._read_regular_file(registry_path)
+            self._write_fsynced(reset_state_path, state_bytes)
+            self._write_fsynced(reset_registry_path, registry_bytes)
+            self._fsync_directory(case_root)
+            self._fault("after_reset_backups")
+            self._unlink_if_present(state_path, strict=True)
+            self._fault("after_reset_state_unlink")
+            self._unlink_if_present(registry_path, strict=True)
+        except Exception as exc:
+            rollback_error: Exception | None = None
+            if (
+                not os.path.lexists(os.fspath(state_path))
+                and os.path.lexists(os.fspath(registry_path))
+                and os.path.lexists(os.fspath(reset_state_path))
+            ):
+                try:
+                    self._replace(reset_state_path, state_path)
+                    self._fsync_directory(case_root)
+                except Exception as rollback_exc:
+                    rollback_error = rollback_exc
+            if (
+                os.path.lexists(os.fspath(state_path))
+                and os.path.lexists(os.fspath(registry_path))
+            ):
+                self._remove_known_files(case_root, _RESET_TRANSACTION_NAMES)
+            detail = str(exc) or exc.__class__.__name__
+            if rollback_error is not None:
+                detail = f"{detail}; rollback failed: {rollback_error}"
+            raise StateValidationError(f"reset failed: {detail}") from exc
+
+        # Both authoritative names are absent: reset is logically committed.
+        # Backup cleanup is retryable and must not turn a committed reset into
+        # an unrecoverable half-state.
+        self._remove_known_files(
+            case_root,
+            (*_TRANSACTION_NAMES, *_RESET_TRANSACTION_NAMES),
+        )
         self._fsync_directory(case_root)
         self._remove_case_if_empty(case_root)
+
+    def _recover_reset_transaction(
+        self,
+        *,
+        case_root: Path,
+        state_path: Path,
+        registry_path: Path,
+    ) -> bool:
+        reset_state_path = case_root / _RESET_STATE_BACKUP_NAME
+        reset_registry_path = case_root / _RESET_REGISTRY_BACKUP_NAME
+        reset_state_exists = os.path.lexists(os.fspath(reset_state_path))
+        reset_registry_exists = os.path.lexists(os.fspath(reset_registry_path))
+        if not reset_state_exists and not reset_registry_exists:
+            return False
+
+        state_exists = os.path.lexists(os.fspath(state_path))
+        registry_exists = os.path.lexists(os.fspath(registry_path))
+        if state_exists and registry_exists:
+            self._remove_known_files(case_root, _RESET_TRANSACTION_NAMES)
+            return False
+
+        if (
+            not state_exists
+            and registry_exists
+            and reset_state_exists
+        ):
+            try:
+                self._replace(reset_state_path, state_path)
+                self._fsync_directory(case_root)
+            except Exception as exc:
+                raise StateRecoveryError(
+                    "could not roll back interrupted reset"
+                ) from exc
+            self._remove_known_files(case_root, _RESET_TRANSACTION_NAMES)
+            return False
+
+        if (
+            not state_exists
+            and not registry_exists
+            and reset_state_exists
+            and reset_registry_exists
+        ):
+            self._remove_known_files(
+                case_root,
+                (*_TRANSACTION_NAMES, *_RESET_TRANSACTION_NAMES),
+            )
+            self._fsync_directory(case_root)
+            self._remove_case_if_empty(case_root)
+            return True
+
+        raise StateRecoveryError(
+            "reset transaction cannot resolve to committed or prior state"
+        )
 
     def _case_root(self, case_id: str) -> Path:
         if (
