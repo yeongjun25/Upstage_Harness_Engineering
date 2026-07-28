@@ -23,6 +23,7 @@ from signaldart.runner import (
 )
 from signaldart.schemas import (
     AnalysisScope,
+    CollateralTerms,
     CorrectionKind,
     DocumentChangedField,
     DocumentExtraction,
@@ -106,6 +107,74 @@ def _loader_with_two_company_events(
                 "cb_records": (
                     bundle.cb_records[0],
                     latest_snapshot,
+                ),
+            }
+        ).model_dump(mode="python")
+    )
+
+
+def _loader_with_two_corrections(
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    extra_submission_id = "20260710000003"
+    bundle = load_replay_case(cases_root, case_id, stage)
+    manifest_t2 = next(
+        item for item in bundle.manifest.stages if item.name == "T2"
+    )
+    expanded_t2 = manifest_t2.model_copy(
+        update={
+            "visible_submission_ids": (
+                *manifest_t2.visible_submission_ids,
+                extra_submission_id,
+            )
+        }
+    )
+    expanded_manifest = bundle.manifest.model_copy(
+        update={
+            "stages": tuple(
+                expanded_t2 if item.name == "T2" else item
+                for item in bundle.manifest.stages
+            )
+        }
+    )
+    if stage != "T2":
+        return ReplayBundle.model_validate(
+            bundle.model_copy(
+                update={"manifest": expanded_manifest}
+            ).model_dump(mode="python")
+        )
+    correction = bundle.disclosures[-1]
+    snapshot = bundle.cb_records[-1]
+    later_correction = correction.model_copy(
+        update={"submission_id": extra_submission_id}
+    )
+    later_snapshot = snapshot.model_copy(
+        update={
+            "submission_id": extra_submission_id,
+            "sources": {
+                field: source.model_copy(
+                    update={
+                        "source_submission_id": extra_submission_id
+                    }
+                )
+                for field, source in snapshot.sources.items()
+            },
+        }
+    )
+    return ReplayBundle.model_validate(
+        bundle.model_copy(
+            update={
+                "manifest": expanded_manifest,
+                "stage": expanded_t2,
+                "disclosures": (
+                    *bundle.disclosures,
+                    later_correction,
+                ),
+                "cb_records": (
+                    *bundle.cb_records,
+                    later_snapshot,
                 ),
             }
         ).model_dump(mode="python")
@@ -223,6 +292,28 @@ def test_cumulative_replay_keeps_old_state_but_reports_only_lookback_events(
     assert second.new_submissions_found == 1
     assert len(registry.events) == 2
     assert portfolio.query_start_date == date(2026, 7, 6)
+    assert portfolio.event_count == 1
+
+
+def test_selected_correction_counts_its_pre_window_original_version(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
+    payload["monitoring"]["recent_event_lookback_days"] = 5
+    harness.config_path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    run_replay(
+        request(harness, "T2", reset_state=True),
+        harness.dependencies,
+    )
+    portfolio = harness.reporter.bundles[-1].portfolio_analyses[0]
+
+    assert portfolio.submission_count == 2
+    assert portfolio.correction_submission_count == 1
     assert portfolio.event_count == 1
 
 
@@ -436,6 +527,31 @@ def test_invalid_stage_is_validated_before_destructive_reset(tmp_path: Path) -> 
     assert harness.state_store.load("replay_loader_case") == before
 
 
+def test_lookback_date_overflow_is_rejected_before_destructive_reset(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+    run_replay(request(harness, "T1", reset_state=True), harness.dependencies)
+    before = harness.state_store.load("replay_loader_case")
+    payload = yaml.safe_load(harness.config_path.read_text("utf-8"))
+    payload["monitoring"]["recent_event_lookback_days"] = 10**12
+    harness.config_path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        RunnerValidationError,
+        match="recent_event_lookback_days.*date range",
+    ):
+        run_replay(
+            request(harness, "T1", reset_state=True),
+            harness.dependencies,
+        )
+
+    assert harness.state_store.load("replay_loader_case") == before
+
+
 def test_unsafe_case_is_rejected_before_destructive_reset(tmp_path: Path) -> None:
     harness = make_harness(tmp_path)
     run_replay(request(harness, "T1", reset_state=True), harness.dependencies)
@@ -571,6 +687,63 @@ def test_invalid_writable_root_type_is_rejected_before_reset(
             if invalid_root == "output"
             else "writable runtime cache root.*directory"
         ),
+    ):
+        run_replay(
+            request(harness, "T1", reset_state=True),
+            harness.dependencies,
+        )
+
+    assert harness.state_store.load("replay_loader_case") == before
+
+
+def test_invalid_cache_seed_parent_is_rejected_before_reset(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_document_and_seed,
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+    before = harness.state_store.load("replay_loader_case")
+    invalid_parent = (
+        harness.state_store.root.parent / "cache" / "replay"
+    )
+    shutil.rmtree(invalid_parent)
+    invalid_parent.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(
+        RunnerValidationError,
+        match="writable runtime cache.*directory",
+    ):
+        run_replay(
+            request(harness, "T1", reset_state=True),
+            harness.dependencies,
+        )
+
+    assert harness.state_store.load("replay_loader_case") == before
+
+
+def test_invalid_common_cache_parent_is_rejected_without_seed_artifacts(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path)
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+    before = harness.state_store.load("replay_loader_case")
+    invalid_parent = (
+        harness.state_store.root.parent / "cache" / "replay"
+    )
+    invalid_parent.parent.mkdir(parents=True, exist_ok=True)
+    invalid_parent.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(
+        RunnerValidationError,
+        match="writable runtime cache.*directory",
     ):
         run_replay(
             request(harness, "T1", reset_state=True),
@@ -867,6 +1040,54 @@ def _loader_with_prior_structured_payment_only(
     )
 
 
+def _loader_with_prior_collateral_details(
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    bundle = _loader_with_correction_document(cases_root, case_id, stage)
+    snapshots = []
+    for snapshot in bundle.cb_records:
+        if snapshot.submission_id != "20260701000001":
+            snapshots.append(snapshot)
+            continue
+        presence = dict(snapshot.field_presence)
+        sources = dict(snapshot.sources)
+        raw_values = dict(snapshot.raw_values)
+        template_source = snapshot.sources["amount_krw"]
+        for field in (
+            "collateral.exists",
+            "collateral.amount_krw",
+            "collateral.provider",
+        ):
+            presence[field] = True
+            sources[field] = template_source.model_copy(
+                update={"source_path": f"cvbdIsDecsn.{field}"}
+            )
+        raw_values["collateral.exists"] = True
+        raw_values["collateral.amount_krw"] = 100
+        raw_values["collateral.provider"] = "Example Provider"
+        snapshots.append(
+            snapshot.model_copy(
+                update={
+                    "collateral": CollateralTerms(
+                        exists=True,
+                        amount_krw=100,
+                        provider="Example Provider",
+                    ),
+                    "field_presence": presence,
+                    "sources": sources,
+                    "raw_values": raw_values,
+                }
+            )
+        )
+    return ReplayBundle.model_validate(
+        bundle.model_copy(update={"cb_records": snapshots}).model_dump(
+            mode="python"
+        )
+    )
+
+
 class BeforeAfterDocumentExtractor:
     adapter_version = "upstage-document-parse-v1"
     network_capable = False
@@ -884,6 +1105,74 @@ class BeforeAfterDocumentExtractor:
                     before="2026-09-01",
                     after="2026-10-01",
                     evidence_text="납입일 정정",
+                    source_page=2,
+                    source_section=None,
+                )
+            ],
+        )
+
+
+class PaymentAndUnsupportedCollateralExtractor:
+    adapter_version = "upstage-document-parse-v1"
+    network_capable = False
+
+    def extract(self, request: Any) -> DocumentExtraction:
+        return DocumentExtraction(
+            submission_id=request.submission_id,
+            changed_fields=[
+                DocumentChangedField(
+                    field="payment_date",
+                    before="2026-09-01",
+                    after="2026-10-01",
+                    evidence_text="납입일 정정",
+                    source_page=2,
+                    source_section=None,
+                ),
+                DocumentChangedField(
+                    field="collateral.amount_krw",
+                    before=100,
+                    after=200,
+                    evidence_text="담보금액 정정",
+                    source_page=3,
+                    source_section=None,
+                ),
+            ],
+        )
+
+
+class CollateralBeforeAfterExtractor:
+    adapter_version = "upstage-document-parse-v1"
+    network_capable = False
+
+    def extract(self, request: Any) -> DocumentExtraction:
+        return DocumentExtraction(
+            submission_id=request.submission_id,
+            changed_fields=[
+                DocumentChangedField(
+                    field="collateral.exists",
+                    before=False,
+                    after=True,
+                    evidence_text="담보 여부 정정",
+                    source_page=4,
+                    source_section=None,
+                )
+            ],
+        )
+
+
+class NullBeforeDocumentExtractor:
+    adapter_version = "upstage-document-parse-v1"
+    network_capable = False
+
+    def extract(self, request: Any) -> DocumentExtraction:
+        return DocumentExtraction(
+            submission_id=request.submission_id,
+            changed_fields=[
+                DocumentChangedField(
+                    field="payment_date",
+                    before=None,
+                    after="2026-10-01",
+                    evidence_text="납입일 신규 기재",
                     source_page=2,
                     source_section=None,
                 )
@@ -951,6 +1240,178 @@ def test_document_ai_enriches_both_versions_for_f5_evidence(
     )
 
 
+def test_document_ai_before_enrichment_commits_after_normal_t1_then_t2(
+    tmp_path: Path,
+) -> None:
+    extractor = BeforeAfterDocumentExtractor()
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_document_only_payment_dates,
+        document_extractor=extractor,
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    result = run_replay(request(harness, "T2"), harness.dependencies)
+    first_bundle = harness.reporter.bundles[-1]
+    first_f5 = next(
+        signal
+        for signal in first_bundle.results[0].signals
+        if signal.code == "F5"
+    )
+    first_payment_evidence = {
+        record.evidence_id
+        for record in first_bundle.evidence
+        if record.field_or_account == "payment_date"
+        and record.claim_code
+        in {"F5_BEFORE:payment_date", "F5_AFTER:payment_date"}
+    }
+    rerun = run_replay(request(harness, "T2"), harness.dependencies)
+    rerun_bundle = harness.reporter.bundles[-1]
+    rerun_f5 = next(
+        signal
+        for signal in rerun_bundle.results[0].signals
+        if signal.code == "F5"
+    )
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    assert result.events_processed == 1
+    assert rerun.new_submissions_found == 0
+    assert extractor.calls == 1
+    assert [
+        snapshot.payment_date
+        for snapshot in registry.events[0].snapshot_history
+    ] == [date(2026, 9, 1), date(2026, 10, 1)]
+    assert rerun_f5.evaluation_status == first_f5.evaluation_status
+    assert set(rerun_f5.evidence_ids) == set(first_f5.evidence_ids)
+    assert {
+        record.evidence_id
+        for record in rerun_bundle.evidence
+        if record.field_or_account == "payment_date"
+        and record.claim_code
+        in {"F5_BEFORE:payment_date", "F5_AFTER:payment_date"}
+    } == first_payment_evidence
+
+
+def test_document_ai_prior_conflict_commits_after_normal_t1_then_t2(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_prior_structured_payment_only,
+        document_extractor=BeforeAfterDocumentExtractor(),
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    result = run_replay(request(harness, "T2"), harness.dependencies)
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    prior, current = registry.events[0].snapshot_history
+    assert result.events_processed == 1
+    assert prior.payment_date is None
+    assert [conflict.field_path for conflict in prior.conflicts] == [
+        "payment_date"
+    ]
+    assert (
+        prior.conflicts[0].document_candidate.source.source_submission_id
+        == current.submission_id
+    )
+
+
+def test_document_ai_unsupported_nested_before_does_not_rewrite_prior_warning(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_document_only_payment_dates,
+        document_extractor=PaymentAndUnsupportedCollateralExtractor(),
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    run_replay(request(harness, "T2"), harness.dependencies)
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    prior, current = registry.events[0].snapshot_history
+    assert prior.payment_date == date(2026, 9, 1)
+    assert (
+        WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE
+        not in prior.warning_codes
+    )
+    assert (
+        WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE
+        in current.warning_codes
+    )
+
+
+def test_document_ai_explicit_null_before_commits_as_known_absence(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_document_only_payment_dates,
+        document_extractor=NullBeforeDocumentExtractor(),
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    result = run_replay(request(harness, "T2"), harness.dependencies)
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    prior, current = registry.events[0].snapshot_history
+    assert result.events_processed == 1
+    assert prior.field_presence["payment_date"] is True
+    assert prior.payment_date is None
+    assert prior.raw_values["payment_date"] is None
+    assert prior.sources["payment_date"].source_type == "document_ai"
+    assert current.payment_date == date(2026, 10, 1)
+
+
+def test_document_ai_collateral_root_conflict_clears_prior_details_on_t2(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_prior_collateral_details,
+        document_extractor=CollateralBeforeAfterExtractor(),
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    run_replay(request(harness, "T2"), harness.dependencies)
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    prior, current = registry.events[0].snapshot_history
+    assert prior.collateral is None
+    assert [conflict.field_path for conflict in prior.conflicts] == [
+        "collateral.exists"
+    ]
+    assert not any(
+        prior.field_presence[path]
+        for path in prior.field_presence
+        if path.startswith("collateral.")
+        and path != "collateral.exists"
+    )
+    assert current.collateral is not None
+    assert current.collateral.exists is True
+
+
 def test_document_ai_before_conflict_quarantines_prior_exact_value(
     tmp_path: Path,
 ) -> None:
@@ -976,6 +1437,40 @@ def test_document_ai_before_conflict_quarantines_prior_exact_value(
         == current.submission_id
     )
     assert current.payment_date == date(2026, 10, 1)
+    result = harness.reporter.bundles[-1].results[0]
+    f5 = next(signal for signal in result.signals if signal.code == "F5")
+    assert f5.evaluation_status == "not_evaluated"
+    assert (
+        WarningCode.STRUCTURED_DOCUMENT_CONFLICT
+        in result.warning_codes
+    )
+
+
+def test_document_ai_quarantines_both_structured_table_disagreements(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_correction_document,
+        document_extractor=BeforeAfterDocumentExtractor(),
+        document_mode="fake",
+    )
+
+    run_replay(
+        request(harness, "T2", reset_state=True),
+        harness.dependencies,
+    )
+
+    _, registry = harness.state_store.load("replay_loader_case")
+    prior, current = registry.events[0].snapshot_history
+    assert prior.payment_date is None
+    assert current.payment_date is None
+    assert [conflict.field_path for conflict in prior.conflicts] == [
+        "payment_date"
+    ]
+    assert [conflict.field_path for conflict in current.conflicts] == [
+        "payment_date"
+    ]
     result = harness.reporter.bundles[-1].results[0]
     f5 = next(signal for signal in result.signals if signal.code == "F5")
     assert f5.evaluation_status == "not_evaluated"
@@ -1246,6 +1741,55 @@ def test_existing_unique_event_match_wins_over_sparse_failed_predecessor(
     )
 
 
+def test_later_same_event_correction_waits_for_failed_correction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_loader_with_two_corrections,
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+    real_process = runner_module._process_new_submission
+
+    def fail_first_correction(**kwargs: Any) -> Any:
+        if (
+            kwargs["disclosure"].submission_id
+            == "20260710000002"
+        ):
+            raise RuntimeError("first correction failed")
+        return real_process(**kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            runner_module,
+            "_process_new_submission",
+            fail_first_correction,
+        )
+        first = run_replay(
+            request(harness, "T2"),
+            harness.dependencies,
+        )
+
+    state, registry = harness.state_store.load("replay_loader_case")
+    assert first.run_status == "partial_success"
+    assert state.processed_submission_ids == ["20260701000001"]
+    assert registry.events[0].correction_count == 0
+
+    second = run_replay(request(harness, "T2"), harness.dependencies)
+    state, registry = harness.state_store.load("replay_loader_case")
+    assert second.new_submissions_found == 2
+    assert state.processed_submission_ids == [
+        "20260701000001",
+        "20260710000002",
+        "20260710000003",
+    ]
+    assert registry.events[0].correction_count == 2
+
+
 def test_final_analysis_failure_rolls_back_new_id_and_registry_then_retries(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1433,7 +1977,8 @@ def test_unmatched_correction_is_warned_and_not_appended_twice(
     )
 
     second = run_replay(request(harness, "T2"), harness.dependencies)
-    second_portfolio = harness.reporter.bundles[-1].portfolio_analyses[0]
+    second_bundle = harness.reporter.bundles[-1]
+    second_portfolio = second_bundle.portfolio_analyses[0]
     third = run_replay(request(harness, "T2"), harness.dependencies)
     state, registry = harness.state_store.load("replay_loader_case")
 
@@ -1444,6 +1989,19 @@ def test_unmatched_correction_is_warned_and_not_appended_twice(
     assert second_portfolio.submission_count == 2
     assert second_portfolio.correction_submission_count == 1
     assert second_portfolio.event_count == 1
+    correction_metric = next(
+        metric
+        for metric in second_portfolio.metrics
+        if metric.metric_code == "correction_submission_count"
+    )
+    assert correction_metric.evidence_ids
+    assert any(
+        record.evidence_id in correction_metric.evidence_ids
+        and record.claim_code
+        == "PORTFOLIO_CORRECTION_SUBMISSION"
+        and record.event_id is None
+        for record in second_bundle.evidence
+    )
     assert third.new_submissions_found == 0
     assert state.processed_submission_ids == [
         "20260701000001",

@@ -214,6 +214,14 @@ def _run_replay_locked(
     _validate_scope_membership(bundle, watchlist)
     config_hash = _configuration_input_hash(config_bytes, watchlist_bytes)
     manifest_hash = _model_hash(bundle.manifest.model_dump(mode="json"))
+    query_start, query_end = _replay_query_bounds(
+        bundle.stage.as_of_datetime.date(),
+        settings.monitoring.recent_event_lookback_days,
+    )
+    _validate_runtime_cache_destinations(
+        bundle,
+        prepared.cache_root,
+    )
 
     state_store = dependencies.state_store
     if request.reset_state:
@@ -277,9 +285,6 @@ def _run_replay_locked(
         tuple[DisclosureSummary, CBSubmissionSnapshot]
     ] = []
     document_fallback_count = 0
-    query_end = bundle.stage.as_of_datetime.date()
-    lookback_days = max(1, settings.monitoring.recent_event_lookback_days)
-    query_start = query_end - timedelta(days=lookback_days - 1)
 
     for submission_id in ordered_new_ids:
         disclosure = disclosure_by_id[submission_id]
@@ -471,6 +476,22 @@ def _run_replay_locked(
             or query_start <= disclosure.receipt_date <= query_end
         )
     )
+    submission_evidence = _build_portfolio_submission_evidence(
+        scoped_disclosures,
+        analyzed_events,
+        run_id=run_id,
+        stage=bundle.stage.name,
+    )
+    existing_evidence_ids = {
+        record.evidence_id for record in evidence
+    }
+    if existing_evidence_ids.intersection(
+        record.evidence_id for record in submission_evidence
+    ):
+        raise RunnerExecutionError(
+            "portfolio submission evidence ID collision"
+        )
+    evidence.extend(submission_evidence)
     portfolio = aggregate_portfolio_findings(
         analyzed_events,
         results,
@@ -481,15 +502,10 @@ def _run_replay_locked(
             company_count=scope_company_count,
             query_start_date=query_start,
             query_end_date=query_end,
-            submission_ids=tuple(
-                disclosure.submission_id
-                for disclosure in scoped_disclosures
-            ),
-            correction_submission_ids=tuple(
-                disclosure.submission_id
-                for disclosure in scoped_disclosures
-                if disclosure.is_correction
-            ),
+            submissions=scoped_disclosures,
+            submission_evidence=submission_evidence,
+            company_corp_codes=tuple(sorted(scope_corp_codes)),
+            stage=bundle.stage.name,
         ),
     )
 
@@ -660,6 +676,48 @@ def _merge_analysis_evidence(
     return ordered
 
 
+def _build_portfolio_submission_evidence(
+    disclosures: Sequence[DisclosureSummary],
+    events: Sequence[CBEvent],
+    *,
+    run_id: str,
+    stage: str,
+) -> tuple[EvidenceRecord, ...]:
+    event_id_by_submission = {
+        submission_id: event.event_id
+        for event in events
+        for submission_id in event.submission_ids
+    }
+    builder = EvidenceBuilder(run_id, replay_stage=stage)
+    for disclosure in sorted(
+        disclosures,
+        key=lambda item: (
+            item.receipt_date,
+            item.submission_id,
+        ),
+    ):
+        builder.add_source(
+            EvidenceDraft(
+                run_id=run_id,
+                corp_code=disclosure.corp_code,
+                event_id=event_id_by_submission.get(
+                    disclosure.submission_id
+                ),
+                submission_id=disclosure.submission_id,
+                claim_code=(
+                    "PORTFOLIO_CORRECTION_SUBMISSION"
+                    if disclosure.is_correction
+                    else "PORTFOLIO_SUBMISSION"
+                ),
+                source_type="disclosure_registry",
+                source_submission_id=disclosure.submission_id,
+                field_or_account="submission_id",
+                normalized_value=disclosure.submission_id,
+            )
+        )
+    return builder.records
+
+
 @contextmanager
 def _exclusive_case_run(state_store: Any, case_id: str) -> Any:
     run_lock = getattr(state_store, "run_lock", None)
@@ -741,6 +799,21 @@ def _read_input_bytes(path: Path, *, label: str) -> bytes:
 def _configuration_root(config_path: Path) -> Path:
     resolved = config_path.resolve()
     return resolved.parent.parent if resolved.parent.name == "config" else resolved.parent
+
+
+def _replay_query_bounds(
+    query_end: date,
+    lookback_days: int,
+) -> tuple[date, date]:
+    bounded_days = max(1, lookback_days)
+    try:
+        query_start = query_end - timedelta(days=bounded_days - 1)
+    except (OverflowError, ValueError) as exc:
+        raise RunnerValidationError(
+            "monitoring.recent_event_lookback_days exceeds "
+            "the supported date range"
+        ) from exc
+    return query_start, query_end
 
 
 def _configured_path(raw: str, project_root: Path) -> Path:
@@ -1042,19 +1115,12 @@ def _issue_run_id(
 
 
 def _seed_runtime_cache(bundle: ReplayBundle, cache_root: Path) -> None:
-    case_cache_root = (
-        cache_root / "replay" / "cases" / bundle.case_id
-    ).resolve()
-    ai_cache_root = (case_cache_root / "ai_cache").resolve()
-    for artifact in bundle.runtime_artifacts:
-        if artifact.role != "preseeded_ai_cache":
-            continue
+    _validate_runtime_cache_destinations(bundle, cache_root)
+    for artifact, destination in _cache_seed_destinations(
+        bundle,
+        cache_root,
+    ):
         data = bundle.artifact_bytes(artifact.relative_path)
-        destination = (
-            case_cache_root.joinpath(*PurePosixPath(artifact.relative_path).parts)
-        ).resolve()
-        if not _is_relative_to(destination, ai_cache_root):
-            raise RunnerValidationError("preseeded cache path escaped its case")
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.is_symlink() or (
             destination.exists() and not destination.is_file()
@@ -1078,6 +1144,72 @@ def _seed_runtime_cache(bundle: ReplayBundle, cache_root: Path) -> None:
         except Exception:
             destination.unlink(missing_ok=True)
             raise
+
+
+def _cache_seed_destinations(
+    bundle: ReplayBundle,
+    cache_root: Path,
+) -> tuple[tuple[Any, Path], ...]:
+    case_cache_root = _absolute_unresolved(
+        cache_root / "replay" / "cases" / bundle.case_id
+    )
+    ai_cache_root = _runtime_ai_cache_root(bundle, cache_root)
+    destinations: list[tuple[Any, Path]] = []
+    for artifact in bundle.runtime_artifacts:
+        if artifact.role != "preseeded_ai_cache":
+            continue
+        destination = _absolute_unresolved(
+            case_cache_root.joinpath(
+                *PurePosixPath(artifact.relative_path).parts
+            )
+        )
+        if not _is_relative_to(destination, ai_cache_root):
+            raise RunnerValidationError(
+                "preseeded cache path escaped its case"
+            )
+        destinations.append((artifact, destination))
+    return tuple(destinations)
+
+
+def _runtime_ai_cache_root(
+    bundle: ReplayBundle,
+    cache_root: Path,
+) -> Path:
+    return _absolute_unresolved(
+        cache_root / "replay" / "cases" / bundle.case_id / "ai_cache"
+    )
+
+
+def _validate_runtime_cache_destinations(
+    bundle: ReplayBundle,
+    cache_root: Path,
+) -> None:
+    _validate_real_directory_path(
+        _runtime_ai_cache_root(bundle, cache_root),
+        label="runtime cache",
+    )
+    for _, destination in _cache_seed_destinations(
+        bundle,
+        cache_root,
+    ):
+        _validate_real_directory_path(
+            destination.parent,
+            label="runtime cache",
+        )
+        try:
+            destination_exists = os.path.lexists(destination)
+            invalid_destination = destination_exists and (
+                _is_link_like(destination)
+                or not destination.is_file()
+            )
+        except OSError as exc:
+            raise RunnerValidationError(
+                "could not validate writable runtime cache seed"
+            ) from exc
+        if invalid_destination:
+            raise RunnerValidationError(
+                "writable runtime cache seed must be a regular file"
+            )
 
 
 def _process_new_submission(
@@ -1230,7 +1362,16 @@ def _should_defer_correction(
         # Let normal processing surface the actual matching error.
         return False
     if preview.event is not None:
-        return False
+        return any(
+            predecessor_disclosure.is_correction
+            and _failed_predecessor_matches_event(
+                predecessor_disclosure,
+                predecessor_snapshot,
+                preview.event.event_id,
+                registry,
+            )
+            for predecessor_disclosure, predecessor_snapshot in failed_predecessors
+        )
     return any(
         _depends_on_failed_predecessor(
             disclosure,
@@ -1240,6 +1381,23 @@ def _should_defer_correction(
         )
         for predecessor_disclosure, predecessor_snapshot in failed_predecessors
     )
+
+
+def _failed_predecessor_matches_event(
+    disclosure: DisclosureSummary,
+    snapshot: CBSubmissionSnapshot,
+    event_id: str,
+    registry: EventRegistry,
+) -> bool:
+    try:
+        preview = match_or_create_event(
+            disclosure,
+            snapshot,
+            _clone_registry(registry),
+        )
+    except Exception:
+        return False
+    return preview.event is not None and preview.event.event_id == event_id
 
 
 def _extract_document(
@@ -1345,7 +1503,7 @@ def _apply_document_before(
     *,
     source_submission_id: str,
 ) -> CBSubmissionSnapshot:
-    if not result.usable_changes or result.extraction is None:
+    if result.extraction is None:
         return snapshot
     payload = snapshot.model_dump(mode="python")
     presence = dict(payload["field_presence"])
@@ -1398,8 +1556,6 @@ def _apply_document_before(
                 warnings.append(WarningCode.STRUCTURED_DOCUMENT_CONFLICT)
             continue
         if not _set_snapshot_path(payload, change.field, change.before):
-            if WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE not in warnings:
-                warnings.append(WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE)
             continue
         presence[change.field] = True
         sources[change.field] = source
@@ -1787,17 +1943,25 @@ def _recent_events(
         if not state_submission_ids.intersection(item.submission_ids)
     }
     combined.update({item.event_id: item for item in registry.events})
-    earliest = event.latest_snapshot.receipt_date - timedelta(
-        days=max(1, lookback_days) - 1
+    earliest = date.fromordinal(
+        max(
+            date.min.toordinal(),
+            event.latest_snapshot.receipt_date.toordinal()
+            - max(1, lookback_days)
+            + 1,
+        )
     )
     return sorted(
         (
             item
             for item in combined.values()
             if item.corp_code == event.corp_code
-            and earliest
-            <= item.snapshot_history[0].receipt_date
-            <= event.latest_snapshot.receipt_date
+            and (
+                item.event_id == event.event_id
+                or earliest
+                <= item.snapshot_history[0].receipt_date
+                <= event.latest_snapshot.receipt_date
+            )
         ),
         key=lambda item: item.event_id,
     )

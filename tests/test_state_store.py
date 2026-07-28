@@ -6,12 +6,21 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
 
-from signaldart.schemas import EventRegistry, ReplayState
+from signaldart.schemas import (
+    CBEvent,
+    CBSubmissionSnapshot,
+    ConflictCandidate,
+    EventRegistry,
+    ReplayState,
+    SourceLocation,
+    StructuredDocumentConflict,
+    WarningCode,
+)
 from signaldart.state_store import (
     ReplayStateStore,
     StateCommitError,
@@ -55,6 +64,46 @@ def _registry(*, event_id: str = "evt-001", correction_count: int = 1) -> EventR
     )
 
 
+def _event_with_appended_snapshot(
+    event: CBEvent,
+    prior: CBSubmissionSnapshot,
+) -> CBEvent:
+    appended = event_factory(correction_count=1).snapshot_history[-1]
+    return CBEvent.model_validate(
+        event.model_copy(
+            update={
+                "latest_submission_id": appended.submission_id,
+                "submission_ids": (
+                    prior.submission_id,
+                    appended.submission_id,
+                ),
+                "correction_count": 1,
+                "status": appended.status,
+                "latest_snapshot": appended,
+                "snapshot_history": (prior, appended),
+            }
+        ).model_dump(mode="python")
+    )
+
+
+def _without_payment_date(
+    snapshot: CBSubmissionSnapshot,
+) -> CBSubmissionSnapshot:
+    presence = dict(snapshot.field_presence)
+    sources = dict(snapshot.sources)
+    presence["payment_date"] = False
+    sources.pop("payment_date")
+    return CBSubmissionSnapshot.model_validate(
+        snapshot.model_copy(
+            update={
+                "payment_date": None,
+                "field_presence": presence,
+                "sources": sources,
+            }
+        ).model_dump(mode="python")
+    )
+
+
 def test_commit_and_load_bind_state_to_canonical_registry_bytes(tmp_path: Path) -> None:
     store = ReplayStateStore(tmp_path / "state" / "replay")
 
@@ -74,6 +123,299 @@ def test_commit_and_load_bind_state_to_canonical_registry_bytes(tmp_path: Path) 
     assert json.loads((case_root / "agent_state.json").read_text("utf-8"))[
         "event_registry_sha256"
     ] == loaded_state.event_registry_sha256
+
+
+def test_commit_allows_new_correction_to_fill_only_its_immediate_predecessor(
+    tmp_path: Path,
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    original = event_factory(correction_count=0)
+    absent_prior = _without_payment_date(original.latest_snapshot)
+    original = CBEvent.model_validate(
+        original.model_copy(
+            update={
+                "latest_snapshot": absent_prior,
+                "snapshot_history": (absent_prior,),
+            }
+        ).model_dump(mode="python")
+    )
+    initial = store.commit(
+        "case-a",
+        _state(
+            "case-a",
+            processed_submission_ids=[original.original_submission_id],
+        ),
+        EventRegistry(events=[original]),
+    )
+    source = SourceLocation(
+        source_type="document_ai",
+        source_submission_id="20260710000002",
+        page=2,
+    )
+    presence = dict(absent_prior.field_presence)
+    sources = dict(absent_prior.sources)
+    raw_values = dict(absent_prior.raw_values)
+    presence["payment_date"] = True
+    sources["payment_date"] = source
+    raw_values["payment_date"] = "2026-09-01"
+    enriched_prior = CBSubmissionSnapshot.model_validate(
+        absent_prior.model_copy(
+            update={
+                "payment_date": date(2026, 9, 1),
+                "field_presence": presence,
+                "sources": sources,
+                "raw_values": raw_values,
+            }
+        ).model_dump(mode="python")
+    )
+    candidate = _event_with_appended_snapshot(original, enriched_prior)
+
+    store.commit(
+        "case-a",
+        _state("case-a", stage="T2", run_id="run-t2"),
+        EventRegistry(events=[candidate]),
+        expected_state=initial,
+    )
+
+    _, registry = store.load("case-a")
+    assert registry.events[0].snapshot_history[0].payment_date == date(
+        2026, 9, 1
+    )
+
+
+def test_commit_rejects_document_prefix_source_without_page_or_section(
+    tmp_path: Path,
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    original = event_factory(correction_count=0)
+    absent_prior = _without_payment_date(original.latest_snapshot)
+    original = CBEvent.model_validate(
+        original.model_copy(
+            update={
+                "latest_snapshot": absent_prior,
+                "snapshot_history": (absent_prior,),
+            }
+        ).model_dump(mode="python")
+    )
+    initial = store.commit(
+        "case-a",
+        _state(
+            "case-a",
+            processed_submission_ids=[original.original_submission_id],
+        ),
+        EventRegistry(events=[original]),
+    )
+    presence = dict(absent_prior.field_presence)
+    sources = dict(absent_prior.sources)
+    raw_values = dict(absent_prior.raw_values)
+    presence["payment_date"] = True
+    sources["payment_date"] = SourceLocation(
+        source_type="document_ai",
+        source_submission_id="20260710000002",
+        source_path="synthetic-only.json",
+    )
+    raw_values["payment_date"] = "2026-09-01"
+    rewritten = CBSubmissionSnapshot.model_validate(
+        absent_prior.model_copy(
+            update={
+                "payment_date": date(2026, 9, 1),
+                "field_presence": presence,
+                "sources": sources,
+                "raw_values": raw_values,
+            }
+        ).model_dump(mode="python")
+    )
+
+    with pytest.raises(StateCommitError, match="rewrite committed history"):
+        store.commit(
+            "case-a",
+            _state("case-a", stage="T2", run_id="run-t2"),
+            EventRegistry(
+                events=[
+                    _event_with_appended_snapshot(original, rewritten)
+                ]
+            ),
+            expected_state=initial,
+        )
+
+
+def test_commit_rejects_document_source_submission_not_marked_processed(
+    tmp_path: Path,
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    original = event_factory(correction_count=0)
+    absent_prior = _without_payment_date(original.latest_snapshot)
+    original = CBEvent.model_validate(
+        original.model_copy(
+            update={
+                "latest_snapshot": absent_prior,
+                "snapshot_history": (absent_prior,),
+            }
+        ).model_dump(mode="python")
+    )
+    initial = store.commit(
+        "case-a",
+        _state(
+            "case-a",
+            processed_submission_ids=[original.original_submission_id],
+        ),
+        EventRegistry(events=[original]),
+    )
+    presence = dict(absent_prior.field_presence)
+    sources = dict(absent_prior.sources)
+    raw_values = dict(absent_prior.raw_values)
+    presence["payment_date"] = True
+    sources["payment_date"] = SourceLocation(
+        source_type="document_ai",
+        source_submission_id="20260710000002",
+        page=2,
+    )
+    raw_values["payment_date"] = "2026-09-01"
+    enriched_prior = CBSubmissionSnapshot.model_validate(
+        absent_prior.model_copy(
+            update={
+                "payment_date": date(2026, 9, 1),
+                "field_presence": presence,
+                "sources": sources,
+                "raw_values": raw_values,
+            }
+        ).model_dump(mode="python")
+    )
+    candidate = _event_with_appended_snapshot(original, enriched_prior)
+
+    with pytest.raises(
+        StateCommitError,
+        match="rewrite committed history",
+    ):
+        store.commit(
+            "case-a",
+            _state(
+                "case-a",
+                stage="T2",
+                processed_submission_ids=[original.original_submission_id],
+                run_id="run-t2",
+            ),
+            EventRegistry(events=[candidate]),
+            expected_state=initial,
+        )
+
+
+def test_commit_allows_new_correction_to_quarantine_immediate_prior_conflict(
+    tmp_path: Path,
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    original = event_factory(correction_count=0)
+    initial = store.commit(
+        "case-a",
+        _state(
+            "case-a",
+            processed_submission_ids=[original.original_submission_id],
+        ),
+        EventRegistry(events=[original]),
+    )
+    prior = original.latest_snapshot
+    structured_source = prior.sources["payment_date"]
+    document_source = SourceLocation(
+        source_type="document_ai",
+        source_submission_id="20260710000002",
+        page=2,
+    )
+    sources = dict(prior.sources)
+    sources.pop("payment_date")
+    quarantined_prior = CBSubmissionSnapshot.model_validate(
+        prior.model_copy(
+            update={
+                "payment_date": None,
+                "sources": sources,
+                "conflicts": [
+                    StructuredDocumentConflict(
+                        field_path="payment_date",
+                        structured_candidate=ConflictCandidate(
+                            value="2026-07-20",
+                            source=structured_source,
+                        ),
+                        document_candidate=ConflictCandidate(
+                            value="2026-09-01",
+                            source=document_source,
+                        ),
+                    )
+                ],
+                "warning_codes": [
+                    WarningCode.STRUCTURED_DOCUMENT_CONFLICT
+                ],
+            }
+        ).model_dump(mode="python")
+    )
+    candidate = _event_with_appended_snapshot(original, quarantined_prior)
+
+    store.commit(
+        "case-a",
+        _state("case-a", stage="T2", run_id="run-t2"),
+        EventRegistry(events=[candidate]),
+        expected_state=initial,
+    )
+
+    _, registry = store.load("case-a")
+    prior_after_commit = registry.events[0].snapshot_history[0]
+    assert prior_after_commit.payment_date is None
+    assert [item.field_path for item in prior_after_commit.conflicts] == [
+        "payment_date"
+    ]
+
+
+@pytest.mark.parametrize("append_correction", [False, True])
+def test_commit_rejects_arbitrary_committed_prefix_rewrite(
+    tmp_path: Path,
+    append_correction: bool,
+) -> None:
+    store = ReplayStateStore(tmp_path / "state" / "replay")
+    original = event_factory(correction_count=0)
+    initial = store.commit(
+        "case-a",
+        _state(
+            "case-a",
+            processed_submission_ids=[original.original_submission_id],
+        ),
+        EventRegistry(events=[original]),
+    )
+    rewritten = CBSubmissionSnapshot.model_validate(
+        original.latest_snapshot.model_copy(
+            update={"payment_date": date(2026, 12, 31)}
+        ).model_dump(mode="python")
+    )
+    if append_correction:
+        candidate_event = _event_with_appended_snapshot(
+            original,
+            rewritten,
+        )
+        candidate_state = _state(
+            "case-a",
+            stage="T2",
+            run_id="run-t2",
+        )
+    else:
+        candidate_event = CBEvent.model_validate(
+            original.model_copy(
+                update={
+                    "latest_snapshot": rewritten,
+                    "snapshot_history": (rewritten,),
+                }
+            ).model_dump(mode="python")
+        )
+        candidate_state = _state(
+            "case-a",
+            stage="T2",
+            processed_submission_ids=[original.original_submission_id],
+            run_id="run-t2",
+        )
+
+    with pytest.raises(StateCommitError, match="rewrite committed history"):
+        store.commit(
+            "case-a",
+            candidate_state,
+            EventRegistry(events=[candidate_event]),
+            expected_state=initial,
+        )
 
 
 @pytest.mark.parametrize(

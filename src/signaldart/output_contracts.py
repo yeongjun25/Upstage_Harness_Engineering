@@ -327,9 +327,11 @@ def _validate_evidence_owner_graph(
     event_corps: dict[str, str] = {}
     for record in evidence_by_id.values():
         if (record.event_id is None) != (record.corp_code is None):
-            raise OutputValidationError(
-                f"evidence {record.evidence_id} has an incomplete event/company owner"
-            )
+            if not _is_portfolio_submission_evidence(record):
+                raise OutputValidationError(
+                    f"evidence {record.evidence_id} has an incomplete "
+                    "event/company owner"
+                )
         if record.event_id is not None:
             previous = event_corps.setdefault(record.event_id, record.corp_code)
             if previous != record.corp_code:
@@ -358,6 +360,25 @@ def _validate_evidence_owner_graph(
                     "does not preserve its event/company owner"
                 )
     return event_corps
+
+
+def _is_portfolio_submission_evidence(record: Any) -> bool:
+    return (
+        record.event_id is None
+        and record.corp_code is not None
+        and record.evidence_phase == "source"
+        and record.claim_code
+        in {
+            "PORTFOLIO_SUBMISSION",
+            "PORTFOLIO_CORRECTION_SUBMISSION",
+        }
+        and record.submission_id is not None
+        and record.source_type == "disclosure_registry"
+        and record.source_submission_id == record.submission_id
+        and record.field_or_account == "submission_id"
+        and record.normalized_value == record.submission_id
+        and not record.parent_evidence_ids
+    )
 
 
 def _require_owned_references(
@@ -596,6 +617,25 @@ def validate_reporting_bundle(bundle: ReportingBundle) -> ReportingBundle:
                             f"portfolio metric {analysis.scope.value}/"
                             f"{metric.metric_code} evidence {evidence_id} "
                             "has inconsistent company ownership"
+                        )
+                    continue
+                if _is_portfolio_submission_evidence(record):
+                    allowed_submission_metrics = {
+                        "submission_count",
+                        "submission_overcount_rate_pct",
+                    }
+                    if (
+                        record.claim_code
+                        == "PORTFOLIO_CORRECTION_SUBMISSION"
+                    ):
+                        allowed_submission_metrics.add(
+                            "correction_submission_count"
+                        )
+                    if metric.metric_code not in allowed_submission_metrics:
+                        raise OutputValidationError(
+                            f"portfolio metric {analysis.scope.value}/"
+                            f"{metric.metric_code} cannot use submission "
+                            f"evidence {evidence_id}"
                         )
                     continue
                 closure_event_ids = {

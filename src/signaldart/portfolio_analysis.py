@@ -15,6 +15,8 @@ from .schemas import (
     ChangeDimension,
     CorrectionChangeVector,
     DataQuality,
+    DisclosureSummary,
+    EvidenceRecord,
     EvaluationStatus,
     PortfolioAnalysis,
     PortfolioMetric,
@@ -79,8 +81,10 @@ class PortfolioAggregationContext:
     company_count: int
     query_start_date: date
     query_end_date: date
-    submission_ids: tuple[str, ...] | None = None
-    correction_submission_ids: tuple[str, ...] | None = None
+    submissions: tuple[DisclosureSummary, ...] | None = None
+    submission_evidence: tuple[EvidenceRecord, ...] | None = None
+    company_corp_codes: tuple[str, ...] | None = None
+    stage: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -99,39 +103,80 @@ class PortfolioAggregationContext:
             or self.query_start_date > self.query_end_date
         ):
             raise ScopeMixError("query date bounds are invalid")
-        if (self.submission_ids is None) != (
-            self.correction_submission_ids is None
+        if (self.submissions is None) != (
+            self.submission_evidence is None
         ):
             raise ScopeMixError(
-                "submission IDs and correction submission IDs "
+                "typed submissions and submission evidence "
                 "must be provided together"
             )
-        if self.submission_ids is not None:
+        if self.submissions is not None and (
+            self.company_corp_codes is None
+            or not isinstance(self.stage, str)
+            or not self.stage.strip()
+            or self.stage != self.stage.strip()
+        ):
+            raise ScopeMixError(
+                "typed submissions require an explicit company universe "
+                "and nonblank stage"
+            )
+        if self.company_corp_codes is not None:
             if (
                 not all(
-                    isinstance(item, str) and item.strip()
-                    for item in self.submission_ids
+                    isinstance(item, str)
+                    and len(item) == 8
+                    and item.isdigit()
+                    for item in self.company_corp_codes
                 )
-                or len(self.submission_ids) != len(set(self.submission_ids))
+                or len(self.company_corp_codes)
+                != len(set(self.company_corp_codes))
+                or len(self.company_corp_codes) != self.company_count
             ):
                 raise ScopeMixError(
-                    "submission IDs must be unique nonblank strings"
+                    "company universe must contain exactly company_count "
+                    "unique eight-digit corp codes"
                 )
-            assert self.correction_submission_ids is not None
+        if self.submissions is not None:
             if (
                 not all(
-                    isinstance(item, str) and item.strip()
-                    for item in self.correction_submission_ids
+                    isinstance(item, DisclosureSummary)
+                    for item in self.submissions
                 )
-                or len(self.correction_submission_ids)
-                != len(set(self.correction_submission_ids))
-                or not set(self.correction_submission_ids).issubset(
-                    self.submission_ids
+                or len(self.submissions)
+                != len(
+                    {
+                        item.submission_id
+                        for item in self.submissions
+                    }
                 )
             ):
                 raise ScopeMixError(
-                    "correction submission IDs must be a unique subset "
-                    "of submission IDs"
+                    "submissions must be typed records with unique IDs"
+                )
+            company_corp_codes = set(self.company_corp_codes or ())
+            if any(
+                item.corp_code not in company_corp_codes
+                for item in self.submissions
+            ):
+                raise ScopeMixError(
+                    "submissions must belong to the company universe"
+                )
+            assert self.submission_evidence is not None
+            if (
+                not all(
+                    isinstance(item, EvidenceRecord)
+                    for item in self.submission_evidence
+                )
+                or len(self.submission_evidence)
+                != len(
+                    {
+                        item.evidence_id
+                        for item in self.submission_evidence
+                    }
+                )
+            ):
+                raise ScopeMixError(
+                    "submission evidence must contain unique typed records"
                 )
 
 
@@ -157,14 +202,40 @@ def _revalidate_context(context: Any) -> PortfolioAggregationContext:
             "an explicit PortfolioAggregationContext is required"
         )
     try:
+        submissions = (
+            tuple(
+                _revalidate_model(
+                    submission,
+                    DisclosureSummary,
+                    "submission",
+                )
+                for submission in context.submissions
+            )
+            if context.submissions is not None
+            else None
+        )
+        submission_evidence = (
+            tuple(
+                _revalidate_model(
+                    record,
+                    EvidenceRecord,
+                    "submission evidence",
+                )
+                for record in context.submission_evidence
+            )
+            if context.submission_evidence is not None
+            else None
+        )
         return PortfolioAggregationContext(
             run_id=context.run_id,
             scope=context.scope,
             company_count=context.company_count,
             query_start_date=context.query_start_date,
             query_end_date=context.query_end_date,
-            submission_ids=context.submission_ids,
-            correction_submission_ids=context.correction_submission_ids,
+            submissions=submissions,
+            submission_evidence=submission_evidence,
+            company_corp_codes=context.company_corp_codes,
+            stage=context.stage,
         )
     except (AttributeError, ScopeMixError, TypeError) as error:
         raise ScopeMixError("aggregation context is invalid") from error
@@ -182,6 +253,13 @@ def _validate_inputs(
     if len({event.corp_code for event in events}) > context.company_count:
         raise ScopeMixError(
             "company_count cannot be smaller than observed corporations"
+        )
+    if context.company_corp_codes is not None and any(
+        event.corp_code not in context.company_corp_codes
+        for event in events
+    ):
+        raise ScopeMixError(
+            "event corporation is outside the company universe"
         )
     event_ids = [event.event_id for event in events]
     if len(event_ids) != len(set(event_ids)):
@@ -210,30 +288,117 @@ def _validate_inputs(
             raise ScopeMixError(
                 f"event {event.event_id} filing_date is outside query bounds"
             )
-    if context.submission_ids is not None:
-        context_submission_ids = set(context.submission_ids)
-        context_correction_ids = set(
-            context.correction_submission_ids or ()
-        )
-        if not seen_submissions.issubset(context_submission_ids):
+    if context.submissions is not None:
+        context_submissions = {
+            submission.submission_id: submission
+            for submission in context.submissions
+        }
+        if not seen_submissions.issubset(context_submissions):
             raise ScopeMixError(
-                "event submissions must belong to context submission IDs"
+                "selected event versions require typed disclosure records"
+            )
+        event_id_by_submission = {
+            submission_id: event.event_id
+            for event in events
+            for submission_id in event.submission_ids
+        }
+        if any(
+            submission.submission_id not in event_id_by_submission
+            and not (
+                context.query_start_date
+                <= submission.receipt_date
+                <= context.query_end_date
+            )
+            for submission in context.submissions
+        ):
+            raise ScopeMixError(
+                "unmatched submissions must be inside query bounds"
+            )
+        for event in events:
+            for snapshot in event.snapshot_history:
+                submission = context_submissions.get(
+                    snapshot.submission_id
+                )
+                if submission is None:
+                    continue
+                expected_correction = (
+                    snapshot.submission_id
+                    != event.original_submission_id
+                )
+                if (
+                    submission.corp_code != event.corp_code
+                    or submission.receipt_date != snapshot.receipt_date
+                    or submission.is_correction != expected_correction
+                ):
+                    raise ScopeMixError(
+                        "typed submission contradicts its event version"
+                    )
+        event_original_ids = {
+            event.original_submission_id for event in events
+        }
+        if any(
+            submission.submission_id in event_original_ids
+            and submission.is_correction
+            for submission in context.submissions
+        ):
+            raise ScopeMixError(
+                "original event submission cannot be a correction"
             )
         event_correction_ids = {
             submission_id
             for event in events
             for submission_id in event.submission_ids[1:]
         }
-        event_original_ids = {
-            event.original_submission_id for event in events
-        }
-        if (
-            not event_correction_ids.issubset(context_correction_ids)
-            or event_original_ids & context_correction_ids
+        if any(
+            submission.submission_id in event_correction_ids
+            and not submission.is_correction
+            for submission in context.submissions
         ):
             raise ScopeMixError(
-                "context correction IDs contradict event version roles"
+                "correction event submission must be marked correction"
             )
+        assert context.submission_evidence is not None
+        evidence_by_submission: dict[str, list[EvidenceRecord]] = (
+            defaultdict(list)
+        )
+        for record in context.submission_evidence:
+            if record.submission_id is not None:
+                evidence_by_submission[record.submission_id].append(
+                    record
+                )
+        if set(evidence_by_submission) != set(context_submissions):
+            raise ScopeMixError(
+                "submission evidence must cover every typed submission exactly"
+            )
+        for submission_id, submission in context_submissions.items():
+            records = evidence_by_submission[submission_id]
+            expected_claim = (
+                "PORTFOLIO_CORRECTION_SUBMISSION"
+                if submission.is_correction
+                else "PORTFOLIO_SUBMISSION"
+            )
+            if len(records) != 1:
+                raise ScopeMixError(
+                    "each typed submission requires one evidence record"
+                )
+            record = records[0]
+            if (
+                record.run_id != context.run_id
+                or record.stage != context.stage
+                or record.corp_code != submission.corp_code
+                or record.event_id
+                != event_id_by_submission.get(submission_id)
+                or record.claim_code != expected_claim
+                or record.evidence_phase != "source"
+                or record.source_type != "disclosure_registry"
+                or record.source_submission_id != submission_id
+                or record.field_or_account != "submission_id"
+                or record.normalized_value != submission_id
+                or record.parent_evidence_ids
+            ):
+                raise ScopeMixError(
+                    "submission evidence is not bound to its disclosure"
+                )
 
     results = tuple(
         _revalidate_model(result, AnalysisResult, "result")
@@ -473,15 +638,36 @@ def aggregate_portfolio_findings(
     corrected_evidence = _result_evidence(
         corrected_event_ids, results_by_event
     )
+    submission_evidence_ids = (
+        {
+            record.evidence_id
+            for record in context.submission_evidence
+        }
+        if context.submission_evidence is not None
+        else set()
+    )
+    correction_submission_evidence_ids = (
+        {
+            record.evidence_id
+            for record in context.submission_evidence
+            if record.claim_code
+            == "PORTFOLIO_CORRECTION_SUBMISSION"
+        }
+        if context.submission_evidence is not None
+        else set()
+    )
     submission_count = (
-        len(context.submission_ids)
-        if context.submission_ids is not None
+        len(context.submissions)
+        if context.submissions is not None
         else sum(len(event.submission_ids) for event in validated.events)
     )
     event_count = len(validated.events)
     correction_submission_count = (
-        len(context.correction_submission_ids)
-        if context.correction_submission_ids is not None
+        sum(
+            submission.is_correction
+            for submission in context.submissions
+        )
+        if context.submissions is not None
         else sum(event.correction_count for event in validated.events)
     )
 
@@ -491,7 +677,7 @@ def aggregate_portfolio_findings(
             "submission_count",
             submission_count,
             all_event_ids,
-            all_result_evidence,
+            all_result_evidence | submission_evidence_ids,
         ),
         _metric(
             context,
@@ -505,7 +691,8 @@ def aggregate_portfolio_findings(
             "correction_submission_count",
             correction_submission_count,
             corrected_event_ids,
-            corrected_evidence,
+            corrected_evidence
+            | correction_submission_evidence_ids,
         ),
         _metric(
             context,
@@ -519,7 +706,7 @@ def aggregate_portfolio_findings(
             "submission_overcount_rate_pct",
             submission_count - event_count,
             all_event_ids,
-            all_result_evidence,
+            all_result_evidence | submission_evidence_ids,
             denominator=submission_count,
             rate_pct=_overcount_rate(
                 submission_count - event_count, submission_count

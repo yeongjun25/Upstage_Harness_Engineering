@@ -15,7 +15,14 @@ from typing import Any, Iterator
 
 from pydantic import ValidationError
 
-from signaldart.schemas import CBEvent, EventRegistry, ReplayState
+from signaldart.schemas import (
+    CBEvent,
+    CBSubmissionSnapshot,
+    EventRegistry,
+    F5_CANONICAL_PATHS,
+    ReplayState,
+    WarningCode,
+)
 
 
 _CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -58,6 +65,219 @@ _RESET_NAMES = (
 _LOCK_DIRECTORY_NAME = ".locks"
 _RUN_LOCK_DIRECTORY_NAME = ".run-locks"
 _EXPECTED_STATE_UNSET = object()
+
+
+def _snapshot_path_value(
+    snapshot: CBSubmissionSnapshot,
+    path: str,
+    *,
+    json_mode: bool = False,
+) -> Any:
+    value: Any = snapshot.model_dump(
+        mode="json" if json_mode else "python"
+    )
+    for component in path.split("."):
+        value = value[component] if value is not None else None
+    return value
+
+
+def _is_new_document_source(source: Any, submission_id: str) -> bool:
+    return (
+        source is not None
+        and source.source_type == "document_ai"
+        and source.source_submission_id == submission_id
+        and (
+            source.page is not None
+            or bool(source.section and source.section.strip())
+        )
+    )
+
+
+def _is_document_before_transition(
+    current: CBSubmissionSnapshot,
+    candidate: CBSubmissionSnapshot,
+    *,
+    source_submission_id: str,
+) -> bool:
+    if (
+        current.submission_id != candidate.submission_id
+        or current.corp_code != candidate.corp_code
+        or current.receipt_date != candidate.receipt_date
+    ):
+        return False
+
+    current_conflicts = {
+        conflict.field_path: conflict for conflict in current.conflicts
+    }
+    new_conflicts = [
+        conflict
+        for conflict in candidate.conflicts
+        if conflict.field_path not in current_conflicts
+    ]
+    adopted_paths = [
+        path
+        for path in F5_CANONICAL_PATHS
+        if candidate.sources.get(path) != current.sources.get(path)
+        and _is_new_document_source(
+            candidate.sources.get(path),
+            source_submission_id,
+        )
+    ]
+    if not new_conflicts and not adopted_paths:
+        return False
+
+    payload = current.model_dump(mode="python")
+    presence = dict(current.field_presence)
+    sources = dict(current.sources)
+    conflicts = dict(current_conflicts)
+    raw_values = dict(current.raw_values)
+    warnings = list(current.warning_codes)
+
+    for conflict in new_conflicts:
+        path = conflict.field_path
+        current_source = current.sources.get(path)
+        if (
+            not current.field_presence[path]
+            or _snapshot_path_value(current, path) in (None, {})
+            or current_source is None
+            or conflict.structured_candidate.value
+            != _snapshot_path_value(current, path, json_mode=True)
+            or conflict.structured_candidate.source != current_source
+            or not _is_new_document_source(
+                conflict.document_candidate.source,
+                source_submission_id,
+            )
+        ):
+            return False
+        _clear_snapshot_path_payload(
+            payload,
+            path,
+            presence,
+            sources,
+        )
+        presence[path] = True
+        sources.pop(path, None)
+        conflicts[path] = conflict
+        if (
+            WarningCode.STRUCTURED_DOCUMENT_CONFLICT
+            not in warnings
+        ):
+            warnings.append(WarningCode.STRUCTURED_DOCUMENT_CONFLICT)
+
+    for path in sorted(
+        adopted_paths,
+        key=lambda item: (item != "collateral.exists", item),
+    ):
+        value = _snapshot_path_value(candidate, path)
+        if (
+            presence[path]
+            or path in conflicts
+            or not _set_snapshot_path_payload(payload, path, value)
+        ):
+            return False
+        presence[path] = True
+        sources[path] = candidate.sources[path]
+        raw_values[path] = _snapshot_path_value(
+            candidate,
+            path,
+            json_mode=True,
+        )
+
+    payload["field_presence"] = presence
+    payload["sources"] = sources
+    payload["conflicts"] = list(conflicts.values())
+    payload["raw_values"] = raw_values
+    payload["warning_codes"] = warnings
+    try:
+        expected = CBSubmissionSnapshot.model_validate(payload)
+    except (ValidationError, TypeError, ValueError):
+        return False
+    return expected == candidate
+
+
+def _set_snapshot_path_payload(
+    payload: dict[str, Any],
+    path: str,
+    value: Any,
+) -> bool:
+    parts = path.split(".")
+    if len(parts) == 1:
+        payload[path] = value
+        return True
+    root, leaf = parts
+    nested = payload.get(root)
+    if root == "use_of_proceeds":
+        if not isinstance(nested, dict):
+            return False
+        nested[leaf] = value
+        return True
+    if root == "collateral":
+        if nested is None:
+            if leaf != "exists":
+                return False
+            nested = {
+                "exists": value,
+                "collateral_type": None,
+                "amount_krw": None,
+                "provider": None,
+                "beneficiary": None,
+                "release_condition": None,
+                "change_reason": None,
+            }
+            payload[root] = nested
+        if not isinstance(nested, dict):
+            return False
+        nested[leaf] = value
+        return True
+    return False
+
+
+def _clear_snapshot_path_payload(
+    payload: dict[str, Any],
+    path: str,
+    presence: dict[str, bool],
+    sources: dict[str, Any],
+) -> None:
+    parts = path.split(".")
+    if len(parts) == 1:
+        payload[path] = {} if path == "counterparty_metadata" else None
+        return
+    root, leaf = parts
+    nested = payload.get(root)
+    if root == "collateral" and leaf == "exists":
+        payload[root] = None
+        for candidate_path in tuple(presence):
+            if candidate_path.startswith("collateral."):
+                presence[candidate_path] = False
+                sources.pop(candidate_path, None)
+        return
+    if isinstance(nested, dict):
+        nested[leaf] = None
+
+
+def _is_immediate_document_enrichment(
+    current: CBEvent,
+    candidate: CBEvent,
+) -> bool:
+    prefix_length = len(current.snapshot_history)
+    if (
+        candidate.event_id != current.event_id
+        or candidate.corp_code != current.corp_code
+        or candidate.original_submission_id
+        != current.original_submission_id
+        or len(candidate.snapshot_history) <= prefix_length
+        or candidate.submission_ids[:prefix_length]
+        != current.submission_ids
+        or candidate.snapshot_history[: prefix_length - 1]
+        != current.snapshot_history[: prefix_length - 1]
+    ):
+        return False
+    first_appended = candidate.snapshot_history[prefix_length]
+    return _is_document_before_transition(
+        current.snapshot_history[-1],
+        candidate.snapshot_history[prefix_length - 1],
+        source_submission_id=first_appended.submission_id,
+    )
 
 
 class StateStoreError(RuntimeError):
@@ -628,10 +848,21 @@ class ReplayStateStore:
                     "stale registry candidate would discard an event"
                 )
             prefix_length = len(current_event.snapshot_history)
-            if (
-                len(candidate_event.snapshot_history) < prefix_length
-                or candidate_event.snapshot_history[:prefix_length]
-                != current_event.snapshot_history
+            candidate_prefix = candidate_event.snapshot_history[:prefix_length]
+            history_is_append_only = (
+                len(candidate_event.snapshot_history) >= prefix_length
+                and candidate_prefix == current_event.snapshot_history
+            )
+            if not history_is_append_only and not (
+                len(candidate_event.snapshot_history) > prefix_length
+                and candidate_event.snapshot_history[
+                    prefix_length
+                ].submission_id
+                in candidate_ids
+                and _is_immediate_document_enrichment(
+                    current_event,
+                    candidate_event,
+                )
             ):
                 raise StateCommitError(
                     "stale registry candidate would rewrite committed history"
