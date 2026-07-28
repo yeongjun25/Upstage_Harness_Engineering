@@ -1,0 +1,25 @@
+case_id: pilot_collateral_20240517000384
+scope: pilot_8_corrections
+watchlist_path: config/watchlist.csv
+history_seed_submission_ids: []
+document_backed_submission_ids:
+  - "20220830001586"
+  - "20240215000984"
+  - "20240517000384"
+correction_links:
+  - original_submission_id: "20220830001586"
+    correction_submission_ids:
+      - "20240215000984"
+      - "20240517000384"
+stages:
+  - name: T1
+    as_of_datetime: "2024-02-15T23:59:59+09:00"
+    visible_submission_ids:
+      - "20220830001586"
+      - "20240215000984"
+  - name: T2
+    as_of_datetime: "2024-05-17T23:59:59+09:00"
+    visible_submission_ids:
+      - "20220830001586"
+      - "20240215000984"
+      - "20240517000384"

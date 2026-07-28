@@ -21,8 +21,8 @@ def test_real_solar_response_passes_grounding_validation() -> None:
     missing = [name for name in required if not os.environ.get(name)]
     if missing:
         pytest.skip("real Solar integration requires: " + ", ".join(missing))
-    if os.environ["UPSTAGE_SOLAR_MODEL"] != "solar-open-2":
-        pytest.fail("UPSTAGE_SOLAR_MODEL must be exactly solar-open-2")
+    if os.environ["UPSTAGE_SOLAR_MODEL"] != "solar-pro3":
+        pytest.fail("UPSTAGE_SOLAR_MODEL must be exactly solar-pro3")
     request_path = Path(os.environ["UPSTAGE_SOLAR_REQUEST_PATH"])
     if not request_path.is_file():
         pytest.skip("UPSTAGE_SOLAR_REQUEST_PATH must point to a real request JSON")

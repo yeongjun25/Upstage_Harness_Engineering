@@ -206,6 +206,10 @@ def test_cli_dependencies_and_runner_share_one_config_snapshot(
     snapshot = harness.config_path.read_bytes()
     dependencies = build_dependencies(harness.config_path)
     assert dependencies.config_snapshot == snapshot
+    assert (
+        dependencies.document_extractor.adapter_version
+        == "upstage-document-parse-v2"
+    )
     changed = yaml.safe_load(snapshot.decode("utf-8"))
     changed["outputs"]["root_dir"] = str(tmp_path / "changed-output")
     harness.config_path.write_text(

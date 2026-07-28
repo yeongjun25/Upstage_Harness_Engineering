@@ -1381,8 +1381,13 @@ In `tests/test_submission_package.py`, prove:
    `references/sources-and-licenses.md`;
 4. it fails when T1/T2 use different event IDs or counts other than `0` and
    `4`;
-5. the existing eight pilot cases and
-   `watchlist_8_companies_20260728` remain required and unchanged.
+5. the existing eight pilot cases remain required and unchanged.
+
+Execution note (2026-07-29): the planned
+`watchlist_8_companies_20260728` golden case was never produced in the
+handoff or local Replay inventory. The approved watchlist-scope golden case is
+`watchlist-8-correction-replay-20260728`; the one-stage
+`watchlist-8-snapshot-20260728` remains outside the T1/T2 golden contract.
 
 - [ ] **Step 2: Run gate tests to verify RED**
 
@@ -1404,7 +1409,6 @@ _CORRECTION_REPLAY_CASE_ID = "watchlist-8-correction-replay-20260728"
 _APPROVED_REAL_GOLDEN_CASE_IDS = frozenset(
     {
         *_PILOT_CASE_IDS,
-        _WATCHLIST_CASE_ID,
         _CORRECTION_REPLAY_CASE_ID,
     }
 )
@@ -1413,10 +1417,9 @@ _APPROVED_REAL_GOLDEN_CASE_IDS = frozenset(
 Use that set in `_validate_source_and_expectation_gate`. Extend
 `_validate_real_scope_inventory` to load the correction-case manifest, require
 watchlist scope, exact cumulative T1/T2 visibility `{1, 5}`, and the exact five
-submission IDs from Task 6. Keep the existing pilot and original watchlist
-inventory checks. Do not add the one-stage 42-row snapshot case to the golden
-inventory because the current submission gate requires human-reviewed T1/T2
-expectations.
+submission IDs from Task 6. Keep the existing pilot inventory checks. Do not
+add the one-stage 42-row snapshot case to the golden inventory because the
+current submission gate requires human-reviewed T1/T2 expectations.
 
 - [ ] **Step 4: Write source and claim-boundary documentation**
 

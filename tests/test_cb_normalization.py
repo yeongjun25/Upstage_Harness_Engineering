@@ -99,6 +99,25 @@ def test_snapshot_rejects_structured_row_for_another_company() -> None:
         build_cb_snapshot(cb_row_factory(corp_code="00234567"), disclosure_factory())
 
 
+def test_document_backed_sparse_snapshot_retains_only_identity_and_warning() -> None:
+    snapshot = build_cb_snapshot(
+        {
+            "rcept_no": "20260710000002",
+            "corp_code": "00126380",
+        },
+        disclosure_factory(),
+        document_backed_sparse=True,
+    )
+
+    assert snapshot.submission_id == "20260710000002"
+    assert snapshot.raw_values == {}
+    assert snapshot.sources == {}
+    assert not any(snapshot.field_presence.values())
+    assert snapshot.warning_codes == [
+        WarningCode.DOCUMENT_BACKED_SPARSE_INPUT
+    ]
+
+
 def test_snapshot_normalizes_exact_mapping_and_version_bound_sources() -> None:
     snapshot = build_cb_snapshot(cb_row_factory(), disclosure_factory())
 

@@ -39,14 +39,14 @@ open_dart:
 document_ai:
   mode: prefer_live
   extraction_schema_version: "1.0"
-  adapter_version: upstage-document-parse-v1
+  adapter_version: upstage-document-parse-v2
   require_source_location: true
   fail_open_with_warning: true
 solar:
   mode: prefer_live
-  model: solar-open-2
+  model: solar-pro3
   prompt_version: "1.0"
-  adapter_version: harness-solar-open-2-v1
+  adapter_version: harness-solar-pro3-v1
   grounded_only: true
   fallback_to_deterministic_template: true
 analysis:

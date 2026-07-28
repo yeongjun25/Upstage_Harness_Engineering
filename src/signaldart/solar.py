@@ -1,4 +1,4 @@
-"""Grounded Solar Open 2 narratives with validated Replay cache fallback.
+"""Grounded Solar Pro 3 narratives with validated Replay cache fallback.
 
 Only :class:`UpstageSolarGenerator` performs Solar HTTP. Provider prose is
 discarded unless its canonical response passes Pydantic, JSON Schema, evidence,
@@ -34,7 +34,8 @@ from .schemas import (
 
 
 _SOLAR_NAMESPACE = "solar"
-_SOLAR_MODEL = "solar-open-2"
+_SOLAR_MODEL = "solar-pro3"
+_SOLAR_REPORTED_MODEL = re.compile(r"solar-pro3(?:-[0-9]{6})?\Z")
 _DEFAULT_SCHEMA_VERSION = "1.0"
 _DEFAULT_PROMPT_VERSION = "1.0"
 _DATE_TOKENS = (
@@ -68,7 +69,7 @@ _EVIDENCE_TOKEN = re.compile(
 _RESIDUAL_DIGIT_TOKEN = re.compile(r"\S*\d\S*")
 _BASE_FORBIDDEN_PATTERNS = (
     re.compile(
-        r"(?:투자|매수|매도|거래|매입|"
+        r"(?:투자(?:를)?(?:추천|권고|해야|하라)|매수|매도|거래|매입|"
         r"주식(?:을|를)?(?:사(?:야|야만|야할|는|기)|"
         r"팔(?:아야|아야만|아야할|는|기)|취득|구매)|"
         r"(?:보유비중|포지션)(?:을|를)?(?:늘리|줄이|확대|축소))"
@@ -155,7 +156,7 @@ class SolarGenerationError(ValueError):
 
 
 class SolarModelError(SolarGenerationError):
-    """The provider did not attest the required Solar Open 2 model."""
+    """The provider did not attest the required Solar Pro 3 model."""
 
 
 class SolarGenerator(Protocol):
@@ -470,6 +471,112 @@ def _grounded_fact_evidence(
     return claims
 
 
+def _canonicalize_omitted_change_evidence(
+    response: SolarResponse,
+    request: SolarRequest,
+) -> SolarResponse:
+    canonical_claims = _change_fact_evidence(request)
+    claims_by_unattributed_text: dict[str, set[str]] = {}
+    for claim, evidence_ids in canonical_claims.items():
+        suffix = _id_suffix(tuple(evidence_ids))
+        if not suffix or not claim.endswith(suffix):
+            continue
+        unattributed = claim[: -len(suffix)]
+        claims_by_unattributed_text.setdefault(unattributed, set()).add(claim)
+    claim_by_unattributed_text = {
+        unattributed: next(iter(claims))
+        for unattributed, claims in claims_by_unattributed_text.items()
+        if len(claims) == 1
+    }
+    claims_by_field: dict[str, set[str]] = {}
+    for change in request.changes:
+        if not change.evidence_ids:
+            continue
+        claims_by_field.setdefault(change.field, set()).add(
+            _canonical_change_claim(change)
+        )
+    claim_by_field = {
+        field: next(iter(claims))
+        for field, claims in claims_by_field.items()
+        if len(claims) == 1
+    }
+    normalized: list[str] = []
+    for claim in response.what_changed:
+        if claim in canonical_claims:
+            normalized.append(claim)
+            continue
+        unattributed = claim_by_unattributed_text.get(claim)
+        if unattributed is not None:
+            normalized.append(unattributed)
+            continue
+        field, separator, _ = claim.partition(":")
+        selected = claim_by_field.get(field) if separator else None
+        normalized.append(selected or claim)
+    if normalized == response.what_changed:
+        return response
+    return response.model_copy(update={"what_changed": normalized})
+
+
+def _canonicalize_provider_signal_selection(
+    response: SolarResponse,
+    request: SolarRequest,
+) -> SolarResponse:
+    claims_by_alias: dict[str, set[str]] = {}
+    for signal in request.signals:
+        if not signal.evidence_ids:
+            continue
+        canonical = signal.statement
+        for alias in (
+            signal.statement,
+            f"{signal.statement}{_id_suffix(signal.evidence_ids)}",
+        ):
+            claims_by_alias.setdefault(alias, set()).add(canonical)
+    canonical_by_alias = {
+        alias: next(iter(claims))
+        for alias, claims in claims_by_alias.items()
+        if len(claims) == 1
+    }
+    normalized = list(
+        dict.fromkeys(
+            canonical_by_alias.get(claim, claim)
+            for claim in response.why_review
+        )
+    )
+    if normalized == response.why_review:
+        return response
+    return response.model_copy(update={"why_review": normalized})
+
+
+def _normalize_provider_response(
+    response: SolarResponse,
+    request: SolarRequest,
+) -> SolarResponse:
+    normalized = _canonicalize_omitted_change_evidence(response, request)
+    normalized = _canonicalize_provider_signal_selection(normalized, request)
+    signal_claims = _signal_fact_evidence(request)
+    change_claims = _change_fact_evidence(request)
+    if (
+        any(claim not in change_claims for claim in normalized.what_changed)
+        or any(claim not in signal_claims for claim in normalized.why_review)
+    ):
+        return normalized
+    required_ids = {
+        evidence_id
+        for claim in normalized.what_changed
+        for evidence_id in change_claims[claim]
+    } | {
+        evidence_id
+        for claim in normalized.why_review
+        for evidence_id in signal_claims[claim]
+    }
+    if not set(normalized.evidence_ids).issubset(required_ids):
+        return normalized
+    evidence_ids = sorted(required_ids)
+    if evidence_ids == normalized.evidence_ids:
+        return normalized
+    return normalized.model_copy(update={"evidence_ids": evidence_ids})
+
+
 def validate_solar_response(
     response: SolarResponse | Mapping[str, Any] | str,
     request: SolarRequest,
@@ -479,9 +586,20 @@ def validate_solar_response(
         normalized = _normalise_response(response)
     except SolarGenerationError:
         return SolarValidationResult(False, reasons=("contract",))
+    evidence_universe = _evidence_universe(request)
+    raw_prose_evidence_ids = {
+        evidence_id
+        for text in _response_prose(normalized)
+        for evidence_id in _evidence_tokens_in_text(text)
+    }
+    if (
+        not set(normalized.evidence_ids).issubset(evidence_universe)
+        or not raw_prose_evidence_ids.issubset(evidence_universe)
+    ):
+        return SolarValidationResult(False, reasons=("evidence",))
+    normalized = _canonicalize_omitted_change_evidence(normalized, request)
 
     response_ids = set(normalized.evidence_ids)
-    evidence_universe = _evidence_universe(request)
     prose_evidence_ids = {
         evidence_id
         for text in _response_prose(normalized)
@@ -837,15 +955,21 @@ def generate_with_cache(
     return _fallback(request, provider_warnings)
 
 
-def parse_upstage_solar_response(payload: Mapping[str, Any]) -> SolarResponse:
+def parse_upstage_solar_response(
+    payload: Mapping[str, Any],
+    request: SolarRequest | None = None,
+) -> SolarResponse:
     """Parse one strict OpenAI-compatible message containing plain JSON."""
     try:
         if not isinstance(payload, Mapping):
             raise SolarGenerationError("Solar provider response must be an object")
         reported_model = payload.get("model")
-        if reported_model != _SOLAR_MODEL:
+        if (
+            not isinstance(reported_model, str)
+            or _SOLAR_REPORTED_MODEL.fullmatch(reported_model) is None
+        ):
             raise SolarModelError(
-                "Solar provider model must be exactly solar-open-2"
+                "Solar provider model must attest solar-pro3"
             )
         choices = payload.get("choices")
         if not isinstance(choices, list) or len(choices) != 1:
@@ -864,7 +988,52 @@ def parse_upstage_solar_response(payload: Mapping[str, Any]) -> SolarResponse:
         decoded = _strict_json_loads(content)
         if not isinstance(decoded, dict):
             raise SolarGenerationError("Solar provider message JSON must be an object")
-        return _normalise_response(decoded)
+        if request is not None:
+            declared_ids = decoded.get("evidence_ids")
+            if not isinstance(declared_ids, list) or any(
+                not isinstance(evidence_id, str)
+                for evidence_id in declared_ids
+            ):
+                raise SolarGenerationError(
+                    "Solar provider evidence_ids must be a string list"
+                )
+            merged_ids = list(declared_ids)
+            for field in ("what_changed", "why_review"):
+                selection = decoded.get(field)
+                if not isinstance(selection, Mapping):
+                    continue
+                claims: list[str] = []
+                for claim, evidence_ids in selection.items():
+                    if (
+                        not isinstance(claim, str)
+                        or not claim.strip()
+                        or not isinstance(evidence_ids, list)
+                        or any(
+                            not isinstance(evidence_id, str)
+                            for evidence_id in evidence_ids
+                        )
+                    ):
+                        raise SolarGenerationError(
+                            "Solar provider claim selection is invalid"
+                        )
+                    claims.append(claim)
+                    merged_ids.extend(evidence_ids)
+                decoded[field] = claims
+            decoded["evidence_ids"] = merged_ids
+        if "schema_version" not in decoded:
+            decoded = {"schema_version": _DEFAULT_SCHEMA_VERSION, **decoded}
+        normalized = _normalise_response(decoded)
+        evidence_ids = sorted(set(normalized.evidence_ids))
+        if evidence_ids != normalized.evidence_ids:
+            normalized = normalized.model_copy(
+                update={"evidence_ids": evidence_ids}
+            )
+        if request is not None:
+            normalized = _normalize_provider_response(
+                normalized,
+                request,
+            )
+        return normalized
     except (
         json.JSONDecodeError,
         TypeError,
@@ -880,9 +1049,9 @@ def parse_upstage_solar_response(payload: Mapping[str, Any]) -> SolarResponse:
 
 
 class UpstageSolarGenerator:
-    """Injected OpenAI-compatible Solar Open 2 adapter and sole HTTP boundary."""
+    """Injected OpenAI-compatible Solar Pro 3 adapter and sole HTTP boundary."""
 
-    adapter_version = "harness-solar-open-2-v1"
+    adapter_version = "harness-solar-pro3-v1"
     network_capable = True
 
     def __init__(
@@ -896,7 +1065,7 @@ class UpstageSolarGenerator:
         max_attempts: int = 3,
     ) -> None:
         if model != _SOLAR_MODEL:
-            raise SolarGenerationError("Solar model must be exactly solar-open-2")
+            raise SolarGenerationError("Solar model must be exactly solar-pro3")
         self.endpoint = endpoint
         self.api_key = api_key
         self.model = model
@@ -975,7 +1144,14 @@ class UpstageSolarGenerator:
                     raise SolarGenerationError(
                         "Solar provider response must be an object"
                     )
-                return parse_upstage_solar_response(provider_payload)
+                parsed = parse_upstage_solar_response(
+                    provider_payload,
+                    request,
+                )
+                validation = validate_solar_response(parsed, request)
+                if not validation.valid or validation.response is None:
+                    continue
+                return validation.response
             except SolarModelError as error:
                 model_error = error
                 continue

@@ -38,6 +38,7 @@ from .financial_pipeline import (
     FinancialNormalizationError,
     build_financial_report_candidate,
 )
+from .document_ai import document_cache_key
 from .schemas import (
     AnalysisScope,
     CBEvent,
@@ -65,6 +66,8 @@ _ARTIFACT_ROOTS = ("financial_rows", "documents", "ai_cache")
 _AI_CACHE_NAMESPACES = frozenset({"document_ai", "solar"})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DOCUMENT_SCHEMA_VERSION = "1.0"
+_DOCUMENT_ADAPTER_VERSION = "upstage-document-parse-v2"
 
 
 class ReplayCaseError(ValueError):
@@ -73,6 +76,45 @@ class ReplayCaseError(ValueError):
 
 class FixtureIntegrityError(ReplayCaseError):
     """A declared runtime file is missing, unsafe, or has changed bytes."""
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects ambiguous duplicate mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeySafeLoader,
+    node: yaml.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    result: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in result
+        except TypeError as error:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found an unhashable mapping key",
+                key_node.start_mark,
+            ) from error
+        if duplicate:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found duplicate key: {key!r}",
+                key_node.start_mark,
+            )
+        result[key] = loader.construct_object(value_node, deep=deep)
+    return result
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
 
 
 @dataclass(frozen=True)
@@ -119,12 +161,17 @@ def load_replay_case(cases_root: Path, case_id: str, stage_name: str) -> ReplayB
 
     verified_files = _read_verified_manifest_files(case_dir, manifest.files)
     payloads = _load_raw_case_files(verified_files)
+    _validate_declared_replay_inputs(payloads, manifest, verified_files)
     _validate_runtime_artifact_closure(
         case_dir,
         verified_files,
         payloads.financials,
     )
-    disclosures, snapshots = _normalize_visible_submissions(payloads, stage)
+    disclosures, snapshots = _normalize_visible_submissions(
+        payloads,
+        stage,
+        manifest,
+    )
     financial_candidates = _normalize_stage_financials(payloads.financials, stage)
     history_events = _normalize_history_events(payloads.history_events)
 
@@ -384,7 +431,10 @@ def _load_manifest(case_dir: Path) -> ReplayManifest:
         expected_identity=_expected_file_identity(case_dir),
     )
     try:
-        payload = yaml.safe_load(data.decode("utf-8"))
+        payload = yaml.load(
+            data.decode("utf-8"),
+            Loader=_UniqueKeySafeLoader,
+        )
         if not isinstance(payload, dict):
             raise ReplayCaseError("manifest.yaml must contain a mapping")
         return ReplayManifest.model_validate(_normalize_manifest_payload(payload))
@@ -685,8 +735,153 @@ def _read_history_payload(file: _VerifiedRuntimeFile) -> list[dict[str, Any]]:
     return [dict(event) for event in payload]
 
 
+def _validate_declared_replay_inputs(
+    payloads: RawReplayPayloads,
+    manifest: ReplayManifest,
+    files: Mapping[str, _VerifiedRuntimeFile],
+) -> None:
+    disclosure_rows = _unique_raw_rows(
+        payloads.disclosures,
+        label="disclosure",
+    )
+    cb_rows = _unique_raw_rows(
+        payloads.cb_snapshots,
+        label="CB snapshot",
+    )
+    disclosures: dict[str, DisclosureSummary] = {}
+    for submission_id, row in disclosure_rows.items():
+        try:
+            normalized = build_disclosure_summary(row)
+        except NormalizationError as error:
+            raise ReplayCaseError(
+                f"could not normalize declared disclosure {submission_id}: {error}"
+            ) from error
+        if normalized is not None:
+            disclosures[submission_id] = normalized
+
+    declared_document_ids = set(manifest.document_backed_submission_ids)
+    for submission_id, row in cb_rows.items():
+        marker = row.get("_document_backed_sparse")
+        if marker is not None and marker is not True:
+            raise ReplayCaseError(
+                "document-backed sparse marker must be true when supplied"
+            )
+        if marker is True and submission_id not in declared_document_ids:
+            raise ReplayCaseError(
+                "sparse CB row requires a manifest declaration"
+            )
+
+    allowed_sparse_keys = {
+        "rcept_no",
+        "corp_code",
+        "received_at",
+        "_document_backed_sparse",
+    }
+    for submission_id in manifest.document_backed_submission_ids:
+        disclosure = disclosures.get(submission_id)
+        if disclosure is None:
+            raise ReplayCaseError(
+                f"document-backed submission is not a target disclosure: {submission_id}"
+            )
+        raw_snapshot = cb_rows.get(submission_id)
+        if raw_snapshot is None:
+            raise ReplayCaseError(
+                f"document-backed submission has no CB row: {submission_id}"
+            )
+        if raw_snapshot.get("corp_code") != disclosure.corp_code:
+            raise ReplayCaseError(
+                f"document-backed CB row corporation mismatch: {submission_id}"
+            )
+        document_path = f"documents/{submission_id}.zip"
+        if document_path not in files:
+            raise FixtureIntegrityError(
+                f"document-backed submission requires artifact: {document_path}"
+            )
+        if raw_snapshot.get("_document_backed_sparse") is True and (
+            set(raw_snapshot) - allowed_sparse_keys
+        ):
+            raise ReplayCaseError(
+                f"sparse CB row cannot contain synthesized terms: {submission_id}"
+            )
+
+    extraction_ids: dict[str, None] = {
+        submission_id: None
+        for submission_id in manifest.document_backed_submission_ids
+    }
+    for link in manifest.correction_links:
+        for submission_id in link.correction_submission_ids:
+            extraction_ids.setdefault(submission_id, None)
+    for submission_id in extraction_ids:
+        document_path = f"documents/{submission_id}.zip"
+        document = files.get(document_path)
+        if document is None:
+            raise FixtureIntegrityError(
+                f"declared extraction requires artifact: {document_path}"
+            )
+        key = document_cache_key(
+            document.data,
+            _DOCUMENT_SCHEMA_VERSION,
+            _DOCUMENT_ADAPTER_VERSION,
+        )
+        cache_path = f"ai_cache/document_ai/{key}.json"
+        if cache_path not in files:
+            raise FixtureIntegrityError(
+                f"declared extraction requires preseeded cache: {cache_path}"
+            )
+
+    for link in manifest.correction_links:
+        original = disclosures.get(link.original_submission_id)
+        if original is None or original.is_correction:
+            raise ReplayCaseError(
+                "correction link requires one non-correction original disclosure"
+            )
+        previous_key = (
+            original.receipt_date,
+            original.submission_id,
+        )
+        for correction_id in link.correction_submission_ids:
+            correction = disclosures.get(correction_id)
+            if correction is None or not correction.is_correction:
+                raise ReplayCaseError(
+                    "correction link members must be correction disclosures"
+                )
+            if correction.corp_code != original.corp_code:
+                raise ReplayCaseError(
+                    "correction link members must use one corporation"
+                )
+            current_key = (
+                correction.receipt_date,
+                correction.submission_id,
+            )
+            if current_key <= previous_key:
+                raise ReplayCaseError(
+                    "correction link members must be chronological"
+                )
+            previous_key = current_key
+
+
+def _unique_raw_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    label: str,
+) -> dict[str, Mapping[str, Any]]:
+    indexed: dict[str, Mapping[str, Any]] = {}
+    for row in rows:
+        submission_id = row.get("rcept_no")
+        if not isinstance(submission_id, str) or not submission_id:
+            raise ReplayCaseError(f"{label} row requires rcept_no")
+        if submission_id in indexed:
+            raise ReplayCaseError(
+                f"submission requires exactly one {label} row: {submission_id}"
+            )
+        indexed[submission_id] = row
+    return indexed
+
+
 def _normalize_visible_submissions(
-    payloads: RawReplayPayloads, stage: ReplayStage
+    payloads: RawReplayPayloads,
+    stage: ReplayStage,
+    manifest: ReplayManifest,
 ) -> tuple[list[DisclosureSummary], list[CBSubmissionSnapshot]]:
     visible_order = list(stage.visible_submission_ids)
     visible = set(visible_order)
@@ -722,9 +917,24 @@ def _normalize_visible_submissions(
                 raise ReplayCaseError(
                     f"visible submission is not the target filing: {submission_id}"
                 )
+            raw_snapshot = cb_rows[submission_id][0]
+            sparse_marker = raw_snapshot.get("_document_backed_sparse")
+            if sparse_marker not in {None, True}:
+                raise ReplayCaseError(
+                    "document-backed sparse marker must be true when supplied"
+                )
+            if (
+                sparse_marker is True
+                and submission_id
+                not in manifest.document_backed_submission_ids
+            ):
+                raise ReplayCaseError(
+                    "sparse CB row requires a manifest declaration"
+                )
             snapshot = build_cb_snapshot(
-                cb_rows[submission_id][0],
+                raw_snapshot,
                 disclosure,
+                document_backed_sparse=sparse_marker is True,
             )
         except NormalizationError as error:
             raise ReplayCaseError(

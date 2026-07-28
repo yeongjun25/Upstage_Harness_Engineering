@@ -1,0 +1,25 @@
+case_id: pilot_purpose_reallocation_20240326000996
+scope: pilot_8_corrections
+watchlist_path: config/watchlist.csv
+history_seed_submission_ids: []
+document_backed_submission_ids:
+  - "20231201000004"
+  - "20240124000508"
+  - "20240326000996"
+correction_links:
+  - original_submission_id: "20231201000004"
+    correction_submission_ids:
+      - "20240124000508"
+      - "20240326000996"
+stages:
+  - name: T1
+    as_of_datetime: "2024-01-24T23:59:59+09:00"
+    visible_submission_ids:
+      - "20231201000004"
+      - "20240124000508"
+  - name: T2
+    as_of_datetime: "2024-03-26T23:59:59+09:00"
+    visible_submission_ids:
+      - "20231201000004"
+      - "20240124000508"
+      - "20240326000996"

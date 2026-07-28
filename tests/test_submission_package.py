@@ -5,7 +5,9 @@ import inspect
 import json
 import shutil
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -28,6 +30,14 @@ from scripts.verify_submission import (
 
 ROOT = Path(__file__).resolve().parents[1]
 CASE_ID = "synthetic_replay_case"
+CORRECTION_REPLAY_CASE_ID = "watchlist-8-correction-replay-20260728"
+CORRECTION_REPLAY_SUBMISSION_IDS = (
+    "20260526000523",
+    "20260602000430",
+    "20260619000567",
+    "20260623000426",
+    "20260629000396",
+)
 
 
 def _copy(relative_path: str, destination_root: Path) -> None:
@@ -138,6 +148,150 @@ def _result_map(root: Path, *, allow_synthetic: bool = True) -> dict[str, object
     }
 
 
+def _golden_stage(event_id: str, correction_count: int) -> dict[str, object]:
+    return {
+        "event_id": event_id,
+        "correction_count": correction_count,
+        "signals": {"F5": "triggered" if correction_count else "not_applicable"},
+        "expected_evidence_claims": ["F5_DIFF" if correction_count else "FILING_DATE"],
+        "material_changes": (
+            [
+                {
+                    "field": "payment_date",
+                    "before": "2026-05-27",
+                    "after": "2026-06-29",
+                    "direction": "delayed",
+                    "delta_days": 33,
+                    "material": True,
+                }
+            ]
+            if correction_count
+            else []
+        ),
+        "expected_changed_dimensions": ["schedule"] if correction_count else [],
+        "expected_warnings": [],
+        "portfolio_counts": {"event_count": 1},
+    }
+
+
+def _write_golden_expectation(
+    case_root: Path,
+    *,
+    t1_event_id: str = "CB-00101044-20260526000523",
+    t2_event_id: str = "CB-00101044-20260526000523",
+    t1_correction_count: int = 0,
+    t2_correction_count: int = 4,
+    verification_status: str = "human_verified",
+) -> None:
+    case_root.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": "1.0",
+        "case_id": CORRECTION_REPLAY_CASE_ID,
+        "verification": {
+            "status": verification_status,
+            "reviewer": "reviewer@example.test",
+            "verified_at": "2026-07-28T12:00:00+09:00",
+        },
+        "stages": {
+            "T1": _golden_stage(t1_event_id, t1_correction_count),
+            "T2": _golden_stage(t2_event_id, t2_correction_count),
+        },
+    }
+    (case_root / "expected.yaml").write_text(
+        yaml.safe_dump(payload, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+
+def _inventory_manifest(
+    case_id: str,
+    *,
+    correction_t1_ids: tuple[str, ...] | None = None,
+    correction_t2_ids: tuple[str, ...] | None = None,
+) -> SimpleNamespace:
+    if case_id in verifier_module._PILOT_CASE_IDS:
+        correction_id = verifier_module._PILOT_CASE_CORRECTIONS[case_id]
+        return SimpleNamespace(
+            scope=verifier_module.AnalysisScope.PILOT,
+            stages=(
+                SimpleNamespace(
+                    name="T1",
+                    visible_submission_ids=("20200101000001",),
+                ),
+                SimpleNamespace(
+                    name="T2",
+                    visible_submission_ids=("20200101000001", correction_id),
+                ),
+            ),
+        )
+    if case_id == CORRECTION_REPLAY_CASE_ID:
+        return SimpleNamespace(
+            scope=verifier_module.AnalysisScope.WATCHLIST,
+            stages=(
+                SimpleNamespace(
+                    name="T1",
+                    visible_submission_ids=correction_t1_ids
+                    or CORRECTION_REPLAY_SUBMISSION_IDS[:1],
+                ),
+                SimpleNamespace(
+                    name="T2",
+                    visible_submission_ids=correction_t2_ids
+                    or CORRECTION_REPLAY_SUBMISSION_IDS,
+                ),
+            ),
+        )
+    raise AssertionError(f"unexpected inventory case: {case_id}")
+
+
+def _build_inventory_verifier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sources: str | None = None,
+) -> tuple[_Verifier, list[str]]:
+    pilot_path = tmp_path / "config/pilot-corrections.yaml"
+    pilot_path.parent.mkdir(parents=True)
+    pilot_path.write_text(
+        yaml.safe_dump(
+            {
+                "correction_submission_ids": list(
+                    verifier_module._PILOT_CORRECTION_IDS
+                )
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded_case_ids: list[str] = []
+
+    def load_manifest(_cases_root: Path, case_id: str) -> SimpleNamespace:
+        loaded_case_ids.append(case_id)
+        return _inventory_manifest(case_id)
+
+    monkeypatch.setattr(verifier_module, "_load_case_manifest", load_manifest)
+    monkeypatch.setattr(
+        verifier_module,
+        "_load_golden_expectation",
+        lambda _case_root, _case_id: SimpleNamespace(),
+    )
+    verifier = _Verifier(
+        tmp_path,
+        CORRECTION_REPLAY_CASE_ID,
+        allow_synthetic=False,
+    )
+    verifier.__dict__["cases_root"] = tmp_path / "replay/cases"
+    verifier.__dict__["sources_text"] = sources or " ".join(
+        (
+            *verifier_module._PILOT_CASE_IDS,
+            CORRECTION_REPLAY_CASE_ID,
+            *verifier_module._PILOT_CORRECTION_IDS,
+            *CORRECTION_REPLAY_SUBMISSION_IDS,
+            "20200101000001",
+        )
+    )
+    return verifier, loaded_case_ids
+
+
 def test_check_order_is_the_frozen_submission_contract() -> None:
     assert CHECKS == (
         "exactly_eight_active_companies",
@@ -178,7 +332,15 @@ def test_controlled_synthetic_package_passes_every_machine_check(
     ]
 
 
-def test_current_repository_accepts_watchlist_but_fails_closed_without_fixtures() -> None:
+def test_current_repository_passes_approved_pilot_golden_checks() -> None:
+    case_root = (
+        ROOT
+        / "replay/cases"
+        / "pilot_payment_delay_20230922000345"
+    )
+    if not (case_root / "expected.yaml").is_file():
+        pytest.skip("approved real pilot fixture is local and gitignored")
+
     results = {
         result.name: result
         for result in verify_submission(
@@ -189,13 +351,311 @@ def test_current_repository_accepts_watchlist_but_fails_closed_without_fixtures(
 
     assert results["exactly_eight_active_companies"].passed
     assert results["unique_eight_digit_corp_codes"].passed
-    assert not results["fixture_checksums_and_real_submission_ids"].passed
-    assert "PENDING" in results["fixture_checksums_and_real_submission_ids"].detail
-    assert not results["six_output_schemas"].passed
-    assert not results["triggered_evidence_coverage_100_pct"].passed
-    assert not results["report_numeric_traceability_100_pct"].passed
-    assert not results["rerun_duplicate_rate_0_pct"].passed
-    assert not results["pilot_watchlist_scope_mix_0"].passed
+    assert results["fixture_checksums_and_real_submission_ids"].passed
+    assert results["six_output_schemas"].passed
+    assert results["triggered_evidence_coverage_100_pct"].passed
+    assert results["report_numeric_traceability_100_pct"].passed
+    assert results["rerun_duplicate_rate_0_pct"].passed
+    assert results["pilot_watchlist_scope_mix_0"].passed
+
+
+def test_golden_inventory_recognizes_exact_real_case_set() -> None:
+    assert verifier_module._APPROVED_REAL_GOLDEN_CASE_IDS == frozenset(
+        {
+            *verifier_module._PILOT_CASE_IDS,
+            CORRECTION_REPLAY_CASE_ID,
+        }
+    )
+
+
+def test_correction_case_is_admitted_by_real_source_and_expectation_gate() -> None:
+    verifier = _Verifier(
+        ROOT,
+        CORRECTION_REPLAY_CASE_ID,
+        allow_synthetic=False,
+    )
+    verifier.__dict__["expected_mapping"] = {
+        "verification": {"status": "human_verified"}
+    }
+    verifier.__dict__["sources_text"] = " ".join(
+        (
+            "OpenDART license collected_at",
+            CORRECTION_REPLAY_CASE_ID,
+            *CORRECTION_REPLAY_SUBMISSION_IDS,
+        )
+    )
+    verifier.__dict__["watchlist"] = (
+        SimpleNamespace(corp_name="에이프로젠바이오로직스", note="실제 정정 체인"),
+    )
+    verifier.__dict__["bundles"] = (
+        SimpleNamespace(
+            disclosures=(
+                SimpleNamespace(corp_name="에이프로젠바이오로직스"),
+            )
+        ),
+    )
+    verifier.__dict__["golden_expectation"] = SimpleNamespace(
+        stages={"T1": object(), "T2": object()},
+        verification=SimpleNamespace(
+            reviewer="reviewer@example.test",
+            verified_at=datetime.fromisoformat("2026-07-28T12:00:00+09:00"),
+        ),
+    )
+
+    verifier._validate_source_and_expectation_gate(
+        set(CORRECTION_REPLAY_SUBMISSION_IDS)
+    )
+
+
+def test_correction_golden_fails_closed_without_human_verification(
+    tmp_path: Path,
+) -> None:
+    case_root = tmp_path / CORRECTION_REPLAY_CASE_ID
+    _write_golden_expectation(
+        case_root,
+        verification_status="test_only",
+    )
+
+    with pytest.raises(
+        SubmissionVerificationError,
+        match="golden expectation is invalid",
+    ):
+        verifier_module._load_golden_expectation(
+            case_root,
+            CORRECTION_REPLAY_CASE_ID,
+        )
+
+
+@pytest.mark.parametrize(
+    (
+        "t1_event_id",
+        "t2_event_id",
+        "t1_correction_count",
+        "t2_correction_count",
+    ),
+    (
+        ("CB-original", "CB-split", 0, 4),
+        ("CB-original", "CB-original", 1, 4),
+        ("CB-original", "CB-original", 0, 3),
+    ),
+)
+def test_correction_golden_requires_one_event_and_zero_to_four_corrections(
+    tmp_path: Path,
+    t1_event_id: str,
+    t2_event_id: str,
+    t1_correction_count: int,
+    t2_correction_count: int,
+) -> None:
+    case_root = tmp_path / CORRECTION_REPLAY_CASE_ID
+    _write_golden_expectation(
+        case_root,
+        t1_event_id=t1_event_id,
+        t2_event_id=t2_event_id,
+        t1_correction_count=t1_correction_count,
+        t2_correction_count=t2_correction_count,
+    )
+
+    with pytest.raises(SubmissionVerificationError, match="golden expectation"):
+        verifier_module._load_golden_expectation(
+            case_root,
+            CORRECTION_REPLAY_CASE_ID,
+        )
+
+
+def test_golden_inventory_requires_every_correction_source_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = " ".join(
+        (
+            *verifier_module._PILOT_CASE_IDS,
+            CORRECTION_REPLAY_CASE_ID,
+            *verifier_module._PILOT_CORRECTION_IDS,
+            *CORRECTION_REPLAY_SUBMISSION_IDS[:-1],
+            "20200101000001",
+            "20200102000002",
+        )
+    )
+    verifier, _ = _build_inventory_verifier(
+        tmp_path,
+        monkeypatch,
+        sources=sources,
+    )
+
+    with pytest.raises(
+        SubmissionVerificationError,
+        match="source/license record is incomplete",
+    ):
+        verifier._validate_real_scope_inventory()
+
+
+def test_golden_inventory_loads_existing_and_correction_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    verifier, loaded_case_ids = _build_inventory_verifier(tmp_path, monkeypatch)
+
+    verifier._validate_real_scope_inventory()
+
+    assert set(loaded_case_ids) == {
+        *verifier_module._PILOT_CASE_IDS,
+        CORRECTION_REPLAY_CASE_ID,
+    }
+
+
+def test_golden_output_treats_t1_diffs_as_prior_baseline_history() -> None:
+    event_id = "CB-prior-correction"
+    scope = verifier_module.AnalysisScope.PILOT
+    t1_stage = SimpleNamespace(
+        event_id=event_id,
+        correction_count=1,
+        signals={},
+        expected_evidence_claims=("F5_DIFF",),
+        material_changes=(),
+        expected_changed_dimensions=(
+            verifier_module.ChangeDimension.SCHEDULE,
+        ),
+        expected_warnings=(),
+        portfolio_counts={"event_count": 1},
+    )
+    t2_stage = SimpleNamespace(
+        event_id=event_id,
+        correction_count=2,
+        signals={},
+        expected_evidence_claims=(),
+        material_changes=(),
+        expected_changed_dimensions=(),
+        expected_warnings=(),
+        portfolio_counts={"event_count": 1},
+    )
+
+    def capture(
+        correction_count: int,
+        evidence: tuple[SimpleNamespace, ...],
+        dimensions: tuple[verifier_module.ChangeDimension, ...],
+    ) -> SimpleNamespace:
+        metrics = [
+            SimpleNamespace(
+                dimension=dimension,
+                count=1,
+                metric_code="change_event_count",
+            )
+            for dimension in dimensions
+        ]
+        metrics.append(
+            SimpleNamespace(
+                dimension=None,
+                count=1,
+                metric_code="event_count",
+            )
+        )
+        return SimpleNamespace(
+            reporting_bundle=SimpleNamespace(
+                results=(
+                    SimpleNamespace(
+                        event_id=event_id,
+                        correction_count=correction_count,
+                        signals=(),
+                        warning_codes=(),
+                        scope=scope,
+                    ),
+                ),
+                evidence=evidence,
+                portfolio_analyses=(
+                    SimpleNamespace(scope=scope, metrics=tuple(metrics)),
+                ),
+            )
+        )
+
+    verifier = _Verifier.__new__(_Verifier)
+    verifier.__dict__["golden_expectation"] = SimpleNamespace(
+        stages={"T1": t1_stage, "T2": t2_stage}
+    )
+    t1 = capture(
+        1,
+        (
+            SimpleNamespace(
+                event_id=event_id,
+                claim_code="F5_DIFF",
+                field_or_account="historical_payment_date",
+            ),
+        ),
+        (verifier_module.ChangeDimension.SCHEDULE,),
+    )
+    t2 = capture(2, (), ())
+
+    verifier._validate_golden_outputs((t1, t2))
+
+
+def test_golden_change_resolves_nested_values_from_parent_evidence() -> None:
+    event_id = "CB-counterparty"
+    field = "counterparty_metadata.max_shareholder_name"
+    capture = SimpleNamespace(
+        reporting_bundle=SimpleNamespace(
+            evidence=(
+                SimpleNamespace(
+                    event_id=event_id,
+                    claim_code="F5_BEFORE:counterparty_metadata",
+                    field_or_account="counterparty_metadata",
+                    normalized_value={"max_shareholder_name": "조은희"},
+                    result=None,
+                ),
+                SimpleNamespace(
+                    event_id=event_id,
+                    claim_code="F5_AFTER:counterparty_metadata",
+                    field_or_account="counterparty_metadata",
+                    normalized_value={
+                        "max_shareholder_name": "엑셀시아캔디엑스사모투자합자회사"
+                    },
+                    result=None,
+                ),
+                SimpleNamespace(
+                    event_id=event_id,
+                    claim_code="F5_DIFF",
+                    field_or_account=field,
+                    normalized_value=None,
+                    result={"changed": True, "material": False},
+                ),
+            )
+        )
+    )
+    expected = verifier_module._GoldenChange(
+        field=field,
+        before="조은희",
+        after="엑셀시아캔디엑스사모투자합자회사",
+        direction="changed",
+        material=False,
+    )
+
+    verifier_module._validate_golden_change(
+        capture,
+        event_id,
+        expected,
+        stage_name="T2",
+    )
+
+
+def test_golden_inventory_rejects_inexact_correction_visibility(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    verifier, _ = _build_inventory_verifier(tmp_path, monkeypatch)
+
+    def load_manifest(_cases_root: Path, case_id: str) -> SimpleNamespace:
+        if case_id == CORRECTION_REPLAY_CASE_ID:
+            return _inventory_manifest(
+                case_id,
+                correction_t2_ids=CORRECTION_REPLAY_SUBMISSION_IDS[:-1],
+            )
+        return _inventory_manifest(case_id)
+
+    monkeypatch.setattr(verifier_module, "_load_case_manifest", load_manifest)
+
+    with pytest.raises(
+        SubmissionVerificationError,
+        match="correction Replay case",
+    ):
+        verifier._validate_real_scope_inventory()
 
 
 def test_unsafe_case_id_fails_without_resolving_outside_project(
@@ -636,6 +1096,57 @@ def test_acceptance_rejects_a_correction_split_into_a_second_event(
 
     with pytest.raises(SubmissionVerificationError, match="same event_id"):
         _validate_correction_event_continuity(split_acceptance)
+
+
+def test_correction_continuity_accepts_four_new_versions_in_one_stage() -> None:
+    event_id = "CB-00101044-20260526-20"
+    visible_ids = CORRECTION_REPLAY_SUBMISSION_IDS
+
+    def capture(
+        stage_ids: tuple[str, ...],
+        latest_submission_id: str,
+        correction_count: int,
+    ) -> SimpleNamespace:
+        result = SimpleNamespace(
+            event_id=event_id,
+            latest_submission_id=latest_submission_id,
+            correction_count=correction_count,
+        )
+        return SimpleNamespace(
+            reporting_bundle=SimpleNamespace(results=(result,)),
+            replay_bundle=SimpleNamespace(
+                stage=SimpleNamespace(visible_submission_ids=stage_ids)
+            ),
+        )
+
+    def registry(
+        submission_ids: tuple[str, ...],
+        correction_count: int,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            events=(
+                SimpleNamespace(
+                    event_id=event_id,
+                    submission_ids=submission_ids,
+                    correction_count=correction_count,
+                ),
+            )
+        )
+
+    acceptance = SimpleNamespace(
+        runs=(
+            capture(visible_ids[:1], visible_ids[0], 0),
+            capture(visible_ids, visible_ids[-1], 4),
+            capture(visible_ids, visible_ids[-1], 4),
+        ),
+        registries=(
+            registry(visible_ids[:1], 0),
+            registry(visible_ids, 4),
+            registry(visible_ids, 4),
+        ),
+    )
+
+    _validate_correction_event_continuity(acceptance)
 
 
 def test_run_agent_parser_used_by_documented_commands_remains_replay_only() -> None:

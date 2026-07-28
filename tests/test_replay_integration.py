@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
-from signaldart.ai_cache import canonical_json_bytes, payload_sha256
+from signaldart.ai_cache import (
+    ValidatedJsonCache,
+    canonical_json_bytes,
+    payload_sha256,
+)
 from signaldart.document_ai import document_cache_key
 from signaldart.replay_loader import load_replay_case
 from signaldart.reporting import write_outputs
@@ -45,7 +51,7 @@ class NetworkForbiddenDocumentExtractor:
 
 
 class NetworkForbiddenSolarGenerator:
-    adapter_version = "harness-solar-open-2-v1"
+    adapter_version = "harness-solar-pro3-v1"
     network_capable = False
 
     def generate(self, request: Any) -> Any:
@@ -210,7 +216,7 @@ DOCUMENT_SEED_BYTES = canonical_json_bytes(
     {
         "cache_key": DOCUMENT_CACHE_KEY,
         "schema_version": "1.0",
-        "adapter_version": "upstage-document-parse-v1",
+        "adapter_version": "upstage-document-parse-v2",
         "payload_sha256": payload_sha256(DOCUMENT_PAYLOAD),
         "validated_at": "2026-07-28T00:00:00+00:00",
         "payload": DOCUMENT_PAYLOAD,
@@ -372,3 +378,71 @@ def test_preseeded_ai_cache_is_copied_from_retained_bytes_to_writable_state(
     assert second.events_processed == 1
     assert writable_seed.read_bytes() == DOCUMENT_SEED_BYTES
     assert _tree_hash(CASE_SOURCE) == fixture_before
+
+
+def test_preseeded_ai_cache_uses_shortened_runtime_case_segment(
+    tmp_path: Path,
+) -> None:
+    case_id = "pilot_amount_dual_threshold_20221206000200"
+    legacy_relative = (
+        Path("state/cache/replay/cases")
+        / case_id
+        / "ai_cache/document_ai"
+        / f"{DOCUMENT_CACHE_KEY}.json"
+    )
+    desired_legacy_length = 262
+    padding_length = (
+        desired_legacy_length
+        - len(os.fspath(tmp_path))
+        - len(os.fspath(legacy_relative))
+        - 2
+    )
+    if padding_length < 1:
+        pytest.skip("pytest temporary root is too long for this boundary test")
+    harness_root = tmp_path / ("x" * padding_length)
+
+    def long_case_loader(
+        cases_root: Path,
+        requested_case_id: str,
+        stage: str,
+    ) -> ReplayBundle:
+        assert requested_case_id == case_id
+        bundle = _loader_with_document_and_seed(
+            cases_root,
+            "replay_loader_case",
+            stage,
+        )
+        manifest = bundle.manifest.model_copy(
+            update={"case_id": requested_case_id}
+        )
+        return ReplayBundle.model_validate(
+            bundle.model_copy(
+                update={
+                    "case_id": requested_case_id,
+                    "manifest": manifest,
+                }
+            ).model_dump(mode="python")
+        )
+
+    harness = make_harness(
+        harness_root,
+        replay_loader=long_case_loader,
+    )
+    run_replay(
+        ReplayRunRequest(
+            config_path=str(harness.config_path),
+            case_id=case_id,
+            stage="T1",
+            reset_state=True,
+        ),
+        harness.dependencies,
+    )
+
+    cache_root = harness_root / "state" / "cache"
+    shortened_seed = ValidatedJsonCache(cache_root).cache_path(
+        case_id,
+        "document_ai",
+        DOCUMENT_CACHE_KEY,
+    )
+    assert case_id not in shortened_seed.parts
+    assert shortened_seed.read_bytes() == DOCUMENT_SEED_BYTES

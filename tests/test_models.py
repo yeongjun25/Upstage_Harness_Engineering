@@ -25,6 +25,8 @@ from signaldart.schemas import (
     DimensionFlags,
     DisclosureSummary,
     DocumentExtraction,
+    DocumentOriginalReference,
+    DocumentSnapshotField,
     EvidenceDraft,
     EvidenceRecord,
     EvaluationStatus,
@@ -1823,6 +1825,68 @@ def test_confidence_levels_and_portfolio_fields_serialize() -> None:
     assert payload["compound_change_event_count"] == 1
     assert payload["metrics"][0]["dimension"] == "amount"
     assert payload["metrics"][0]["notes"] == "note"
+
+
+def test_document_snapshot_field_requires_a_locator() -> None:
+    with pytest.raises(ValidationError, match="page or section"):
+        DocumentSnapshotField(
+            field="bond_round",
+            value="20",
+            evidence_text="회차 20",
+            source_page=None,
+            source_section=None,
+        )
+
+
+def test_original_reference_requires_nonblank_evidence_and_locator() -> None:
+    reference = DocumentOriginalReference(
+        first_submission_date=date(2026, 5, 26),
+        evidence_text="최초제출일 2026년 05월 26일",
+        source_page=None,
+        source_section="정정신고 2번",
+    )
+    assert reference.first_submission_date == date(2026, 5, 26)
+
+    for mutation in ("blank_evidence", "no_locator"):
+        payload = reference.model_dump()
+        if mutation == "blank_evidence":
+            payload["evidence_text"] = " "
+        else:
+            payload["source_page"] = None
+            payload["source_section"] = None
+        with pytest.raises(ValidationError):
+            DocumentOriginalReference.model_validate(payload)
+
+
+def test_document_extraction_rejects_invalid_or_duplicate_snapshot_fields() -> None:
+    field = DocumentSnapshotField(
+        field="bond_round",
+        value="20",
+        evidence_text="회차 20",
+        source_page=0,
+        source_section=None,
+    )
+    with pytest.raises(ValidationError, match="unique"):
+        DocumentExtraction(
+            submission_id="20260526000523",
+            snapshot_fields=(field, field),
+        )
+    with pytest.raises(ValidationError, match="canonical"):
+        DocumentSnapshotField(
+            field="not_supported",
+            value="20",
+            evidence_text="unsupported",
+            source_page=0,
+            source_section=None,
+        )
+    with pytest.raises(ValidationError):
+        DocumentSnapshotField(
+            field="bond_round",
+            value=None,
+            evidence_text="회차",
+            source_page=0,
+            source_section=None,
+        )
 
 
 def test_valid_json_handoff_fixture_validates() -> None:

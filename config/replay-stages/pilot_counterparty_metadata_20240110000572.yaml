@@ -1,0 +1,25 @@
+case_id: pilot_counterparty_metadata_20240110000572
+scope: pilot_8_corrections
+watchlist_path: config/watchlist.csv
+history_seed_submission_ids: []
+document_backed_submission_ids:
+  - "20230926000620"
+  - "20240104000388"
+  - "20240110000572"
+correction_links:
+  - original_submission_id: "20230926000620"
+    correction_submission_ids:
+      - "20240104000388"
+      - "20240110000572"
+stages:
+  - name: T1
+    as_of_datetime: "2024-01-04T23:59:59+09:00"
+    visible_submission_ids:
+      - "20230926000620"
+      - "20240104000388"
+  - name: T2
+    as_of_datetime: "2024-01-10T23:59:59+09:00"
+    visible_submission_ids:
+      - "20230926000620"
+      - "20240104000388"
+      - "20240110000572"

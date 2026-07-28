@@ -60,14 +60,24 @@ class ValidatedJsonCache:
         if not _SHA256.fullmatch(cache_key):
             raise ValueError("cache_key must be a lowercase SHA-256 hex digest")
         cases_root = (self.root / "replay" / "cases").resolve()
-        case_root = (cases_root / case_id).resolve()
-        if case_root.parent != cases_root:
-            raise ValueError("case_id resolves outside the Replay cases root")
+        case_segment = case_id
+        case_root = (cases_root / case_segment).resolve()
         namespaces_root = (case_root / "ai_cache").resolve()
         namespace_root = (namespaces_root / namespace).resolve()
+        path = (namespace_root / f"{cache_key}.json").resolve()
+        if len(os.fspath(path)) >= 260:
+            case_segment = (
+                "h-"
+                + hashlib.sha256(case_id.encode("utf-8")).hexdigest()[:32]
+            )
+            case_root = (cases_root / case_segment).resolve()
+            namespaces_root = (case_root / "ai_cache").resolve()
+            namespace_root = (namespaces_root / namespace).resolve()
+            path = (namespace_root / f"{cache_key}.json").resolve()
+        if case_root.parent != cases_root:
+            raise ValueError("case_id resolves outside the Replay cases root")
         if namespace_root.parent != namespaces_root:
             raise ValueError("namespace resolves outside the case cache root")
-        path = (namespace_root / f"{cache_key}.json").resolve()
         if path.parent != namespace_root:
             raise ValueError("cache key resolves outside its namespace")
         return path
@@ -151,7 +161,11 @@ class ValidatedJsonCache:
             "payload": serialized,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{cache_key}.", suffix=".tmp", dir=path.parent)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".cache-",
+            suffix=".tmp",
+            dir=path.parent,
+        )
         try:
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(canonical_json_bytes(record))

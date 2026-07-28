@@ -1,0 +1,21 @@
+case_id: pilot_option_chain_20221205000341
+scope: pilot_8_corrections
+watchlist_path: config/watchlist.csv
+history_seed_submission_ids: []
+document_backed_submission_ids:
+  - "20221006000595"
+  - "20221205000341"
+correction_links:
+  - original_submission_id: "20221006000595"
+    correction_submission_ids:
+      - "20221205000341"
+stages:
+  - name: T1
+    as_of_datetime: "2022-10-06T23:59:59+09:00"
+    visible_submission_ids:
+      - "20221006000595"
+  - name: T2
+    as_of_datetime: "2022-12-05T23:59:59+09:00"
+    visible_submission_ids:
+      - "20221006000595"
+      - "20221205000341"

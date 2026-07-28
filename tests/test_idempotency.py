@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import shutil
 import threading
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +13,7 @@ import yaml
 
 import signaldart.runner as runner_module
 from signaldart.config import ConfigError
+from signaldart.disclosure_pipeline import build_cb_snapshot
 from signaldart.output_contracts import (
     OutputValidationError,
     validate_reporting_bundle,
@@ -32,9 +33,13 @@ from signaldart.schemas import (
     DocumentChangedField,
     DocumentExtraction,
     DocumentExtractionResult,
+    DocumentOriginalReference,
+    DocumentSnapshotField,
     ManifestFile,
     ReplayBundle,
+    ReplayCorrectionLink,
     ReplayRuntimeArtifact,
+    ReplayStage,
     WarningCode,
 )
 from signaldart.state_store import ReplayStateStore, StateCommitError
@@ -46,6 +51,342 @@ from tests.test_replay_integration import (
     make_harness,
     request,
 )
+
+
+_CHAIN_IDS = (
+    "20260526000523",
+    "20260602000430",
+    "20260619000567",
+    "20260623000426",
+    "20260629000396",
+)
+
+
+def _document_backed_chain_loader(
+    cases_root: Path,
+    case_id: str,
+    stage: str,
+) -> ReplayBundle:
+    base = load_replay_case(cases_root, case_id, "T2")
+    original_template = base.disclosures[0]
+    correction_template = base.disclosures[-1]
+    disclosures = []
+    snapshots = []
+    for index, submission_id in enumerate(_CHAIN_IDS):
+        receipt_date = date.fromisoformat(
+            f"{submission_id[:4]}-{submission_id[4:6]}-{submission_id[6:8]}"
+        )
+        disclosure = (
+            original_template
+            if index == 0
+            else correction_template
+        ).model_copy(
+            update={
+                "submission_id": submission_id,
+                "receipt_date": receipt_date,
+                "raw_report_name": (
+                    "주요사항보고서(전환사채권발행결정)"
+                    if index == 0
+                    else "[기재정정]주요사항보고서"
+                    "(전환사채권발행결정)"
+                ),
+                "is_correction": index != 0,
+                "correction_kind": (
+                    CorrectionKind.NONE
+                    if index == 0
+                    else CorrectionKind.CONTENT
+                ),
+            }
+        )
+        disclosures.append(disclosure)
+        row: dict[str, object] = {
+            "rcept_no": submission_id,
+            "corp_code": disclosure.corp_code,
+        }
+        sparse = index < len(_CHAIN_IDS) - 1
+        if not sparse:
+            row.update(
+                {
+                    "bd_tm": "20",
+                    "bd_knd": "무기명식 무보증 사모 전환사채",
+                    "bddd": "20260526",
+                    "bd_fta": "10000000000",
+                }
+            )
+        snapshots.append(
+            build_cb_snapshot(
+                row,
+                disclosure,
+                document_backed_sparse=sparse,
+            )
+        )
+
+    stages = (
+        ReplayStage(
+            name="T1",
+            as_of_datetime=datetime.fromisoformat(
+                "2026-05-26T23:59:59+09:00"
+            ),
+            visible_submission_ids=(_CHAIN_IDS[0],),
+        ),
+        ReplayStage(
+            name="T2",
+            as_of_datetime=datetime.fromisoformat(
+                "2026-06-29T23:59:59+09:00"
+            ),
+            visible_submission_ids=_CHAIN_IDS,
+        ),
+    )
+    selected_stage = next(item for item in stages if item.name == stage)
+    visible = set(selected_stage.visible_submission_ids)
+    document_artifacts = tuple(
+        ReplayRuntimeArtifact(
+            relative_path=f"documents/{submission_id}.zip",
+            sha256=hashlib.sha256(
+                b"document-" + submission_id.encode()
+            ).hexdigest(),
+            data=b"document-" + submission_id.encode(),
+            role="document",
+        )
+        for submission_id in _CHAIN_IDS
+    )
+    manifest = base.manifest.model_copy(
+        update={
+            "document_backed_submission_ids": _CHAIN_IDS[:-1],
+            "correction_links": (
+                ReplayCorrectionLink(
+                    original_submission_id=_CHAIN_IDS[0],
+                    correction_submission_ids=_CHAIN_IDS[1:],
+                ),
+            ),
+            "stages": stages,
+            "files": (
+                *base.manifest.files,
+                *(
+                    ManifestFile(
+                        path=artifact.relative_path,
+                        sha256=artifact.sha256,
+                    )
+                    for artifact in document_artifacts
+                ),
+            ),
+        }
+    )
+    return ReplayBundle.model_validate(
+        base.model_copy(
+            update={
+                "manifest": manifest,
+                "stage": selected_stage,
+                "disclosures": tuple(
+                    item
+                    for item in disclosures
+                    if item.submission_id in visible
+                ),
+                "cb_records": tuple(
+                    item
+                    for item in snapshots
+                    if item.submission_id in visible
+                ),
+                "financial_candidates": tuple(
+                    item
+                    for item in base.financial_candidates
+                    if item.receipt_date <= selected_stage.as_of_datetime.date()
+                ),
+                "history_events": (),
+                "runtime_artifacts": (
+                    *base.runtime_artifacts,
+                    *document_artifacts,
+                ),
+            }
+        ).model_dump(mode="python")
+    )
+
+
+class _ChainDocumentExtractor:
+    adapter_version = "upstage-document-parse-v2"
+    network_capable = False
+
+    def __init__(
+        self,
+        *,
+        unavailable: bool = False,
+        fail_submission_id: str | None = None,
+        reference_date: date | None = None,
+    ) -> None:
+        self.calls: list[str] = []
+        self.unavailable = unavailable
+        self.fail_submission_id = fail_submission_id
+        self.reference_date = reference_date
+
+    def extract(self, request):
+        self.calls.append(request.submission_id)
+        if self.unavailable or (
+            request.submission_id == self.fail_submission_id
+        ):
+            return {"submission_id": "wrong"}
+        reference = None
+        if request.submission_id != _CHAIN_IDS[0]:
+            reference = DocumentOriginalReference(
+                first_submission_date=(
+                    self.reference_date or date(2026, 5, 26)
+                ),
+                evidence_text="최초제출일 2026-05-26",
+                source_page=None,
+                source_section="정정신고 2번",
+            )
+        return DocumentExtraction(
+            submission_id=request.submission_id,
+            snapshot_fields=(
+                DocumentSnapshotField(
+                    field="bond_round",
+                    value="20",
+                    evidence_text="회차 20",
+                    source_page=None,
+                    source_section="본문",
+                ),
+                DocumentSnapshotField(
+                    field="board_decision_date",
+                    value=date(2026, 5, 26),
+                    evidence_text="이사회결의일 2026-05-26",
+                    source_page=None,
+                    source_section="본문",
+                ),
+            ),
+            original_reference=reference,
+        )
+
+
+def test_document_backed_chain_enriches_before_matching_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    extractor = _ChainDocumentExtractor()
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_document_backed_chain_loader,
+        document_extractor=extractor,
+        document_mode="fake",
+    )
+
+    t1 = run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+    t2 = run_replay(
+        request(harness, "T2"),
+        harness.dependencies,
+    )
+    rerun = run_replay(
+        request(harness, "T2"),
+        harness.dependencies,
+    )
+
+    assert t1.new_submissions_found == 1
+    assert t2.new_submissions_found == 4
+    assert rerun.new_submissions_found == 0
+    state, registry = harness.state_store.load("replay_loader_case")
+    assert state.processed_submission_ids == list(_CHAIN_IDS)
+    assert len(registry.events) == 1
+    assert registry.events[0].event_id == "CB-00126380-20260526-20"
+    assert registry.events[0].correction_count == 4
+    assert extractor.calls == list(_CHAIN_IDS)
+
+
+def test_document_backed_chain_accepts_one_day_publication_lag(
+    tmp_path: Path,
+) -> None:
+    extractor = _ChainDocumentExtractor(
+        reference_date=date(2026, 5, 25)
+    )
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_document_backed_chain_loader,
+        document_extractor=extractor,
+        document_mode="fake",
+    )
+
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+    t2 = run_replay(
+        request(harness, "T2"),
+        harness.dependencies,
+    )
+
+    assert t2.failures == []
+    _, registry = harness.state_store.load("replay_loader_case")
+    assert registry.events[0].correction_count == 4
+
+
+def test_document_backed_original_unavailable_is_partial_without_event(
+    tmp_path: Path,
+) -> None:
+    extractor = _ChainDocumentExtractor(unavailable=True)
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_document_backed_chain_loader,
+        document_extractor=extractor,
+        document_mode="fake",
+    )
+
+    run_log = run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    assert run_log.run_status.value == "partial_success"
+    assert run_log.failures[0].pipeline_step == "submission_processing"
+    assert WarningCode.DOCUMENT_EXTRACTION_UNAVAILABLE in run_log.warnings
+    assert sorted(
+        path.name for path in Path(run_log.output_path).iterdir()
+    ) == [
+        "analysis_findings.md",
+        "daily_review.md",
+        "evidence.csv",
+        "portfolio_summary.csv",
+        "run_log.json",
+        "signals.csv",
+    ]
+    state, registry = harness.state_store.load("replay_loader_case")
+    assert state.processed_submission_ids == []
+    assert registry.events == []
+
+
+def test_document_backed_chain_defers_later_links_after_first_failure(
+    tmp_path: Path,
+) -> None:
+    extractor = _ChainDocumentExtractor(
+        fail_submission_id=_CHAIN_IDS[1]
+    )
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_document_backed_chain_loader,
+        document_extractor=extractor,
+        document_mode="fake",
+    )
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+
+    t2 = run_replay(
+        request(harness, "T2"),
+        harness.dependencies,
+    )
+
+    failures = {
+        failure.submission_id: failure.pipeline_step
+        for failure in t2.failures
+    }
+    assert failures[_CHAIN_IDS[1]] == "submission_processing"
+    assert all(
+        failures[submission_id] == "dependency_resolution"
+        for submission_id in _CHAIN_IDS[2:]
+    )
+    state, registry = harness.state_store.load("replay_loader_case")
+    assert state.processed_submission_ids == [_CHAIN_IDS[0]]
+    assert registry.events[0].correction_count == 0
+    assert extractor.calls == [_CHAIN_IDS[0], _CHAIN_IDS[1]]
 
 
 def _loader_with_two_distinct_events(

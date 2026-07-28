@@ -51,6 +51,7 @@ CORRECTION_PREFIXES: dict[str, CorrectionKind] = {
     "정정": CorrectionKind.CORRECTION,
     "철회": CorrectionKind.WITHDRAWAL,
 }
+NON_CORRECTION_PREFIXES = frozenset({"첨부추가"})
 
 _REPORT_PREFIX = re.compile(r"^\[([^\]]+)\]")
 _DATE_WITH_SEPARATORS = re.compile(r"^(\d{4})\D+(\d{1,2})\D+(\d{1,2})\D*$")
@@ -83,8 +84,15 @@ def normalize_report_name(raw_name: str) -> NormalizedReportName | None:
     correction_kind = CorrectionKind.NONE
     prefix = _REPORT_PREFIX.match(name)
     if prefix is not None:
-        correction_kind = CORRECTION_PREFIXES.get(prefix.group(1), CorrectionKind.NONE)
-        if correction_kind is CorrectionKind.NONE:
+        prefix_name = prefix.group(1)
+        correction_kind = CORRECTION_PREFIXES.get(
+            prefix_name,
+            CorrectionKind.NONE,
+        )
+        if (
+            correction_kind is CorrectionKind.NONE
+            and prefix_name not in NON_CORRECTION_PREFIXES
+        ):
             return None
         name = name[prefix.end() :].strip()
     compact_name = re.sub(r"\s+", "", name)
@@ -193,7 +201,10 @@ def build_disclosure_summary(raw: Mapping[str, object]) -> DisclosureSummary | N
 
 
 def build_cb_snapshot(
-    row: Mapping[str, object], submission: DisclosureSummary
+    row: Mapping[str, object],
+    submission: DisclosureSummary,
+    *,
+    document_backed_sparse: bool = False,
 ) -> CBSubmissionSnapshot:
     """Build a D2 snapshot from exactly one same-version structured CB row."""
     raw_submission_id = _required_text(row, "rcept_no")
@@ -240,6 +251,8 @@ def build_cb_snapshot(
     board_decision_date = mapped("bddd", "board_decision_date", parse_date)
 
     warnings: list[WarningCode] = []
+    if document_backed_sparse:
+        warnings.append(WarningCode.DOCUMENT_BACKED_SPARSE_INPUT)
     if (
         amount_krw is not None
         and all(presence[path] for path in _PURPOSE_RAW_TO_PATH.values())

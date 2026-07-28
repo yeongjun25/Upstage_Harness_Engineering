@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import ValidationError, model_validator
 
+from .ai_cache import ValidatedJsonCache
 from .disclosure_pipeline import (
     NormalizationError,
     build_cb_snapshot,
@@ -25,14 +26,18 @@ from .event_registry import (
     match_or_create_event,
     replace_event,
 )
+from .document_ai import _document_schema, document_cache_key
 from .replay_loader import load_replay_case
+from .reporting import _promote_noreplace
 from .schemas import (
     AnalysisScope,
     CorpCode,
+    DocumentExtraction,
     EventRegistry,
     FinancialStatementDivision,
     ManifestFile,
     ReplayManifest,
+    ReplayCorrectionLink,
     ReplayStage,
     ReportCode,
     StrictModel,
@@ -55,6 +60,8 @@ _CREDENTIAL_KEYS = (
     b'"apikey"',
     b'"authorization"',
 )
+_DOCUMENT_SCHEMA_VERSION = "1.0"
+_DOCUMENT_ADAPTER_VERSION = "upstage-document-parse-v2"
 
 
 class HandoffError(ValueError):
@@ -151,6 +158,8 @@ class HandoffStagePlan(StrictModel):
     scope: AnalysisScope
     watchlist_path: str
     history_seed_submission_ids: tuple[SubmissionId, ...] = ()
+    document_backed_submission_ids: tuple[SubmissionId, ...] = ()
+    correction_links: tuple[ReplayCorrectionLink, ...] = ()
     stages: tuple[ReplayStage, ...]
 
     @model_validator(mode="after")
@@ -180,6 +189,15 @@ class HandoffStagePlan(StrictModel):
         }
         if visible.intersection(self.history_seed_submission_ids):
             raise ValueError("history seed and visible submission IDs must be disjoint")
+        ReplayManifest(
+            case_id=self.case_id,
+            timezone="Asia/Seoul",
+            scope=self.scope,
+            watchlist_path=self.watchlist_path,
+            document_backed_submission_ids=self.document_backed_submission_ids,
+            correction_links=self.correction_links,
+            stages=self.stages,
+        )
         return self
 
 
@@ -326,9 +344,11 @@ def build_replay_case(
     stage_plan: HandoffStagePlan,
     watchlist: Sequence[WatchlistEntry],
     output_root: Path,
+    *,
+    preseeded_document_cache_root: Path | None = None,
 ) -> Path:
     """Build, round-trip validate, and atomically promote one Replay case."""
-    _validate_watchlist_scope(bundle, watchlist)
+    _validate_watchlist_scope(bundle, watchlist, stage_plan.scope)
     disclosure_rows = _consolidated_rows(bundle, "disclosure_page")
     disclosure_rows = [
         row
@@ -347,7 +367,20 @@ def build_replay_case(
         for stage in stage_plan.stages
         for submission_id in stage.visible_submission_ids
     )
-    _require_submission_closure(required_ids, disclosures_by_id, cb_by_id)
+    document_ids = {
+        submission_id
+        for source in bundle.files
+        if source.spec.role == "document"
+        for submission_id in source.spec.submission_ids
+    }
+    sparse_rows = _require_submission_closure(
+        required_ids,
+        disclosures_by_id,
+        cb_by_id,
+        set(stage_plan.document_backed_submission_ids),
+        document_ids,
+    )
+    cb_rows.extend(sparse_rows)
 
     output_root_resolved = output_root.resolve()
     output_root_resolved.mkdir(parents=True, exist_ok=True)
@@ -356,8 +389,8 @@ def build_replay_case(
         raise FileExistsError(f"Replay case already exists: {stage_plan.case_id}")
     staging_parent = Path(
         tempfile.mkdtemp(
-            prefix=f".{stage_plan.case_id}.staging-",
-            dir=output_root_resolved,
+            prefix=".s-",
+            dir=output_root_resolved.parent,
         )
     )
     staging_case = staging_parent / stage_plan.case_id
@@ -380,6 +413,13 @@ def build_replay_case(
         )
         generated.update(financial_artifacts)
         generated.update(_document_artifacts(bundle))
+        generated.update(
+            _preseeded_document_cache_artifacts(
+                bundle,
+                stage_plan,
+                preseeded_document_cache_root,
+            )
+        )
         for relative_path, data in sorted(generated.items()):
             destination = staging_case.joinpath(
                 *PurePosixPath(relative_path).parts
@@ -392,6 +432,10 @@ def build_replay_case(
             timezone=bundle.manifest.timezone,
             scope=stage_plan.scope,
             watchlist_path=stage_plan.watchlist_path,
+            document_backed_submission_ids=(
+                stage_plan.document_backed_submission_ids
+            ),
+            correction_links=stage_plan.correction_links,
             stages=stage_plan.stages,
             files=tuple(
                 ManifestFile(
@@ -411,7 +455,7 @@ def build_replay_case(
         )
         for stage in stage_plan.stages:
             load_replay_case(staging_parent, stage_plan.case_id, stage.name)
-        staging_case.replace(final_case)
+        _promote_noreplace(staging_case, final_case)
     except Exception:
         if staging_parent.exists():
             shutil.rmtree(staging_parent)
@@ -442,6 +486,7 @@ def _parse_yaml_model(
 def _validate_watchlist_scope(
     bundle: HandoffBundle,
     watchlist: Sequence[WatchlistEntry],
+    scope: AnalysisScope,
 ) -> None:
     active = tuple(entry for entry in watchlist if entry.active)
     codes = [entry.corp_code for entry in active]
@@ -454,6 +499,19 @@ def _validate_watchlist_scope(
         for item in bundle.files
         if item.spec.role == "disclosure_page"
     }
+    if scope is AnalysisScope.PILOT:
+        if len(disclosure_codes) != 1:
+            raise HandoffValidationError(
+                "pilot handoff must contain exactly one disclosure company"
+            )
+        if any(
+            item.spec.corp_code not in disclosure_codes
+            for item in bundle.files
+        ):
+            raise HandoffValidationError(
+                "pilot handoff contains a corporation outside its case"
+            )
+        return
     if disclosure_codes != set(codes):
         raise HandoffValidationError(
             "handoff disclosure companies must exactly match the active watchlist"
@@ -560,11 +618,32 @@ def _index_submission_rows(
 def _require_submission_closure(
     required_ids: set[str],
     disclosures: Mapping[str, Mapping[str, Any]],
-    cb_rows: Mapping[str, Mapping[str, Any]],
-) -> None:
+    cb_rows: dict[str, Mapping[str, Any]],
+    document_backed_ids: set[str],
+    document_ids: set[str],
+) -> list[dict[str, Any]]:
     missing_disclosures = sorted(required_ids - set(disclosures))
-    missing_cb = sorted(required_ids - set(cb_rows))
-    if missing_disclosures or missing_cb:
+    missing_cb: list[str] = []
+    missing_documents: list[str] = []
+    sparse_rows: list[dict[str, Any]] = []
+    for submission_id in sorted(required_ids - set(cb_rows)):
+        if submission_id not in document_backed_ids:
+            missing_cb.append(submission_id)
+            continue
+        if submission_id not in document_ids:
+            missing_documents.append(submission_id)
+            continue
+        disclosure = disclosures.get(submission_id)
+        if disclosure is None:
+            continue
+        sparse_row = {
+            "rcept_no": submission_id,
+            "corp_code": disclosure["corp_code"],
+            "_document_backed_sparse": True,
+        }
+        cb_rows[submission_id] = sparse_row
+        sparse_rows.append(sparse_row)
+    if missing_disclosures or missing_cb or missing_documents:
         details = []
         if missing_disclosures:
             details.append(
@@ -572,7 +651,12 @@ def _require_submission_closure(
             )
         if missing_cb:
             details.append("missing CB rows: " + ", ".join(missing_cb))
+        if missing_documents:
+            details.append(
+                "missing document archives: " + ", ".join(missing_documents)
+            )
         raise HandoffValidationError("; ".join(details))
+    return sparse_rows
 
 
 def _build_financial_artifacts(
@@ -694,6 +778,106 @@ def _document_artifacts(bundle: HandoffBundle) -> dict[str, bytes]:
             )
         artifacts[relative_path] = source.data
     return artifacts
+
+
+def _preseeded_document_cache_artifacts(
+    bundle: HandoffBundle,
+    stage_plan: HandoffStagePlan,
+    cache_root: Path | None,
+) -> dict[str, bytes]:
+    submission_ids = _planned_document_extraction_ids(stage_plan)
+    if not submission_ids:
+        return {}
+    if cache_root is None:
+        raise HandoffValidationError(
+            "document-backed Replay plan requires a preseeded cache root"
+        )
+    try:
+        if cache_root.is_symlink():
+            raise HandoffValidationError(
+                "preseeded cache root cannot be a symlink"
+            )
+        resolved_root = cache_root.resolve(strict=True)
+    except HandoffValidationError:
+        raise
+    except OSError as error:
+        raise HandoffValidationError(
+            "preseeded cache root is unavailable"
+        ) from error
+    if not resolved_root.is_dir():
+        raise HandoffValidationError(
+            "preseeded cache root must be a directory"
+        )
+
+    documents = {
+        source.spec.submission_ids[0]: source
+        for source in bundle.files
+        if source.spec.role == "document"
+        and len(source.spec.submission_ids) == 1
+    }
+    cache = ValidatedJsonCache(resolved_root)
+    generated: dict[str, bytes] = {}
+    schema = _document_schema()
+    for submission_id in submission_ids:
+        source = documents.get(submission_id)
+        if source is None:
+            raise HandoffValidationError(
+                f"preseeded cache source document is missing: {submission_id}"
+            )
+        key = document_cache_key(
+            source.data,
+            _DOCUMENT_SCHEMA_VERSION,
+            _DOCUMENT_ADAPTER_VERSION,
+        )
+        path = cache.cache_path(
+            stage_plan.case_id,
+            "document_ai",
+            key,
+        )
+        try:
+            retained = _read_regular_unlinked(path, resolved_root)
+        except HandoffIntegrityError as error:
+            raise HandoffValidationError(
+                f"preseeded cache record is unsafe: {submission_id}"
+            ) from error
+        lookup = cache.read(
+            stage_plan.case_id,
+            "document_ai",
+            key,
+            _DOCUMENT_SCHEMA_VERSION,
+            _DOCUMENT_ADAPTER_VERSION,
+            DocumentExtraction,
+            json_schema=schema,
+            expected_submission_id=submission_id,
+        )
+        if lookup.payload is None or lookup.warning_codes:
+            raise HandoffValidationError(
+                f"preseeded cache record is invalid: {submission_id}"
+            )
+        try:
+            if _read_regular_unlinked(path, resolved_root) != retained:
+                raise HandoffValidationError(
+                    f"preseeded cache record changed while reading: {submission_id}"
+                )
+        except HandoffIntegrityError as error:
+            raise HandoffValidationError(
+                f"preseeded cache record is unsafe: {submission_id}"
+            ) from error
+        generated[f"ai_cache/document_ai/{key}.json"] = retained
+    return generated
+
+
+def _planned_document_extraction_ids(
+    stage_plan: HandoffStagePlan,
+) -> tuple[str, ...]:
+    ordered: dict[str, None] = {
+        submission_id: None
+        for submission_id in stage_plan.document_backed_submission_ids
+    }
+    for link in stage_plan.correction_links:
+        for submission_id in link.correction_submission_ids:
+            ordered.setdefault(submission_id, None)
+    return tuple(ordered)
 
 
 def _json_document(payload: object) -> bytes:
