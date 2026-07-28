@@ -1,6 +1,9 @@
 .env
 outputs/
 state/
+data/raw/*
+!data/raw/.gitkeep
 __pycache__/
 *.pyc
 .venv/
+.pytest_cache/
