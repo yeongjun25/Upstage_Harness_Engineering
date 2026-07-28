@@ -54,6 +54,7 @@ from signaldart.schemas import (
     EvidenceRecord,
     EvaluationStatus,
     EventRegistry,
+    FinancialReportCandidate,
     NarrativeResult,
     PortfolioSubmissionAnchor,
     ReplayBundle,
@@ -1737,7 +1738,8 @@ def _analyse_event(
     financial_snapshot = None
     if selection.candidate is not None:
         rows = _financial_rows(
-            bundle.artifact_bytes(selection.candidate.raw_rows_path)
+            bundle.artifact_bytes(selection.candidate.raw_rows_path),
+            selection.candidate,
         )
         financial_snapshot = build_financial_snapshot(
             rows,
@@ -1945,12 +1947,23 @@ def _failed_event_analysis(
     )
 
 
-def _financial_rows(payload: bytes) -> list[Mapping[str, object]]:
+def _financial_rows(
+    payload: bytes,
+    candidate: FinancialReportCandidate,
+) -> list[Mapping[str, object]]:
     try:
         decoded = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_object)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RunnerExecutionError(f"invalid retained financial rows: {exc}") from exc
+    request_context: Mapping[str, object] | None = None
     if isinstance(decoded, dict):
+        raw_context = decoded.get("request_context")
+        if raw_context is not None:
+            if not isinstance(raw_context, dict):
+                raise RunnerExecutionError(
+                    "financial request_context must be an object"
+                )
+            request_context = raw_context
         decoded = decoded.get("list")
     if not isinstance(decoded, list) or any(
         not isinstance(row, dict) for row in decoded
@@ -1958,7 +1971,58 @@ def _financial_rows(payload: bytes) -> list[Mapping[str, object]]:
         raise RunnerExecutionError(
             "retained financial rows must be a list or a list envelope"
         )
-    return decoded
+    if request_context is not None:
+        required_context = {
+            "corp_code",
+            "business_year",
+            "report_code",
+            "fs_div",
+            "raw_sha256",
+        }
+        if set(request_context) != required_context:
+            raise RunnerExecutionError(
+                "financial request_context has missing or unknown keys"
+            )
+        expected_context = {
+            "corp_code": candidate.corp_code,
+            "business_year": candidate.business_year,
+            "report_code": candidate.report_code,
+            "fs_div": candidate.fs_div,
+        }
+        if any(
+            request_context[key] != value
+            for key, value in expected_context.items()
+        ):
+            raise RunnerExecutionError(
+                "financial request context conflicts with selected candidate"
+            )
+        raw_sha256 = request_context["raw_sha256"]
+        if not isinstance(raw_sha256, str) or re.fullmatch(
+            r"[0-9a-f]{64}",
+            raw_sha256,
+        ) is None:
+            raise RunnerExecutionError(
+                "financial request_context raw_sha256 is invalid"
+            )
+    elif not decoded or any(
+        row.get("fs_div", row.get("fs_division")) is None for row in decoded
+    ):
+        raise RunnerExecutionError(
+            "financial rows without division require request_context"
+        )
+
+    rows: list[Mapping[str, object]] = []
+    for raw_row in decoded:
+        row = dict(raw_row)
+        marker = row.get("fs_div", row.get("fs_division"))
+        if marker is not None and marker != candidate.fs_div:
+            raise RunnerExecutionError(
+                "financial row division conflicts with selected candidate"
+            )
+        if request_context is not None:
+            row["fs_div"] = candidate.fs_div
+        rows.append(row)
+    return rows
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

@@ -5,23 +5,39 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, Mapping, Sequence
 from urllib.parse import urlsplit
 
 import yaml
 from pydantic import ValidationError, model_validator
 
+from .disclosure_pipeline import (
+    NormalizationError,
+    build_cb_snapshot,
+    build_disclosure_summary,
+)
+from .event_registry import (
+    match_or_create_event,
+    replace_event,
+)
+from .replay_loader import load_replay_case
 from .schemas import (
     AnalysisScope,
     CorpCode,
+    EventRegistry,
     FinancialStatementDivision,
+    ManifestFile,
+    ReplayManifest,
     ReplayStage,
     ReportCode,
     StrictModel,
     SubmissionId,
+    WatchlistEntry,
 )
 
 
@@ -305,6 +321,106 @@ def load_stage_plan(path: Path) -> HandoffStagePlan:
     return plan
 
 
+def build_replay_case(
+    bundle: HandoffBundle,
+    stage_plan: HandoffStagePlan,
+    watchlist: Sequence[WatchlistEntry],
+    output_root: Path,
+) -> Path:
+    """Build, round-trip validate, and atomically promote one Replay case."""
+    _validate_watchlist_scope(bundle, watchlist)
+    disclosure_rows = _consolidated_rows(bundle, "disclosure_page")
+    disclosure_rows = [
+        row
+        for row in disclosure_rows
+        if build_disclosure_summary(row) is not None
+    ]
+    cb_rows = _consolidated_rows(bundle, "cb_response")
+    disclosures_by_id = _index_submission_rows(
+        disclosure_rows,
+        label="disclosure",
+    )
+    cb_by_id = _index_submission_rows(cb_rows, label="CB")
+    required_ids = set(stage_plan.history_seed_submission_ids)
+    required_ids.update(
+        submission_id
+        for stage in stage_plan.stages
+        for submission_id in stage.visible_submission_ids
+    )
+    _require_submission_closure(required_ids, disclosures_by_id, cb_by_id)
+
+    output_root_resolved = output_root.resolve()
+    output_root_resolved.mkdir(parents=True, exist_ok=True)
+    final_case = output_root_resolved / stage_plan.case_id
+    if final_case.exists():
+        raise FileExistsError(f"Replay case already exists: {stage_plan.case_id}")
+    staging_parent = Path(
+        tempfile.mkdtemp(
+            prefix=f".{stage_plan.case_id}.staging-",
+            dir=output_root_resolved,
+        )
+    )
+    staging_case = staging_parent / stage_plan.case_id
+    staging_case.mkdir()
+    try:
+        generated: dict[str, bytes] = {
+            "disclosures.json": _json_document({"list": disclosure_rows}),
+            "cb_snapshots.json": _json_document({"list": cb_rows}),
+        }
+        financial_index, financial_artifacts = _build_financial_artifacts(bundle)
+        generated["financials.json"] = _json_document(
+            {"list": financial_index}
+        )
+        generated["history_events.json"] = _json_document(
+            _build_history_events(
+                stage_plan.history_seed_submission_ids,
+                disclosures_by_id,
+                cb_by_id,
+            )
+        )
+        generated.update(financial_artifacts)
+        generated.update(_document_artifacts(bundle))
+        for relative_path, data in sorted(generated.items()):
+            destination = staging_case.joinpath(
+                *PurePosixPath(relative_path).parts
+            )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(data)
+
+        manifest = ReplayManifest(
+            case_id=stage_plan.case_id,
+            timezone=bundle.manifest.timezone,
+            scope=stage_plan.scope,
+            watchlist_path=stage_plan.watchlist_path,
+            stages=stage_plan.stages,
+            files=tuple(
+                ManifestFile(
+                    path=relative_path,
+                    sha256=hashlib.sha256(data).hexdigest(),
+                )
+                for relative_path, data in sorted(generated.items())
+            ),
+        )
+        (staging_case / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                manifest.model_dump(mode="json"),
+                allow_unicode=True,
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        for stage in stage_plan.stages:
+            load_replay_case(staging_parent, stage_plan.case_id, stage.name)
+        staging_case.replace(final_case)
+    except Exception:
+        if staging_parent.exists():
+            shutil.rmtree(staging_parent)
+        raise
+    if staging_parent.exists():
+        staging_parent.rmdir()
+    return final_case
+
+
 def _parse_yaml_model(
     data: bytes,
     model: type[HandoffManifest] | type[HandoffStagePlan],
@@ -321,6 +437,275 @@ def _parse_yaml_model(
         return model.model_validate_json(encoded)
     except (UnicodeDecodeError, yaml.YAMLError, TypeError, ValidationError) as error:
         raise HandoffValidationError(f"invalid {label}: {error}") from error
+
+
+def _validate_watchlist_scope(
+    bundle: HandoffBundle,
+    watchlist: Sequence[WatchlistEntry],
+) -> None:
+    active = tuple(entry for entry in watchlist if entry.active)
+    codes = [entry.corp_code for entry in active]
+    if len(active) != 8 or len(codes) != len(set(codes)):
+        raise HandoffValidationError(
+            "adapter requires exactly eight unique active watchlist companies"
+        )
+    disclosure_codes = {
+        item.spec.corp_code
+        for item in bundle.files
+        if item.spec.role == "disclosure_page"
+    }
+    if disclosure_codes != set(codes):
+        raise HandoffValidationError(
+            "handoff disclosure companies must exactly match the active watchlist"
+        )
+    if any(item.spec.corp_code not in disclosure_codes for item in bundle.files):
+        raise HandoffValidationError(
+            "handoff contains a corporation outside the active watchlist"
+        )
+
+
+def _consolidated_rows(
+    bundle: HandoffBundle,
+    role: Literal["disclosure_page", "cb_response"],
+) -> list[dict[str, Any]]:
+    by_receipt: dict[str, dict[str, Any]] = {}
+    for source in bundle.files:
+        if source.spec.role != role:
+            continue
+        rows = _opendart_rows(source)
+        receipts: list[str] = []
+        for row in rows:
+            corp_code = row.get("corp_code")
+            if corp_code is not None and corp_code != source.spec.corp_code:
+                raise HandoffValidationError(
+                    f"{role} row corporation conflicts with manifest context"
+                )
+            receipt = row.get("rcept_no")
+            if not isinstance(receipt, str) or not receipt:
+                raise HandoffValidationError(f"{role} row requires rcept_no")
+            receipts.append(receipt)
+            existing = by_receipt.get(receipt)
+            if existing is not None and existing != row:
+                raise HandoffValidationError(
+                    f"contradictory duplicate {role} row: {receipt}"
+                )
+            by_receipt.setdefault(receipt, row)
+        if tuple(receipts) != source.spec.submission_ids:
+            raise HandoffValidationError(
+                f"{role} manifest submission_ids do not match response rows"
+            )
+    return [by_receipt[key] for key in sorted(by_receipt)]
+
+
+def _opendart_rows(source: VerifiedHandoffFile) -> list[dict[str, Any]]:
+    payload = _decode_unique_json(source.data, source.relative_path)
+    if not isinstance(payload, dict):
+        raise HandoffValidationError(
+            f"OpenDART source must be a JSON object: {source.relative_path}"
+        )
+    status = payload.get("status")
+    if status == "013":
+        return []
+    if status != "000":
+        raise HandoffValidationError(
+            f"OpenDART source has non-success status: {source.relative_path}"
+        )
+    rows = payload.get("list")
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) for row in rows
+    ):
+        raise HandoffValidationError(
+            f"OpenDART source requires an object list: {source.relative_path}"
+        )
+    return [dict(row) for row in rows]
+
+
+def _decode_unique_json(data: bytes, label: str) -> Any:
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise HandoffValidationError(
+                    f"duplicate JSON key in handoff source {label}: {key}"
+                )
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HandoffValidationError(
+            f"invalid JSON handoff source {label}: {error}"
+        ) from error
+
+
+def _index_submission_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    label: str,
+) -> dict[str, Mapping[str, Any]]:
+    indexed: dict[str, Mapping[str, Any]] = {}
+    for row in rows:
+        receipt = row.get("rcept_no")
+        if not isinstance(receipt, str) or not receipt:
+            raise HandoffValidationError(f"{label} row requires rcept_no")
+        if receipt in indexed:
+            raise HandoffValidationError(
+                f"duplicate {label} submission row: {receipt}"
+            )
+        indexed[receipt] = row
+    return indexed
+
+
+def _require_submission_closure(
+    required_ids: set[str],
+    disclosures: Mapping[str, Mapping[str, Any]],
+    cb_rows: Mapping[str, Mapping[str, Any]],
+) -> None:
+    missing_disclosures = sorted(required_ids - set(disclosures))
+    missing_cb = sorted(required_ids - set(cb_rows))
+    if missing_disclosures or missing_cb:
+        details = []
+        if missing_disclosures:
+            details.append(
+                "missing disclosures: " + ", ".join(missing_disclosures)
+            )
+        if missing_cb:
+            details.append("missing CB rows: " + ", ".join(missing_cb))
+        raise HandoffValidationError("; ".join(details))
+
+
+def _build_financial_artifacts(
+    bundle: HandoffBundle,
+) -> tuple[list[dict[str, object]], dict[str, bytes]]:
+    candidates: list[dict[str, object]] = []
+    artifacts: dict[str, bytes] = {}
+    candidate_keys: set[tuple[str, str]] = set()
+    for source in bundle.files:
+        spec = source.spec
+        if spec.role != "financial_rows":
+            continue
+        assert spec.financial_submission_id is not None
+        assert spec.receipt_date is not None
+        assert spec.business_year is not None
+        assert spec.report_code is not None
+        assert spec.fs_div is not None
+        key = (spec.financial_submission_id, spec.fs_div)
+        if key in candidate_keys:
+            raise HandoffValidationError(
+                "duplicate financial submission and fs_div context"
+            )
+        candidate_keys.add(key)
+        rows = _opendart_rows(source)
+        relative_path = (
+            "financial_rows/"
+            f"{spec.financial_submission_id}-{spec.fs_div}.json"
+        )
+        if relative_path in artifacts:
+            raise HandoffValidationError(
+                f"duplicate generated financial path: {relative_path}"
+            )
+        envelope = {
+            "request_context": {
+                "corp_code": spec.corp_code,
+                "business_year": spec.business_year,
+                "report_code": spec.report_code,
+                "fs_div": spec.fs_div,
+                "raw_sha256": spec.sha256,
+            },
+            "list": rows,
+        }
+        artifacts[relative_path] = _json_document(envelope)
+        candidates.append(
+            {
+                "corp_code": spec.corp_code,
+                "rcept_dt": spec.receipt_date.strftime("%Y%m%d"),
+                "rcept_no": spec.financial_submission_id,
+                "bsns_year": str(spec.business_year),
+                "reprt_code": spec.report_code,
+                "fs_div": spec.fs_div,
+                "raw_rows_path": relative_path,
+            }
+        )
+    return (
+        sorted(
+            candidates,
+            key=lambda row: (
+                str(row["rcept_dt"]),
+                str(row["rcept_no"]),
+                str(row["fs_div"]),
+            ),
+        ),
+        artifacts,
+    )
+
+
+def _build_history_events(
+    seed_ids: Sequence[str],
+    disclosures: Mapping[str, Mapping[str, Any]],
+    cb_rows: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    normalized: list[tuple[Any, Any]] = []
+    for submission_id in seed_ids:
+        try:
+            disclosure = build_disclosure_summary(disclosures[submission_id])
+            if disclosure is None:
+                raise HandoffValidationError(
+                    f"history seed is not a target CB filing: {submission_id}"
+                )
+            snapshot = build_cb_snapshot(cb_rows[submission_id], disclosure)
+        except (NormalizationError, KeyError) as error:
+            raise HandoffValidationError(
+                f"could not normalize history seed {submission_id}: {error}"
+            ) from error
+        normalized.append((disclosure, snapshot))
+    normalized.sort(
+        key=lambda item: (item[0].receipt_date, item[0].submission_id)
+    )
+
+    registry = EventRegistry()
+    for disclosure, snapshot in normalized:
+        result = match_or_create_event(disclosure, snapshot, registry)
+        if result.event is None:
+            raise HandoffValidationError(
+                f"history seed correction is unmatched: {disclosure.submission_id}"
+            )
+        if disclosure.is_correction:
+            if not result.matched:
+                raise HandoffValidationError(
+                    f"history seed correction is unmatched: "
+                    f"{disclosure.submission_id}"
+                )
+            registry = replace_event(registry, result.event)
+        else:
+            registry = EventRegistry(events=[*registry.events, result.event])
+    return [event.model_dump(mode="json") for event in registry.events]
+
+
+def _document_artifacts(bundle: HandoffBundle) -> dict[str, bytes]:
+    artifacts: dict[str, bytes] = {}
+    for source in bundle.files:
+        if source.spec.role != "document":
+            continue
+        relative_path = source.relative_path
+        if relative_path in artifacts:
+            raise HandoffValidationError(
+                f"duplicate document path: {relative_path}"
+            )
+        artifacts[relative_path] = source.data
+    return artifacts
+
+
+def _json_document(payload: object) -> bytes:
+    return (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
 
 
 def _validated_root(root: Path) -> Path:
