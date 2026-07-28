@@ -5,6 +5,7 @@ data/raw/*
 !data/raw/.gitkeep
 handoff/
 signaldart-handoff-*.zip
+collection-summary-*.csv
 __pycache__/
 *.pyc
 .venv/
