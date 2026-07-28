@@ -141,6 +141,8 @@ def test_approved_config_loads_as_replay_only_contract() -> None:
         settings.document_ai.adapter_version
         == "upstage-document-parse-v2"
     )
+    assert settings.solar.model == "solar-pro3"
+    assert settings.solar.adapter_version == "harness-solar-pro3-v1"
 
 
 def test_settings_and_watchlist_parse_from_retained_bytes() -> None:

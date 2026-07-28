@@ -1447,9 +1447,9 @@ class DocumentAiSettings(StrictModel):
 
 class SolarSettings(StrictModel):
     mode: Literal["prefer_live", "offline", "fake"]
-    model: Literal["solar-open-2"]
+    model: Literal["solar-pro3"]
     prompt_version: Literal["1.0"]
-    adapter_version: Literal["harness-solar-open-2-v1"]
+    adapter_version: Literal["harness-solar-pro3-v1"]
     grounded_only: bool
     fallback_to_deterministic_template: bool
 

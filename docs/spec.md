@@ -42,7 +42,7 @@
 15. [재무제표 선택과 정규화](#15-재무제표-선택과-정규화)
 16. [핵심 지표와 F1~F5 신호](#16-핵심-지표와-f1f5-신호)
 17. [검토 우선순위와 데이터 품질의 분리](#17-검토-우선순위와-데이터-품질의-분리)
-18. [Document AI와 Solar Open 2의 정확한 역할](#18-document-ai와-solar-open-2의-정확한-역할)
+18. [Document AI와 Solar Pro 3의 정확한 역할](#18-document-ai와-solar-pro-3의-정확한-역할)
 19. [Live 모드와 Replay 모드](#19-live-모드와-replay-모드)
 20. [Agent 상태와 반복 실행 안전성](#20-agent-상태와-반복-실행-안전성)
 21. [입력·출력 계약](#21-입력출력-계약)
@@ -144,7 +144,7 @@ SignalDART는 정정공시를 단순히 `정정 있음/없음`으로 처리하�
 
 - **숫자 계산, 날짜 차이, 기간 선택, 상태 판정은 Python이 담당한다.**
 - **Document AI는 구조화 API로 부족한 정정표·비정형 조건만 추출한다.**
-- **Solar Open 2는 이미 계산된 사실을 설명할 뿐 수치를 만들거나 상태를 바꾸지 않는다.**
+- **Solar Pro 3는 이미 계산된 사실을 설명할 뿐 수치를 만들거나 상태를 바꾸지 않는다.**
 - **데이터가 부족해도 이미 관찰된 신호를 숨기지 않는다.**
 - **검토 우선순위와 데이터 품질을 서로 다른 축으로 표시한다.**
 - **모든 주장에는 evidence ID가 연결되어야 한다.**
@@ -725,9 +725,9 @@ Document Parse는 PDF·스캔 이미지·스프레드시트·슬라이드 등을
 
 SignalDART에서는 모든 문서를 무조건 처리하지 않고, **정형 데이터가 부족한 문서에만 조건부 사용**한다.
 
-## 9.6 Solar Open 2
+## 9.6 Solar Pro 3
 
-공모전 Harness 환경에서 제공되는 Solar Open 2를 설명 생성에 사용한다. 모델의 구체적인 호출 방식은 Timely/Harness 환경에서 확인한 인터페이스를 따른다.
+공모전 Harness 환경에서 제공되는 Solar Pro 3를 설명 생성에 사용한다. 모델의 구체적인 호출 방식은 Timely/Harness 환경에서 확인한 인터페이스를 따른다.
 
 ## 9.7 출처와 라이선스 기록
 
@@ -864,7 +864,7 @@ flowchart TD
     O --> P[F1~F5 계산]
     P --> Q[review_priority와 data_quality 분리 판정]
     Q --> R[evidence 생성]
-    R --> S[Solar Open 2 근거 기반 설명]
+    R --> S[Solar Pro 3 근거 기반 설명]
     S --> T[숫자·날짜·evidence ID 검증]
     T --> U[보고서·CSV·로그 저장]
     U --> V[처리 접수번호와 사건 상태 원자적 저장]
@@ -896,7 +896,7 @@ flowchart LR
     R --> D4[OpenDART 원본파일]
     D4 --> DOC[Upstage Document AI]
     DOC --> R
-    R --> LLM[Solar Open 2]
+    R --> LLM[Solar Pro 3]
     LLM --> R
     R --> OUT[Outputs]
     R --> ST[State Store]
@@ -911,7 +911,7 @@ flowchart LR
 | Skill | 사용 조건, 입력, 절차, 판단 기준, 가드레일, 완료조건 | 임의의 자유 분석 |
 | Python | API, 정규화, 계산, 상태 판정, evidence, 파일 생성 | 자연어 원인 추정 |
 | Document AI | 비정형 정정표·조건 추출 | 모든 기본 수치 재추출 |
-| Solar Open 2 | 구조화된 사실을 사람이 읽기 쉽게 설명 | 계산, 상태 변경, 투자판단 |
+| Solar Pro 3 | 구조화된 사실을 사람이 읽기 쉽게 설명 | 계산, 상태 변경, 투자판단 |
 | State Store | 마지막 실행, 처리 접수번호, 사건·snapshot | 분석 결과 해석 |
 | Outputs | 보고서, 신호표, 근거표, 로그 | 원본 덮어쓰기 |
 
@@ -1439,7 +1439,7 @@ PRIORITY_REVIEW
 
 ---
 
-# 18. Document AI와 Solar Open 2의 정확한 역할
+# 18. Document AI와 Solar Pro 3의 정확한 역할
 
 ## 18.1 기본 원칙
 
@@ -1493,7 +1493,7 @@ PRIORITY_REVIEW
 - 원문 위치가 없는 추출값은 자동 F5 근거로 사용하지 않는다.
 - 구조화 API와 충돌하면 자동 결론을 중단하고 `STRUCTURED_DOCUMENT_CONFLICT`를 기록한다.
 
-## 18.5 Solar Open 2 입력
+## 18.5 Solar Pro 3 입력
 
 Solar에는 계산 전 원문 전체가 아니라 다음 구조화 묶음을 준다.
 
@@ -2952,7 +2952,7 @@ references/metrics-and-rules.md
 - Timely/Harness 연결
 - SKILL.md·AGENTS.md
 - Document AI
-- Solar Open 2
+- Solar Pro 3
 - evidence와 일일 보고서
 - `analysis_findings.md` 해석 문구와 시각화
 - live/replay runner
@@ -3752,7 +3752,7 @@ run_status: success
 - 실행 간 파일이 유지되는가
 - 외부 HTTP API 호출이 가능한가
 - Document AI 입력 형식과 호출 방식
-- Solar Open 2의 정확한 모델 선택명
+- Solar Pro 3의 정확한 모델 선택명
 - 결과 파일을 다운로드할 수 있는가
 
 확인 전에는 문서와 발표에서 “지원된다”고 단정하지 않는다.
@@ -4016,7 +4016,7 @@ description: >
 14. Python으로 F1~F5를 계산한다.
 15. `review_priority`와 `data_quality`를 각각 판정한다.
 16. 모든 triggered 신호에 evidence ID, 접수번호, 원본값, 계산식을 연결한다.
-17. Solar Open 2가 evidence 안의 사실만 설명하도록 한다.
+17. Solar Pro 3가 evidence 안의 사실만 설명하도록 한다.
 18. Solar 출력의 숫자·날짜·evidence ID를 검증한다.
 19. 검증 실패 시 deterministic template 보고서로 대체한다.
 20. 사건·정정 변경 차원·신호를 8개 기업 범위로 집계한다.
@@ -4135,7 +4135,7 @@ and the environment support is verified.
 - Python: collection, normalization, period selection, calculation, signal evaluation,
   evidence, file generation
 - Document AI: only version-specific correction details that structured data cannot cover
-- Solar Open 2: grounded explanation only
+- Solar Pro 3: grounded explanation only
 
 ## Non-negotiable Rules
 
@@ -4255,7 +4255,7 @@ document_ai:
 
 llm:
   enabled: true
-  model: solar-open-2
+  model: solar-pro3
   grounded_only: true
   validate_numbers_and_dates: true
   validate_evidence_ids: true

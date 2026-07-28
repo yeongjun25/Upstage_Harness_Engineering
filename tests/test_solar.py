@@ -114,7 +114,7 @@ def response_factory(**updates: Any) -> SolarResponse:
 
 
 class FakeGenerator:
-    adapter_version = "harness-solar-open-2-v1"
+    adapter_version = "harness-solar-pro3-v1"
     network_capable = False
 
     def __init__(self, response: SolarResponse | dict[str, Any] | str | Exception):
@@ -133,7 +133,7 @@ class LiveGenerator(FakeGenerator):
 
 
 class NetworkSpy:
-    adapter_version = "harness-solar-open-2-v1"
+    adapter_version = "harness-solar-pro3-v1"
     network_capable = True
 
     def __init__(self) -> None:
@@ -256,8 +256,8 @@ def test_solar_cache_key_canonicalizes_every_set_like_collection() -> None:
     )
 
     assert canonicalize_solar_request(left) == canonicalize_solar_request(right)
-    assert solar_cache_key(left, "1.0", "harness-solar-open-2-v1") == (
-        solar_cache_key(right, "1.0", "harness-solar-open-2-v1")
+    assert solar_cache_key(left, "1.0", "harness-solar-pro3-v1") == (
+        solar_cache_key(right, "1.0", "harness-solar-pro3-v1")
     )
 
 
@@ -270,7 +270,7 @@ def test_solar_cache_key_changes_for_grounding_or_version_changes(
 ) -> None:
     request = request_factory()
     prompt_version = "1.0"
-    adapter_version = "harness-solar-open-2-v1"
+    adapter_version = "harness-solar-pro3-v1"
     changed = request
     if mutation == "statement":
         changed = request.model_copy(
@@ -305,10 +305,10 @@ def test_solar_cache_key_changes_for_grounding_or_version_changes(
     elif mutation == "prompt_version":
         prompt_version = "2.0"
     else:
-        adapter_version = "harness-solar-open-2-v2"
+        adapter_version = "harness-solar-pro3-v2"
 
     assert solar_cache_key(
-        request, "1.0", "harness-solar-open-2-v1"
+        request, "1.0", "harness-solar-pro3-v1"
     ) != solar_cache_key(changed, prompt_version, adapter_version)
 
 
@@ -814,7 +814,7 @@ def test_fake_mode_rejects_network_capable_or_unspecified_adapters(
     assert network.call_count == 0
 
     class UnknownGenerator:
-        adapter_version = "harness-solar-open-2-v1"
+        adapter_version = "harness-solar-pro3-v1"
 
         def generate(self, request: SolarRequest) -> SolarResponse:
             raise AssertionError("unknown adapter must not run")
@@ -1282,7 +1282,7 @@ def test_investment_securities_proper_noun_is_not_treated_as_advice(
 def test_strict_provider_parser_accepts_only_plain_json_message_content() -> None:
     response = response_factory()
     payload = {
-        "model": "solar-open-2",
+        "model": "solar-pro3",
         "choices": [
             {
                 "message": {
@@ -1297,7 +1297,7 @@ def test_strict_provider_parser_accepts_only_plain_json_message_content() -> Non
     assert parse_upstage_solar_response(payload) == response
 
     fenced = {
-        "model": "solar-open-2",
+        "model": "solar-pro3",
         "choices": [
             {
                 "message": {
@@ -1310,6 +1310,25 @@ def test_strict_provider_parser_accepts_only_plain_json_message_content() -> Non
     }
     with pytest.raises(SolarGenerationError):
         parse_upstage_solar_response(fenced)
+
+
+def test_provider_parser_accepts_dated_solar_pro3_attestation() -> None:
+    response = response_factory()
+    payload = {
+        "model": "solar-pro3-260323",
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        response.model_dump(mode="json"),
+                        ensure_ascii=False,
+                    )
+                }
+            }
+        ],
+    }
+
+    assert parse_upstage_solar_response(payload) == response
 
 
 def test_provider_parser_rejects_duplicate_response_keys() -> None:
@@ -1327,7 +1346,7 @@ def test_provider_parser_rejects_duplicate_response_keys() -> None:
     with pytest.raises(SolarGenerationError):
         parse_upstage_solar_response(
             {
-                "model": "solar-open-2",
+                "model": "solar-pro3",
                 "choices": [{"message": {"content": duplicated}}],
             }
         )
@@ -1349,12 +1368,12 @@ def test_provider_parser_rejects_reported_model_substitution() -> None:
         ],
     }
 
-    with pytest.raises(SolarGenerationError, match="solar-open-2"):
+    with pytest.raises(SolarGenerationError, match="solar-pro3"):
         parse_upstage_solar_response(payload)
 
 
-def test_provider_parser_requires_explicit_solar_open_2_model_before_content() -> None:
-    with pytest.raises(SolarGenerationError, match="model.*solar-open-2"):
+def test_provider_parser_requires_explicit_solar_pro3_model_before_content() -> None:
+    with pytest.raises(SolarGenerationError, match="model.*solar-pro3"):
         parse_upstage_solar_response(
             {
                 "choices": [
@@ -1370,26 +1389,26 @@ def test_provider_parser_requires_explicit_solar_open_2_model_before_content() -
             }
         )
 
-    with pytest.raises(SolarGenerationError, match="model.*solar-open-2"):
+    with pytest.raises(SolarGenerationError, match="model.*solar-pro3"):
         parse_upstage_solar_response({"choices": []})
 
 
 @pytest.mark.parametrize(
     "payload",
     [
-        {"model": "solar-open-2"},
-        {"model": "solar-open-2", "choices": []},
-        {"model": "solar-open-2", "choices": [{"message": {}}]},
+        {"model": "solar-pro3"},
+        {"model": "solar-pro3", "choices": []},
+        {"model": "solar-pro3", "choices": [{"message": {}}]},
         {
-            "model": "solar-open-2",
+            "model": "solar-pro3",
             "choices": [{"message": {"content": []}}],
         },
         {
-            "model": "solar-open-2",
+            "model": "solar-pro3",
             "choices": [{"message": {"content": "[]"}}],
         },
         {
-            "model": "solar-open-2",
+            "model": "solar-pro3",
             "choices": [{"message": {"content": '{"headline":"partial"}'}}],
         },
     ],
@@ -1422,12 +1441,12 @@ class CapturingSession:
         return self.response
 
 
-def test_upstage_generator_uses_exact_injected_model_endpoint_and_token() -> None:
+def test_upstage_generator_uses_solar_pro3_endpoint_and_token() -> None:
     response = response_factory()
     session = CapturingSession(
         FakeHttpResponse(
             {
-                "model": "solar-open-2",
+                "model": "solar-pro3",
                 "choices": [
                     {
                         "message": {
@@ -1444,7 +1463,7 @@ def test_upstage_generator_uses_exact_injected_model_endpoint_and_token() -> Non
     generator = UpstageSolarGenerator(
         endpoint="https://harness.invalid/v1/chat/completions",
         api_key="secret-token",
-        model="solar-open-2",
+        model="solar-pro3",
         session=session,
     )
 
@@ -1453,7 +1472,7 @@ def test_upstage_generator_uses_exact_injected_model_endpoint_and_token() -> Non
     call = session.calls[0]
     assert call["endpoint"] == "https://harness.invalid/v1/chat/completions"
     assert call["headers"]["Authorization"] == "Bearer secret-token"
-    assert call["json"]["model"] == "solar-open-2"
+    assert call["json"]["model"] == "solar-pro3"
     assert call["json"]["temperature"] == 0
     assert call["json"]["response_format"] == {"type": "json_object"}
     system_prompt = call["json"]["messages"][0]["content"]
@@ -1469,7 +1488,10 @@ def test_upstage_generator_uses_exact_injected_model_endpoint_and_token() -> Non
     assert "secret-token" not in json.dumps(call["json"], ensure_ascii=False)
 
 
-@pytest.mark.parametrize("reported_model", [None, "solar-pro"])
+@pytest.mark.parametrize(
+    "reported_model",
+    [None, "solar-pro", "solar-pro3-latest", "solar-pro3-260323-extra"],
+)
 def test_upstage_generator_preserves_explicit_provider_model_error(
     reported_model: str | None,
 ) -> None:
@@ -1491,18 +1513,18 @@ def test_upstage_generator_preserves_explicit_provider_model_error(
     generator = UpstageSolarGenerator(
         endpoint="https://harness.invalid/v1/chat/completions",
         api_key="secret-token",
-        model="solar-open-2",
+        model="solar-pro3",
         session=session,
     )
 
-    with pytest.raises(SolarGenerationError, match="model.*solar-open-2"):
+    with pytest.raises(SolarGenerationError, match="model.*solar-pro3"):
         generator.generate(request_factory())
 
     assert len(session.calls) == 3
 
 
 def test_upstage_generator_rejects_model_substitution() -> None:
-    with pytest.raises(SolarGenerationError, match="solar-open-2"):
+    with pytest.raises(SolarGenerationError, match="solar-pro3"):
         UpstageSolarGenerator(
             endpoint="https://harness.invalid",
             api_key="secret",
@@ -1515,7 +1537,7 @@ def test_upstage_generator_bounds_attempts_and_never_leaks_token() -> None:
     generator = UpstageSolarGenerator(
         endpoint="https://harness.invalid",
         api_key="do-not-leak",
-        model="solar-open-2",
+        model="solar-pro3",
         session=session,
         max_attempts=99,
     )

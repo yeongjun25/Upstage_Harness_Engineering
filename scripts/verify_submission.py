@@ -1602,7 +1602,7 @@ def _validate_correction_event_continuity(
         for capture in (first, second, rerun)
     ):
         raise SubmissionVerificationError(
-            "pilot correction acceptance must contain one result per stage"
+            "correction acceptance must contain one result per stage"
         )
     t1_result = first.reporting_bundle.results[0]
     t2_result = second.reporting_bundle.results[0]
@@ -1615,20 +1615,21 @@ def _validate_correction_event_continuity(
     t2_ids = set(second.replay_bundle.stage.visible_submission_ids)
     added_ids = t2_ids - t1_ids
     if (
-        len(added_ids) != 1
+        not added_ids
         or t1_result.latest_submission_id not in t1_ids
         or t2_result.latest_submission_id not in added_ids
         or rerun_result.latest_submission_id != t2_result.latest_submission_id
     ):
         raise SubmissionVerificationError(
-            "T2 result is not bound to the one newly visible correction"
+            "T2 result is not bound to a newly visible correction"
         )
     if (
-        t2_result.correction_count != t1_result.correction_count + 1
+        t2_result.correction_count
+        != t1_result.correction_count + len(added_ids)
         or rerun_result.correction_count != t2_result.correction_count
     ):
         raise SubmissionVerificationError(
-            "T2 correction count does not extend the T1 event once"
+            "T2 correction count does not match newly visible corrections"
         )
     t1_registry, t2_registry, rerun_registry = acceptance.registries
     matching_t1 = [

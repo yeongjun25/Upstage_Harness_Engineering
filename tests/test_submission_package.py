@@ -981,6 +981,57 @@ def test_acceptance_rejects_a_correction_split_into_a_second_event(
         _validate_correction_event_continuity(split_acceptance)
 
 
+def test_correction_continuity_accepts_four_new_versions_in_one_stage() -> None:
+    event_id = "CB-00101044-20260526-20"
+    visible_ids = CORRECTION_REPLAY_SUBMISSION_IDS
+
+    def capture(
+        stage_ids: tuple[str, ...],
+        latest_submission_id: str,
+        correction_count: int,
+    ) -> SimpleNamespace:
+        result = SimpleNamespace(
+            event_id=event_id,
+            latest_submission_id=latest_submission_id,
+            correction_count=correction_count,
+        )
+        return SimpleNamespace(
+            reporting_bundle=SimpleNamespace(results=(result,)),
+            replay_bundle=SimpleNamespace(
+                stage=SimpleNamespace(visible_submission_ids=stage_ids)
+            ),
+        )
+
+    def registry(
+        submission_ids: tuple[str, ...],
+        correction_count: int,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            events=(
+                SimpleNamespace(
+                    event_id=event_id,
+                    submission_ids=submission_ids,
+                    correction_count=correction_count,
+                ),
+            )
+        )
+
+    acceptance = SimpleNamespace(
+        runs=(
+            capture(visible_ids[:1], visible_ids[0], 0),
+            capture(visible_ids, visible_ids[-1], 4),
+            capture(visible_ids, visible_ids[-1], 4),
+        ),
+        registries=(
+            registry(visible_ids[:1], 0),
+            registry(visible_ids, 4),
+            registry(visible_ids, 4),
+        ),
+    )
+
+    _validate_correction_event_continuity(acceptance)
+
+
 def test_run_agent_parser_used_by_documented_commands_remains_replay_only() -> None:
     assert (
         run_agent_main(

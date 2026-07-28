@@ -1,4 +1,4 @@
-"""Grounded Solar Open 2 narratives with validated Replay cache fallback.
+"""Grounded Solar Pro 3 narratives with validated Replay cache fallback.
 
 Only :class:`UpstageSolarGenerator` performs Solar HTTP. Provider prose is
 discarded unless its canonical response passes Pydantic, JSON Schema, evidence,
@@ -34,7 +34,8 @@ from .schemas import (
 
 
 _SOLAR_NAMESPACE = "solar"
-_SOLAR_MODEL = "solar-open-2"
+_SOLAR_MODEL = "solar-pro3"
+_SOLAR_REPORTED_MODEL = re.compile(r"solar-pro3(?:-[0-9]{6})?\Z")
 _DEFAULT_SCHEMA_VERSION = "1.0"
 _DEFAULT_PROMPT_VERSION = "1.0"
 _DATE_TOKENS = (
@@ -155,7 +156,7 @@ class SolarGenerationError(ValueError):
 
 
 class SolarModelError(SolarGenerationError):
-    """The provider did not attest the required Solar Open 2 model."""
+    """The provider did not attest the required Solar Pro 3 model."""
 
 
 class SolarGenerator(Protocol):
@@ -843,9 +844,12 @@ def parse_upstage_solar_response(payload: Mapping[str, Any]) -> SolarResponse:
         if not isinstance(payload, Mapping):
             raise SolarGenerationError("Solar provider response must be an object")
         reported_model = payload.get("model")
-        if reported_model != _SOLAR_MODEL:
+        if (
+            not isinstance(reported_model, str)
+            or _SOLAR_REPORTED_MODEL.fullmatch(reported_model) is None
+        ):
             raise SolarModelError(
-                "Solar provider model must be exactly solar-open-2"
+                "Solar provider model must attest solar-pro3"
             )
         choices = payload.get("choices")
         if not isinstance(choices, list) or len(choices) != 1:
@@ -880,9 +884,9 @@ def parse_upstage_solar_response(payload: Mapping[str, Any]) -> SolarResponse:
 
 
 class UpstageSolarGenerator:
-    """Injected OpenAI-compatible Solar Open 2 adapter and sole HTTP boundary."""
+    """Injected OpenAI-compatible Solar Pro 3 adapter and sole HTTP boundary."""
 
-    adapter_version = "harness-solar-open-2-v1"
+    adapter_version = "harness-solar-pro3-v1"
     network_capable = True
 
     def __init__(
@@ -896,7 +900,7 @@ class UpstageSolarGenerator:
         max_attempts: int = 3,
     ) -> None:
         if model != _SOLAR_MODEL:
-            raise SolarGenerationError("Solar model must be exactly solar-open-2")
+            raise SolarGenerationError("Solar model must be exactly solar-pro3")
         self.endpoint = endpoint
         self.api_key = api_key
         self.model = model

@@ -165,7 +165,7 @@ class _PreparedReplayRuntime:
 
 
 class _DeterministicFallbackGenerator:
-    adapter_version = "harness-solar-open-2-v1"
+    adapter_version = "harness-solar-pro3-v1"
     # FAKE mode deliberately refuses network-capable generators before calling.
     network_capable = True
 

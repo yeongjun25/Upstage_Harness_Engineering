@@ -169,21 +169,28 @@ transport에서 같은 줄로 유지한다. 최종 cache 결과는 다음과 같
 `DOCUMENT_BACKED_SPARSE_INPUT`, `REQUIRED_ACCOUNT_NOT_FOUND`가 유지되며,
 이는 사건 연결 실패가 아니라 명시적인 데이터 품질 상태다.
 
-Solar Open 2 acceptance는 아직 통과가 아니다. 설정된 공식 Chat
-Completions endpoint에 model `solar-open-2` 최소 요청을 보냈을 때 HTTP
-400 `invalid_request_body`와 “requested model is invalid or no longer
-supported”가 반환됐다. 따라서 세 실행 모두
-`SOLAR_VALIDATION_FAILED`와 검증된 deterministic template fallback을
-기록했다. 현재 API가 제공하는 다른 Solar model로 계약을 변경할지는
-별도 결정이 필요하며 이 실행에서 임의 변경하지 않았다.
+초기 `solar-open-2` 요청은 공식 Chat Completions endpoint에서 HTTP 400
+`invalid_request_body`와 “requested model is invalid or no longer
+supported”를 반환했다. 사용자 승인 후 계약을 `solar-pro3`,
+`harness-solar-pro3-v1`로 변경했다. 실제 응답은
+`solar-pro3-260323`처럼 6자리 배포 버전을 증명하므로 그 형식만 엄격히
+허용한다. 재실행한 T1/T2/T2는 Solar fallback 0건이며
+`SOLAR_VALIDATION_FAILED`가 없다.
 
 이전 개발 cache 7건과 이전 생성 case 1건은 삭제하지 않고 각각
 `state/cache/quarantine`과
-`state/quarantine/replay-cases` 아래에 격리했다.
+workspace의 `runtime-quarantine/codex-handoff-integration` 아래에
+격리했다.
 원본 handoff bytes는 변경하지 않았다.
 
-`expected.yaml`과 `human_verified`는 아직 생성하지 않았다. 위 5건
-근거와 최종 snapshot을 사람이 원문 대조해 승인한 뒤에만 생성한다.
+사용자가 위 5건 근거와 최종 snapshot을 승인했으며 local ignored
+`expected.yaml`에 `reviewer: ss020`, `human_verified`를 기록했다.
+
+submission verifier는 14개 항목 중 13개를 통과했다. 남은
+`pilot_watchlist_scope_mix_0`는 이 worktree에
+`config/pilot-corrections.yaml`과 8개 pilot case가 없어서 `PENDING`이다.
+현재 correction case 자체의 checksum, cutoff, evidence, traceability,
+T1/T2/T2 멱등성, scope, secret, claim 검사는 통과했다.
 
 live parser/cache 보강 후 전체 회귀 검증은
-`1042 passed, 7 skipped, 2 deselected`로 통과했다.
+`1046 passed, 7 skipped, 2 deselected`로 통과했다.

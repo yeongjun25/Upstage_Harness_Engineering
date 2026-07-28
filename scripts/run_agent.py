@@ -48,7 +48,7 @@ class _UnavailableDocumentExtractor:
 
 
 class _UnavailableSolarGenerator:
-    adapter_version = "harness-solar-open-2-v1"
+    adapter_version = "harness-solar-pro3-v1"
     network_capable = False
 
     def generate(self, request: SolarRequest) -> Any:
