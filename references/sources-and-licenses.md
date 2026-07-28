@@ -123,7 +123,7 @@ document archive를 Document AI로 파싱해야 한다. 마지막 건의 구조�
 `fnlttSinglAcntAll.json`에서 수집했다. 각 T1/T2/T2 실행에서 선택된 금융
 evidence의 접수일이 대상 공시일 이하인지 별도 제출 게이트로 검증한다.
 
-각 case의 `expected.yaml`은 2026-07-29T02:32:05+09:00에 사용자 `ss020`이
+각 case의 `expected.yaml`은 2026-07-29T02:32:05+09:00에 팀 검토자가
 검토·승인한 T2 변경값을 `human_verified`로 고정한다. 승인 범위는 위
 접수번호와 checksum으로 연결된 로컬 Replay fixture에 한정되며, 원문 bytes는
 재배포 약관 검토 전까지 Git에서 제외한다.

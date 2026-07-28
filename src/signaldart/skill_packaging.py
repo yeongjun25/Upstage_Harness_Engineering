@@ -50,6 +50,15 @@ ARCHIVE_ROOT = "skills/data-analysis"
 ARCHIVE_ALIASES = {"skill.md": "SKILL.md"}
 ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 ZIP_FILE_MODE = 0o100644 << 16
+AUTHORITATIVE_GIT_PATHS = (
+    Path("src/signaldart"),
+    Path("scripts/run_agent.py"),
+    Path("assets"),
+    Path("references"),
+    Path("config/watchlist.csv"),
+    Path("requirements.txt"),
+    Path("pyproject.toml"),
+)
 
 
 class PackageBuildError(ValueError):
@@ -117,6 +126,43 @@ def _assert_no_symlink_ancestors(path: Path, *, label: str) -> None:
             raise PackageBuildError(
                 f"symlink {label} path is forbidden: {candidate}"
             )
+
+
+def _assert_authoritative_inputs_match_head(request: BuildRequest) -> None:
+    """Reject package inputs that cannot be attributed to ``HEAD``."""
+    repo_root = request.repo_root.resolve()
+    try:
+        template_relative = request.template_root.resolve().relative_to(
+            repo_root
+        )
+    except ValueError as error:
+        raise PackageBuildError(
+            "template root must be inside the repository"
+        ) from error
+    paths = (*AUTHORITATIVE_GIT_PATHS, template_relative)
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--",
+                *(path.as_posix() for path in paths),
+            ],
+            cwd=repo_root,
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise PackageBuildError(
+            "could not verify authoritative package inputs against HEAD"
+        ) from error
+    if result.stdout:
+        raise PackageBuildError(
+            "authoritative package inputs differ from HEAD"
+        )
 
 
 def collect_source_files(repo_root: Path) -> tuple[Path, ...]:
@@ -255,6 +301,7 @@ def stage_skill_tree(
     _assert_no_symlink_ancestors(request.template_root, label="template root")
     _assert_no_symlink_ancestors(request.case_root, label="case root")
     _assert_no_symlink_ancestors(skill_root, label="staging root")
+    _assert_authoritative_inputs_match_head(request)
     if skill_root.exists() and (
         skill_root.is_symlink()
         or not skill_root.is_dir()

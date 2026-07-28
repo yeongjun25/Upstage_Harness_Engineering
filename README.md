@@ -95,7 +95,7 @@ adapter는 네트워크나 API key를 사용하지 않습니다. 입력 bundle�
 
 ```powershell
 python scripts/import_handoff_bundle.py `
-  --archive "C:\Users\ss020\OneDrive\ドキュメント\카카오톡 받은 파일\signaldart-handoff (1).zip" `
+  --archive ".\private-inputs\signaldart-handoff.zip" `
   --destination-root data/raw/handoff `
   --sha256 e8d56f9b446f9efbb7a88d67a32c9236871c344b2b4cc0ec54a39d441721e57d
 ```

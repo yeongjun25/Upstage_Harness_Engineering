@@ -186,6 +186,45 @@ def test_stage_skill_tree_copies_current_source_bytes(tmp_path: Path) -> None:
     assert summary["source_file_count"] > 20
 
 
+def test_stage_skill_tree_rejects_dirty_authoritative_tracked_input(
+    tmp_path: Path,
+) -> None:
+    repo_root = tmp_path / "repo"
+    subprocess.run(
+        [
+            "git",
+            "clone",
+            "--quiet",
+            "--no-hardlinks",
+            str(ROOT),
+            str(repo_root),
+        ],
+        check=True,
+    )
+    dirty_source = repo_root / "src" / "signaldart" / "runner.py"
+    dirty_source.write_text(
+        dirty_source.read_text(encoding="utf-8") + "\n# dirty source\n",
+        encoding="utf-8",
+    )
+    request = BuildRequest(
+        repo_root=repo_root,
+        template_root=repo_root / "submission" / "skill-template",
+        case_root=repo_root / "tests" / "fixtures" / "replay_loader_case",
+        output_zip=tmp_path / "skill.zip",
+        case_id="replay_loader_case",
+        expected_documents=(),
+    )
+
+    with pytest.raises(
+        PackageBuildError,
+        match="authoritative package inputs differ from HEAD",
+    ):
+        stage_skill_tree(
+            request,
+            tmp_path / "skills" / "data-analysis",
+        )
+
+
 def test_build_skill_zip_is_deterministic(tmp_path: Path) -> None:
     request_one = _synthetic_request(tmp_path, "one.zip")
     request_two = _synthetic_request(tmp_path, "two.zip")

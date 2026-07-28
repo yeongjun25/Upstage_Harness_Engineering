@@ -9,7 +9,7 @@ SignalDART Replay-only adapter다. 이 기록은 2026-07-28 KST에
 
 ```powershell
 Get-FileHash -Algorithm SHA256 -LiteralPath `
-  "C:\Users\ss020\OneDrive\ドキュメント\카카오톡 받은 파일\signaldart-handoff (1).zip"
+  ".\private-inputs\signaldart-handoff.zip"
 ```
 
 - exit code: `0`
@@ -19,7 +19,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath `
 
 ```powershell
 Get-FileHash -Algorithm SHA256 -LiteralPath `
-  "C:\Users\ss020\OneDrive\ドキュメント\카카오톡 받은 파일\collection-summary.csv"
+  ".\private-inputs\collection-summary.csv"
 ```
 
 - exit code: `0`
@@ -30,7 +30,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath `
 
 ```powershell
 python scripts/import_handoff_bundle.py `
-  --archive "C:\Users\ss020\OneDrive\ドキュメント\카카오톡 받은 파일\signaldart-handoff (1).zip" `
+  --archive ".\private-inputs\signaldart-handoff.zip" `
   --destination-root data/raw/handoff `
   --sha256 e8d56f9b446f9efbb7a88d67a32c9236871c344b2b4cc0ec54a39d441721e57d
 ```
@@ -186,12 +186,12 @@ workspace의 `runtime-quarantine/codex-handoff-integration` 아래에
 원본 handoff bytes는 변경하지 않았다.
 
 사용자가 위 5건 근거와 최종 snapshot을 승인했으며 local ignored
-`expected.yaml`에 `reviewer: ss020`, `human_verified`를 기록했다.
+`expected.yaml`에 `reviewer: human_reviewer`, `human_verified`를 기록했다.
 
 ## 2026-07-29 8개 pilot 승인 완료
 
 사용자 승인값을 8개 local ignored `expected.yaml`에
-`reviewer: ss020`, `human_verified`로 고정했다. 각 사건보다 앞서 공시된
+`reviewer: human_reviewer`, `human_verified`로 고정했다. 각 사건보다 앞서 공시된
 사업보고서 CFS를 추가했으며 금융 evidence의 cutoff와 승인된 F5 전후 값이
 유지되는지 확인했다.
 

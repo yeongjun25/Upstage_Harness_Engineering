@@ -2,7 +2,7 @@
 
 작성일: 2026-07-29
 범위: Replay-only + Upstage Document AI + Solar Pro 3
-상태: **사용자 승인 완료** (`human_verified`, reviewer `ss020`,
+상태: **사용자 승인 완료** (`human_verified`, reviewer `human_reviewer`,
 2026-07-29T02:32:05+09:00)
 
 ## 실행 검증 요약

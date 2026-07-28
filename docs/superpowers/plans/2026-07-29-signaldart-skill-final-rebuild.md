@@ -566,8 +566,9 @@ git commit -m "feat: verify deterministic Skill packages"
 Run:
 
 ```powershell
-$caseRoot = "C:\Users\ss020\바탕 화면\upstage_harness\BDAI_submission_Agent.종필\skills\data-analysis\replay\cases\watchlist-8-correction-replay-20260728"
-$skillZip = "C:\Users\ss020\바탕 화면\upstage_harness\BDAI_submission_Agent.종필\2026_Upstage_BDAI_Skill_Agent.종필.zip"
+$submissionRoot = Resolve-Path ".\private-submission"
+$caseRoot = Join-Path $submissionRoot "skills\data-analysis\replay\cases\watchlist-8-correction-replay-20260728"
+$skillZip = Join-Path $submissionRoot "2026_Upstage_BDAI_Skill_Agent.종필.zip"
 python scripts/build_skill_package.py `
   --case-root $caseRoot `
   --output $skillZip `

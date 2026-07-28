@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
+import subprocess
 
 import yaml
 
@@ -13,6 +15,52 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _read(relative_path: str) -> str:
     return (ROOT / relative_path).read_text(encoding="utf-8")
+
+
+def test_tracked_public_text_excludes_concrete_home_paths_and_local_ids() -> None:
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+    ).stdout.split(b"\0")
+    binary_suffixes = {
+        ".gif",
+        ".jpeg",
+        ".jpg",
+        ".mp4",
+        ".pdf",
+        ".png",
+        ".zip",
+    }
+    home_patterns = (
+        re.compile(
+            r"[A-Za-z]:" + r"[\\/]" + "Users" + r"[\\/]"
+            + r"[A-Za-z0-9._-]+"
+        ),
+        re.compile(
+            re.escape("/" + "Users" + "/") + r"[A-Za-z0-9._-]+"
+        ),
+        re.compile(
+            re.escape("/" + "home" + "/") + r"[A-Za-z0-9._-]+"
+        ),
+    )
+    prohibited_identifiers = ("ss" + "020",)
+    findings: list[str] = []
+
+    for raw_path in tracked:
+        if not raw_path:
+            continue
+        relative = Path(raw_path.decode("utf-8"))
+        if relative.suffix.lower() in binary_suffixes:
+            continue
+        text = (ROOT / relative).read_text(encoding="utf-8", errors="ignore")
+        if any(pattern.search(text) for pattern in home_patterns):
+            findings.append(f"{relative.as_posix()}: concrete home path")
+        if any(identifier in text for identifier in prohibited_identifiers):
+            findings.append(f"{relative.as_posix()}: local identifier")
+
+    assert findings == []
 
 
 def _skill_frontmatter() -> tuple[dict[str, object], str]:

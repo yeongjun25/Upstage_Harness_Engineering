@@ -1309,7 +1309,7 @@ Run:
 
 ```powershell
 python scripts/import_handoff_bundle.py `
-  --archive "C:\Users\ss020\OneDrive\ドキュメント\카카오톡 받은 파일\signaldart-handoff (1).zip" `
+  --archive ".\private-inputs\signaldart-handoff.zip" `
   --destination-root data/raw/handoff `
   --sha256 e8d56f9b446f9efbb7a88d67a32c9236871c344b2b4cc0ec54a39d441721e57d
 ```
@@ -1318,7 +1318,7 @@ Expected:
 
 ```text
 bundle_id=20260728T093516Z-d82ba332
-root=C:\Users\ss020\바탕 화면\upstage_harness\Upstage_Harness_Engineering\data\raw\handoff\20260728T093516Z-d82ba332
+root=<private-handoff-root>/20260728T093516Z-d82ba332
 archive_sha256=e8d56f9b446f9efbb7a88d67a32c9236871c344b2b4cc0ec54a39d441721e57d
 ```
 

@@ -20,8 +20,10 @@ The verified replay sequence was:
 - Solar fallback: 0
 - Failed companies: 0
 
-All runs completed as `partial_success`, which is the expected status when
-the replay window closes without a live polling loop.
+All runs completed as `partial_success` because the approved fixtures retain
+sparse document fields and unavailable financial accounts as explicit
+data-quality warnings. The Replay pipeline continued all unaffected companies
+and recorded those bounded gaps instead of inventing values.
 
 ## Private submission artifacts
 
