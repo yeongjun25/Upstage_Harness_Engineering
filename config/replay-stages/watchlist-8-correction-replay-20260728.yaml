@@ -1,0 +1,29 @@
+case_id: watchlist-8-correction-replay-20260728
+scope: watchlist_8_companies
+watchlist_path: config/watchlist.csv
+history_seed_submission_ids: []
+document_backed_submission_ids:
+  - "20260526000523"
+  - "20260602000430"
+  - "20260619000567"
+  - "20260623000426"
+correction_links:
+  - original_submission_id: "20260526000523"
+    correction_submission_ids:
+      - "20260602000430"
+      - "20260619000567"
+      - "20260623000426"
+      - "20260629000396"
+stages:
+  - name: T1
+    as_of_datetime: "2026-05-26T23:59:59+09:00"
+    visible_submission_ids:
+      - "20260526000523"
+  - name: T2
+    as_of_datetime: "2026-06-29T23:59:59+09:00"
+    visible_submission_ids:
+      - "20260526000523"
+      - "20260602000430"
+      - "20260619000567"
+      - "20260623000426"
+      - "20260629000396"
