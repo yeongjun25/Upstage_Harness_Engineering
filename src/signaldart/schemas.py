@@ -19,7 +19,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import PurePosixPath
-from typing import Annotated, Any, Literal, TypeAlias, TypeVar
+from typing import Annotated, Any, Literal, Sequence, TypeAlias, TypeVar
 
 from pydantic import (
     AfterValidator,
@@ -1591,6 +1591,27 @@ class ReplayRuntimeArtifact(StrictModel):
         return self
 
 
+class ReplayCorrectionLink(StrictModel):
+    original_submission_id: SubmissionId
+    correction_submission_ids: _ImmutableArray[SubmissionId]
+
+    @model_validator(mode="after")
+    def validate_link_identity(self) -> "ReplayCorrectionLink":
+        if not self.correction_submission_ids:
+            raise ValueError("correction link requires at least one correction")
+        if len(self.correction_submission_ids) != len(
+            set(self.correction_submission_ids)
+        ):
+            raise ValueError(
+                "correction link submission IDs cannot contain duplicates"
+            )
+        if self.original_submission_id in self.correction_submission_ids:
+            raise ValueError(
+                "correction link original cannot also be a correction"
+            )
+        return self
+
+
 class ReplayStage(StrictModel):
     name: str
     as_of_datetime: datetime
@@ -1613,6 +1634,12 @@ class ReplayManifest(StrictModel):
     timezone: str
     scope: AnalysisScope
     watchlist_path: str
+    document_backed_submission_ids: _ImmutableArray[SubmissionId] = Field(
+        default_factory=tuple
+    )
+    correction_links: _ImmutableArray[ReplayCorrectionLink] = Field(
+        default_factory=tuple
+    )
     stages: _ImmutableArray[ReplayStage] = Field(default_factory=tuple)
     files: _ImmutableArray[ManifestFile] = Field(default_factory=tuple)
 
@@ -1628,7 +1655,60 @@ class ReplayManifest(StrictModel):
                 current.visible_submission_ids
             ):
                 raise ValueError("Replay visible submission IDs must be cumulative")
+        _validate_replay_declarations(
+            self.document_backed_submission_ids,
+            self.correction_links,
+            self.stages,
+        )
         return self
+
+
+def _validate_replay_declarations(
+    document_backed_submission_ids: Sequence[str],
+    correction_links: Sequence[ReplayCorrectionLink],
+    stages: Sequence[ReplayStage],
+) -> None:
+    if len(document_backed_submission_ids) != len(
+        set(document_backed_submission_ids)
+    ):
+        raise ValueError(
+            "document-backed submission IDs cannot contain duplicates"
+        )
+    final_visible = (
+        set(stages[-1].visible_submission_ids) if stages else set()
+    )
+    if not set(document_backed_submission_ids).issubset(final_visible):
+        raise ValueError(
+            "document-backed submissions must be final-stage visible"
+        )
+    originals = [link.original_submission_id for link in correction_links]
+    corrections = [
+        submission_id
+        for link in correction_links
+        for submission_id in link.correction_submission_ids
+    ]
+    if len(originals) != len(set(originals)):
+        raise ValueError("one original can have only one correction link")
+    if len(corrections) != len(set(corrections)):
+        raise ValueError("one correction cannot appear in two links")
+    if set(originals).intersection(corrections):
+        raise ValueError("linked originals cannot be used as corrections")
+    if not set(originals).union(corrections).issubset(final_visible):
+        raise ValueError("correction links must be final-stage visible")
+
+    first_visible: dict[str, int] = {}
+    for index, stage in enumerate(stages):
+        for submission_id in stage.visible_submission_ids:
+            first_visible.setdefault(submission_id, index)
+    for link in correction_links:
+        original_stage = first_visible[link.original_submission_id]
+        if any(
+            first_visible[correction] < original_stage
+            for correction in link.correction_submission_ids
+        ):
+            raise ValueError(
+                "linked original must appear no later than its corrections"
+            )
 
 
 class ReplayBundle(StrictModel):
@@ -1700,6 +1780,18 @@ class ReplayBundle(StrictModel):
                 raise ValueError(
                     "Replay CB records must be version-bound to their disclosures"
                 )
+        sparse_ids = {
+            snapshot.submission_id
+            for snapshot in self.cb_records
+            if WarningCode.DOCUMENT_BACKED_SPARSE_INPUT
+            in snapshot.warning_codes
+        }
+        if not sparse_ids.issubset(
+            self.manifest.document_backed_submission_ids
+        ):
+            raise ValueError(
+                "sparse snapshots require manifest document-backed declarations"
+            )
         stage_date = self.stage.as_of_datetime.date()
         if any(
             disclosure.receipt_date > stage_date for disclosure in self.disclosures

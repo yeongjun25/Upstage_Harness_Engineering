@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -16,6 +17,13 @@ from signaldart.replay_loader import (
     ReplayCaseError,
     load_replay_case,
     verify_manifest_checksums,
+)
+from signaldart.document_ai import document_cache_key
+from signaldart.schemas import (
+    AnalysisScope,
+    ReplayCorrectionLink,
+    ReplayManifest,
+    ReplayStage,
 )
 
 
@@ -94,6 +102,88 @@ def test_t2_visibility_is_cumulative(case_root: Path) -> None:
         "20260701000001",
         "20260710000002",
     ]
+
+
+def test_linked_correction_from_another_corporation_is_rejected(
+    tmp_path: Path,
+) -> None:
+    original = "20260526000523"
+    correction = "20260602000430"
+    payloads = replay_loader.RawReplayPayloads(
+        disclosures=(
+            {
+                "rcept_no": original,
+                "corp_code": "00101044",
+                "corp_name": "Original",
+                "rcept_dt": "20260526",
+                "report_nm": "주요사항보고서(전환사채권발행결정)",
+            },
+            {
+                "rcept_no": correction,
+                "corp_code": "00126380",
+                "corp_name": "Other",
+                "rcept_dt": "20260602",
+                "report_nm": (
+                    "[기재정정]주요사항보고서"
+                    "(전환사채권발행결정)"
+                ),
+            },
+        ),
+        cb_snapshots=(
+            {"rcept_no": original, "corp_code": "00101044"},
+            {"rcept_no": correction, "corp_code": "00126380"},
+        ),
+        financials=(),
+        history_events=(),
+    )
+    document_data = b"document"
+    key = document_cache_key(
+        document_data,
+        "1.0",
+        "upstage-document-parse-v2",
+    )
+    files = {
+        f"documents/{correction}.zip": replay_loader._VerifiedRuntimeFile(
+            path=tmp_path / "document.zip",
+            sha256=hashlib.sha256(document_data).hexdigest(),
+            data=document_data,
+        ),
+        f"ai_cache/document_ai/{key}.json": (
+            replay_loader._VerifiedRuntimeFile(
+                path=tmp_path / "cache.json",
+                sha256=hashlib.sha256(b"{}").hexdigest(),
+                data=b"{}",
+            )
+        ),
+    }
+    manifest = ReplayManifest(
+        case_id="cross-corp",
+        timezone="Asia/Seoul",
+        scope=AnalysisScope.WATCHLIST,
+        watchlist_path="config/watchlist.csv",
+        correction_links=(
+            ReplayCorrectionLink(
+                original_submission_id=original,
+                correction_submission_ids=(correction,),
+            ),
+        ),
+        stages=(
+            ReplayStage(
+                name="T1",
+                as_of_datetime=datetime.fromisoformat(
+                    "2026-06-02T23:59:59+09:00"
+                ),
+                visible_submission_ids=(original, correction),
+            ),
+        ),
+    )
+
+    with pytest.raises(ReplayCaseError, match="one corporation"):
+        replay_loader._validate_declared_replay_inputs(
+            payloads,
+            manifest,
+            files,
+        )
 
 
 def test_visible_submission_after_stage_date_is_rejected(case_root: Path) -> None:

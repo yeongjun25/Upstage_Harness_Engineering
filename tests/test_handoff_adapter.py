@@ -3,23 +3,35 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 import yaml
 
+from signaldart.ai_cache import ValidatedJsonCache, payload_sha256
 from signaldart.handoff_adapter import (
     HandoffIntegrityError,
+    HandoffStagePlan,
     HandoffValidationError,
     build_replay_case,
     load_handoff_bundle,
     load_stage_plan,
 )
 from signaldart.config import load_watchlist
+from signaldart.document_cache_prep import prepare_document_cache
+from signaldart.document_ai import document_cache_key
 from signaldart.replay_loader import load_replay_case
 from signaldart.runner import RunnerExecutionError, _financial_rows
-from signaldart.schemas import FinancialReportCandidate
+from signaldart.schemas import (
+    AnalysisScope,
+    DocumentExtraction,
+    DocumentSnapshotField,
+    FinancialReportCandidate,
+    ReplayCorrectionLink,
+    ReplayStage,
+    WarningCode,
+)
 
 
 CORP_CODES = (
@@ -39,6 +51,105 @@ FINANCIAL_ENDPOINT = (
 CB_ENDPOINT = "https://opendart.fss.or.kr/api/cvbdIsDecsn.json"
 DOCUMENT_ENDPOINT = "https://opendart.fss.or.kr/api/document.xml"
 ROOT = Path(__file__).parents[1]
+
+
+def _document_backed_plan() -> HandoffStagePlan:
+    return HandoffStagePlan(
+        case_id="correction-case",
+        scope=AnalysisScope.WATCHLIST,
+        watchlist_path="config/watchlist.csv",
+        document_backed_submission_ids=(
+            "20260526000523",
+            "20260602000430",
+        ),
+        correction_links=(
+            ReplayCorrectionLink(
+                original_submission_id="20260526000523",
+                correction_submission_ids=("20260602000430",),
+            ),
+        ),
+        stages=(
+            ReplayStage(
+                name="T1",
+                as_of_datetime=datetime.fromisoformat(
+                    "2026-05-26T23:59:59+09:00"
+                ),
+                visible_submission_ids=("20260526000523",),
+            ),
+            ReplayStage(
+                name="T2",
+                as_of_datetime=datetime.fromisoformat(
+                    "2026-06-02T23:59:59+09:00"
+                ),
+                visible_submission_ids=(
+                    "20260526000523",
+                    "20260602000430",
+                ),
+            ),
+        ),
+    )
+
+
+def test_stage_plan_accepts_explicit_document_backed_chain() -> None:
+    plan = _document_backed_plan()
+    assert plan.correction_links[0].original_submission_id == "20260526000523"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "document_outside_visibility",
+        "correction_outside_visibility",
+        "duplicate_correction_link",
+        "original_used_as_correction",
+        "correction_before_original",
+    ],
+)
+def test_stage_plan_rejects_invalid_document_backed_links(
+    mutation: str,
+) -> None:
+    plan = _document_backed_plan()
+    payload = plan.model_dump()
+    if mutation == "document_outside_visibility":
+        payload["document_backed_submission_ids"] += ("20260619000567",)
+    elif mutation == "correction_outside_visibility":
+        payload["correction_links"] = (
+            ReplayCorrectionLink(
+                original_submission_id="20260526000523",
+                correction_submission_ids=("20260619000567",),
+            ),
+        )
+    elif mutation == "duplicate_correction_link":
+        payload["correction_links"] += payload["correction_links"]
+    elif mutation == "original_used_as_correction":
+        payload["correction_links"] = (
+            ReplayCorrectionLink(
+                original_submission_id="20260602000430",
+                correction_submission_ids=("20260526000523",),
+            ),
+        )
+    else:
+        payload["stages"] = (
+            ReplayStage(
+                name="T1",
+                as_of_datetime=datetime.fromisoformat(
+                    "2026-05-26T23:59:59+09:00"
+                ),
+                visible_submission_ids=("20260602000430",),
+            ),
+            ReplayStage(
+                name="T2",
+                as_of_datetime=datetime.fromisoformat(
+                    "2026-06-02T23:59:59+09:00"
+                ),
+                visible_submission_ids=(
+                    "20260602000430",
+                    "20260526000523",
+                ),
+            ),
+        )
+    with pytest.raises(Exception):
+        HandoffStagePlan.model_validate(payload)
 
 
 def _json_bytes(payload: object) -> bytes:
@@ -298,6 +409,89 @@ stages:
     )
 
 
+def _write_sparse_stage_plan(
+    path: Path,
+    *,
+    declared: bool,
+) -> None:
+    document_ids = (
+        'document_backed_submission_ids: ["20260701000001"]\n'
+        if declared
+        else ""
+    )
+    path.write_text(
+        (
+            "case_id: watchlist-8-sparse\n"
+            "scope: watchlist_8_companies\n"
+            "watchlist_path: config/watchlist.csv\n"
+            "history_seed_submission_ids: []\n"
+            f"{document_ids}"
+            "correction_links: []\n"
+            "stages:\n"
+            "  - name: T1\n"
+            '    as_of_datetime: "2026-07-01T18:00:00+09:00"\n'
+            '    visible_submission_ids: ["20260701000001"]\n'
+        ),
+        encoding="utf-8",
+    )
+
+
+def _without_structured_row(
+    submission_id: str,
+    *,
+    keep_document: bool = True,
+) -> list[tuple[dict[str, object], bytes]]:
+    result: list[tuple[dict[str, object], bytes]] = []
+    for entry, data in _complete_source_entries():
+        if entry["role"] == "document" and (
+            submission_id in entry["submission_ids"]
+        ) and not keep_document:
+            continue
+        if entry["role"] != "cb_response":
+            result.append((entry, data))
+            continue
+        payload = json.loads(data)
+        payload["list"] = [
+            row
+            for row in payload["list"]
+            if row["rcept_no"] != submission_id
+        ]
+        changed = _json_bytes(payload)
+        updated = dict(entry)
+        updated["sha256"] = hashlib.sha256(changed).hexdigest()
+        updated["submission_ids"] = [
+            row["rcept_no"] for row in payload["list"]
+        ]
+        result.append((updated, changed))
+    return result
+
+
+class _SparseExtractor:
+    adapter_version = "upstage-document-parse-v2"
+    network_capable = False
+
+    def extract(self, request):
+        return DocumentExtraction(
+            submission_id=request.submission_id,
+            snapshot_fields=(
+                DocumentSnapshotField(
+                    field="bond_round",
+                    value="3회",
+                    evidence_text="회차 3회",
+                    source_page=None,
+                    source_section="본문",
+                ),
+                DocumentSnapshotField(
+                    field="board_decision_date",
+                    value=date(2026, 7, 1),
+                    evidence_text="이사회결의일 2026-07-01",
+                    source_page=None,
+                    source_section="본문",
+                ),
+            ),
+        )
+
+
 def _write_history_stage_plan(path: Path) -> None:
     path.write_text(
         """
@@ -494,6 +688,237 @@ def test_builds_loader_valid_t1_t2_case(tmp_path: Path) -> None:
         "20260701000001",
         "20260710000002",
     ]
+
+
+def test_explicit_document_backed_missing_cb_builds_sparse_snapshot(
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "handoff"
+    _write_handoff(
+        source_root,
+        entries=_without_structured_row("20260701000001"),
+    )
+    plan_path = tmp_path / "sparse-plan.yaml"
+    _write_sparse_stage_plan(plan_path, declared=True)
+    output_root = tmp_path / "cases"
+
+    source_bundle = load_handoff_bundle(source_root)
+    stage_plan = load_stage_plan(plan_path)
+
+    cache_root = tmp_path / "cache"
+    prepare_document_cache(
+        source_bundle,
+        stage_plan,
+        cache_root,
+        _SparseExtractor(),
+    )
+    build_replay_case(
+        source_bundle,
+        stage_plan,
+        load_watchlist(ROOT / "config" / "watchlist.csv"),
+        output_root,
+        preseeded_document_cache_root=cache_root,
+    )
+    bundle = load_replay_case(
+        output_root,
+        "watchlist-8-sparse",
+        "T1",
+    )
+
+    snapshot = bundle.cb_records[0]
+    assert snapshot.raw_values == {}
+    assert snapshot.sources == {}
+    assert not any(snapshot.field_presence.values())
+    assert snapshot.warning_codes == [
+        WarningCode.DOCUMENT_BACKED_SPARSE_INPUT
+    ]
+    document = source_bundle.file("documents/20260701000001.zip")
+    key = document_cache_key(
+        document.data,
+        "1.0",
+        "upstage-document-parse-v2",
+    )
+    expected_cache_path = f"ai_cache/document_ai/{key}.json"
+    assert expected_cache_path in {
+        item.path for item in bundle.manifest.files
+    }
+    assert {
+        artifact.relative_path
+        for artifact in bundle.runtime_artifacts
+        if artifact.role == "preseeded_ai_cache"
+    } == {expected_cache_path}
+
+
+def test_missing_cb_without_document_declaration_fails(tmp_path: Path) -> None:
+    source_root = tmp_path / "handoff"
+    _write_handoff(
+        source_root,
+        entries=_without_structured_row("20260701000001"),
+    )
+    plan_path = tmp_path / "plan.yaml"
+    _write_sparse_stage_plan(plan_path, declared=False)
+
+    with pytest.raises(HandoffValidationError, match="missing CB"):
+        build_replay_case(
+            load_handoff_bundle(source_root),
+            load_stage_plan(plan_path),
+            load_watchlist(ROOT / "config" / "watchlist.csv"),
+            tmp_path / "cases",
+        )
+
+
+def test_document_backed_declaration_without_document_fails(
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "handoff"
+    _write_handoff(
+        source_root,
+        entries=_without_structured_row(
+            "20260701000001",
+            keep_document=False,
+        ),
+    )
+    plan_path = tmp_path / "plan.yaml"
+    _write_sparse_stage_plan(plan_path, declared=True)
+
+    with pytest.raises(HandoffValidationError, match="document"):
+        build_replay_case(
+            load_handoff_bundle(source_root),
+            load_stage_plan(plan_path),
+            load_watchlist(ROOT / "config" / "watchlist.csv"),
+            tmp_path / "cases",
+        )
+
+
+def test_document_backed_plan_requires_preseeded_cache_root(
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "handoff"
+    _write_handoff(
+        source_root,
+        entries=_without_structured_row("20260701000001"),
+    )
+    plan_path = tmp_path / "plan.yaml"
+    _write_sparse_stage_plan(plan_path, declared=True)
+
+    with pytest.raises(HandoffValidationError, match="preseeded"):
+        build_replay_case(
+            load_handoff_bundle(source_root),
+            load_stage_plan(plan_path),
+            load_watchlist(ROOT / "config" / "watchlist.csv"),
+            tmp_path / "cases",
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing", "corrupt", "wrong_submission", "wrong_schema", "wrong_adapter"],
+)
+def test_document_cache_seed_rejects_invalid_exact_record(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    source_root = tmp_path / "handoff"
+    _write_handoff(
+        source_root,
+        entries=_without_structured_row("20260701000001"),
+    )
+    plan_path = tmp_path / "plan.yaml"
+    _write_sparse_stage_plan(plan_path, declared=True)
+    bundle = load_handoff_bundle(source_root)
+    plan = load_stage_plan(plan_path)
+    cache_root = tmp_path / "cache"
+    prepare_document_cache(
+        bundle,
+        plan,
+        cache_root,
+        _SparseExtractor(),
+    )
+    source = bundle.file("documents/20260701000001.zip")
+    key = document_cache_key(
+        source.data,
+        "1.0",
+        "upstage-document-parse-v2",
+    )
+    path = ValidatedJsonCache(cache_root).cache_path(
+        plan.case_id,
+        "document_ai",
+        key,
+    )
+    if mutation == "missing":
+        path.unlink()
+    elif mutation == "corrupt":
+        path.write_text("{not-json", encoding="utf-8")
+    else:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if mutation == "wrong_submission":
+            record["payload"]["submission_id"] = "20260710000002"
+            record["payload_sha256"] = payload_sha256(record["payload"])
+        elif mutation == "wrong_schema":
+            record["schema_version"] = "2.0"
+        else:
+            record["adapter_version"] = "wrong-adapter"
+        path.write_text(
+            json.dumps(record, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    with pytest.raises(HandoffValidationError, match="cache record"):
+        build_replay_case(
+            bundle,
+            plan,
+            load_watchlist(ROOT / "config" / "watchlist.csv"),
+            tmp_path / "cases",
+            preseeded_document_cache_root=cache_root,
+        )
+
+
+def test_document_cache_seed_rejects_symlinked_record(
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "handoff"
+    _write_handoff(
+        source_root,
+        entries=_without_structured_row("20260701000001"),
+    )
+    plan_path = tmp_path / "plan.yaml"
+    _write_sparse_stage_plan(plan_path, declared=True)
+    bundle = load_handoff_bundle(source_root)
+    plan = load_stage_plan(plan_path)
+    cache_root = tmp_path / "cache"
+    prepare_document_cache(
+        bundle,
+        plan,
+        cache_root,
+        _SparseExtractor(),
+    )
+    source = bundle.file("documents/20260701000001.zip")
+    key = document_cache_key(
+        source.data,
+        "1.0",
+        "upstage-document-parse-v2",
+    )
+    path = ValidatedJsonCache(cache_root).cache_path(
+        plan.case_id,
+        "document_ai",
+        key,
+    )
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(path.read_bytes())
+    path.unlink()
+    try:
+        path.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+
+    with pytest.raises(HandoffValidationError, match="unsafe"):
+        build_replay_case(
+            bundle,
+            plan,
+            load_watchlist(ROOT / "config" / "watchlist.csv"),
+            tmp_path / "cases",
+            preseeded_document_cache_root=cache_root,
+        )
 
 
 def test_history_seed_builds_one_canonical_corrected_event(

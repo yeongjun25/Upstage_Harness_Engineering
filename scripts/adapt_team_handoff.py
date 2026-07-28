@@ -29,6 +29,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage-plan", required=True, type=Path)
     parser.add_argument("--watchlist", required=True, type=Path)
     parser.add_argument("--output-root", required=True, type=Path)
+    parser.add_argument(
+        "--preseeded-document-cache-root",
+        type=Path,
+    )
     return parser
 
 
@@ -41,6 +45,9 @@ def main(args: argparse.Namespace) -> int:
         stage_plan,
         watchlist,
         args.output_root,
+        preseeded_document_cache_root=(
+            args.preseeded_document_cache_root
+        ),
     )
     print(case_path)
     return 0

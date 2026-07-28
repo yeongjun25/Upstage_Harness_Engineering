@@ -193,7 +193,10 @@ def build_disclosure_summary(raw: Mapping[str, object]) -> DisclosureSummary | N
 
 
 def build_cb_snapshot(
-    row: Mapping[str, object], submission: DisclosureSummary
+    row: Mapping[str, object],
+    submission: DisclosureSummary,
+    *,
+    document_backed_sparse: bool = False,
 ) -> CBSubmissionSnapshot:
     """Build a D2 snapshot from exactly one same-version structured CB row."""
     raw_submission_id = _required_text(row, "rcept_no")
@@ -240,6 +243,8 @@ def build_cb_snapshot(
     board_decision_date = mapped("bddd", "board_decision_date", parse_date)
 
     warnings: list[WarningCode] = []
+    if document_backed_sparse:
+        warnings.append(WarningCode.DOCUMENT_BACKED_SPARSE_INPUT)
     if (
         amount_krw is not None
         and all(presence[path] for path in _PURPOSE_RAW_TO_PATH.values())
