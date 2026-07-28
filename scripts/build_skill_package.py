@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -13,10 +12,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from signaldart.skill_packaging import (
+from signaldart.skill_packaging import (  # noqa: E402
     BuildRequest,
     PackageBuildError,
-    stage_skill_tree,
+    build_skill_zip,
 )
 
 
@@ -59,10 +58,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         expected_documents=EXPECTED_DOCUMENTS,
     )
     try:
-        with tempfile.TemporaryDirectory(prefix="signaldart-skill-") as temporary:
-            summary = stage_skill_tree(
-                request, Path(temporary) / "skills" / "data-analysis"
-            )
+        summary = build_skill_zip(request)
     except (OSError, PackageBuildError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

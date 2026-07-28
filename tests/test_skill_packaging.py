@@ -1,6 +1,9 @@
+import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
@@ -8,14 +11,27 @@ from signaldart.skill_packaging import (
     BuildRequest,
     PackageBuildError,
     assert_safe_relative_path,
+    build_skill_zip,
     collect_source_files,
     sha256_file,
     stage_skill_tree,
+    verify_staged_tree,
 )
 from signaldart import skill_packaging
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _synthetic_request(tmp_path: Path, output_name: str) -> BuildRequest:
+    return BuildRequest(
+        repo_root=ROOT,
+        template_root=ROOT / "submission" / "skill-template",
+        case_root=ROOT / "tests" / "fixtures" / "replay_loader_case",
+        output_zip=tmp_path / output_name,
+        case_id="replay_loader_case",
+        expected_documents=(),
+    )
 
 
 def test_validate_template_requires_timely_contract() -> None:
@@ -154,6 +170,244 @@ def test_stage_skill_tree_copies_current_source_bytes(tmp_path: Path) -> None:
     assert summary["source_file_count"] > 20
 
 
+def test_build_skill_zip_is_deterministic(tmp_path: Path) -> None:
+    request_one = _synthetic_request(tmp_path, "one.zip")
+    request_two = _synthetic_request(tmp_path, "two.zip")
+
+    first = build_skill_zip(request_one)
+    second = build_skill_zip(request_two)
+
+    assert sha256_file(request_one.output_zip) == sha256_file(
+        request_two.output_zip
+    )
+    assert first["zip_sha256"] == second["zip_sha256"]
+    assert first["zip_size"] == request_one.output_zip.stat().st_size
+    assert second["zip_size"] == request_two.output_zip.stat().st_size
+
+
+def test_build_skill_zip_writes_manifested_case_distinct_alias(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+
+    build_skill_zip(request)
+
+    with zipfile.ZipFile(request.output_zip) as archive:
+        canonical = "skills/data-analysis/SKILL.md"
+        alias = "skills/data-analysis/skill.md"
+        assert canonical in archive.namelist()
+        assert alias in archive.namelist()
+        assert archive.read(canonical) == archive.read(alias)
+        manifest = json.loads(
+            archive.read(
+                "skills/data-analysis/PACKAGE-MANIFEST.json"
+            ).decode("utf-8")
+        )
+        assert manifest["archive_aliases"] == {"skill.md": "SKILL.md"}
+        for info in archive.infolist():
+            assert info.date_time == (1980, 1, 1, 0, 0, 0)
+            assert info.compress_type == zipfile.ZIP_DEFLATED
+            assert info.external_attr == 0o100644 << 16
+            assert info.flag_bits & 0x800
+
+
+def test_verify_staged_tree_rejects_changed_runtime(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    skill_root = tmp_path / "staged"
+    stage_skill_tree(request, skill_root)
+    target = skill_root / "src" / "signaldart" / "solar.py"
+    target.write_text("# tampered\n", encoding="utf-8")
+
+    with pytest.raises(PackageBuildError, match="hash mismatch"):
+        verify_staged_tree(request, skill_root)
+
+
+def test_packaged_verifier_rejects_manifested_file_tamper(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    skill_root = tmp_path / "staged"
+    stage_skill_tree(request, skill_root)
+    verifier = runpy.run_path(
+        str(
+            ROOT
+            / "submission"
+            / "skill-template"
+            / "scripts"
+            / "verify_package.py"
+        )
+    )
+    verify_manifest = verifier["verify_manifest"]
+    verification_error = verifier["PackageVerificationError"]
+    (skill_root / "README.md").write_text("# tampered\n", encoding="utf-8")
+
+    with pytest.raises(verification_error, match="hash mismatch"):
+        verify_manifest(skill_root)
+
+
+def test_packaged_verifier_rejects_malformed_document_inventory(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    skill_root = tmp_path / "staged"
+    stage_skill_tree(request, skill_root)
+    verifier = runpy.run_path(
+        str(
+            ROOT
+            / "submission"
+            / "skill-template"
+            / "scripts"
+            / "verify_package.py"
+        )
+    )
+    verify_manifest = verifier["verify_manifest"]
+    verification_error = verifier["PackageVerificationError"]
+    manifest_path = skill_root / "PACKAGE-MANIFEST.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["expected_documents"] = [{}]
+    manifest_path.write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+
+    with pytest.raises(verification_error, match="document inventory"):
+        verify_manifest(skill_root, expected_documents=frozenset())
+
+
+def test_packaged_verifier_requires_archive_alias_for_extracted_tree(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    skill_root = tmp_path / "staged"
+    stage_skill_tree(request, skill_root)
+    verifier = runpy.run_path(
+        str(
+            ROOT
+            / "submission"
+            / "skill-template"
+            / "scripts"
+            / "verify_package.py"
+        )
+    )
+    verify_manifest = verifier["verify_manifest"]
+    verification_error = verifier["PackageVerificationError"]
+    if (skill_root / "skill.md").is_file():
+        pytest.skip("filesystem collapses case-distinct aliases")
+
+    with pytest.raises(verification_error, match="archive alias is missing"):
+        verify_manifest(skill_root, require_archive_alias=True)
+
+
+def test_packaged_verifier_accepts_case_insensitive_alias_collapse(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    skill_root = tmp_path / "staged"
+    stage_skill_tree(request, skill_root)
+    inventory = {
+        path.relative_to(skill_root).as_posix()
+        for path in skill_root.rglob("*")
+        if path.is_file()
+    }
+    if (
+        "skill.md" in inventory
+        or not (skill_root / "skill.md").is_file()
+    ):
+        pytest.skip("filesystem preserves case-distinct aliases")
+    verifier = runpy.run_path(
+        str(
+            ROOT
+            / "submission"
+            / "skill-template"
+            / "scripts"
+            / "verify_package.py"
+        )
+    )
+
+    verifier["verify_manifest"](skill_root, require_archive_alias=True)
+
+
+def test_packaged_verifier_accepts_built_zip_after_extraction(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    build_skill_zip(request)
+    extracted = tmp_path / "extracted"
+    with zipfile.ZipFile(request.output_zip) as archive:
+        archive.extractall(extracted)
+    verifier = runpy.run_path(
+        str(
+            ROOT
+            / "submission"
+            / "skill-template"
+            / "scripts"
+            / "verify_package.py"
+        )
+    )
+
+    verifier["verify_manifest"](
+        extracted / "skills" / "data-analysis",
+        require_archive_alias=True,
+    )
+
+
+def test_packaged_verifier_normalizes_lowercase_alias_collapse(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    skill_root = tmp_path / "staged"
+    stage_skill_tree(request, skill_root)
+    canonical = skill_root / "SKILL.md"
+    temporary = skill_root / "skill-name.tmp"
+    canonical.rename(temporary)
+    temporary.rename(skill_root / "skill.md")
+    inventory = {
+        path.relative_to(skill_root).as_posix()
+        for path in skill_root.rglob("*")
+        if path.is_file()
+    }
+    if "skill.md" not in inventory or (skill_root / "SKILL.md").is_file() is False:
+        pytest.skip("filesystem does not expose a lowercase alias collapse")
+    verifier = runpy.run_path(
+        str(
+            ROOT
+            / "submission"
+            / "skill-template"
+            / "scripts"
+            / "verify_package.py"
+        )
+    )
+
+    verifier["verify_manifest"](skill_root, require_archive_alias=True)
+
+
+def test_packaged_verifier_rejects_non_string_source_revision(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    skill_root = tmp_path / "staged"
+    stage_skill_tree(request, skill_root)
+    verifier = runpy.run_path(
+        str(
+            ROOT
+            / "submission"
+            / "skill-template"
+            / "scripts"
+            / "verify_package.py"
+        )
+    )
+    verify_manifest = verifier["verify_manifest"]
+    verification_error = verifier["PackageVerificationError"]
+    manifest_path = skill_root / "PACKAGE-MANIFEST.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["source_revision"] = int("1" * 40)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(verification_error, match="source revision"):
+        verify_manifest(skill_root)
+
+
 def test_stage_skill_tree_rejects_case_insensitive_forbidden_paths(
     tmp_path: Path,
 ) -> None:
@@ -240,3 +494,75 @@ def test_build_skill_package_cli_describes_required_arguments() -> None:
     assert "--case-root" in result.stdout
     assert "--output" in result.stdout
     assert "--overwrite" in result.stdout
+
+
+def test_build_skill_package_cli_publishes_zip_summary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli = runpy.run_path(str(ROOT / "scripts" / "build_skill_package.py"))
+    observed: dict[str, BuildRequest] = {}
+
+    def fake_build_skill_zip(request: BuildRequest) -> dict[str, object]:
+        observed["request"] = request
+        return {
+            "source_revision": "a" * 40,
+            "source_file_count": 31,
+            "package_file_count": 52,
+            "zip_size": 1234,
+            "zip_sha256": "b" * 64,
+        }
+
+    def fail_if_staging_only(*args: object, **kwargs: object) -> None:
+        raise AssertionError("CLI must publish the ZIP instead of only staging")
+
+    cli["main"].__globals__["build_skill_zip"] = fake_build_skill_zip
+    cli["main"].__globals__["stage_skill_tree"] = fail_if_staging_only
+    output = tmp_path / "skill.zip"
+
+    exit_code = cli["main"](
+        [
+            "--case-root",
+            str(tmp_path / "private-case"),
+            "--output",
+            str(output),
+            "--overwrite",
+        ]
+    )
+
+    assert exit_code == 0
+    assert observed["request"].output_zip == output
+    assert json.loads(capsys.readouterr().out) == {
+        "package_file_count": 52,
+        "source_file_count": 31,
+        "source_revision": "a" * 40,
+        "zip_sha256": "b" * 64,
+        "zip_size": 1234,
+    }
+
+
+def test_build_skill_package_cli_preserves_existing_output_without_overwrite(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli = runpy.run_path(str(ROOT / "scripts" / "build_skill_package.py"))
+    output = tmp_path / "skill.zip"
+    output.write_bytes(b"existing archive")
+
+    def fail_if_called(request: BuildRequest) -> dict[str, object]:
+        raise AssertionError(f"builder unexpectedly called for {request}")
+
+    cli["main"].__globals__["build_skill_zip"] = fail_if_called
+
+    exit_code = cli["main"](
+        [
+            "--case-root",
+            str(tmp_path / "private-case"),
+            "--output",
+            str(output),
+        ]
+    )
+
+    assert exit_code == 2
+    assert output.read_bytes() == b"existing archive"
+    assert "use --overwrite" in capsys.readouterr().err

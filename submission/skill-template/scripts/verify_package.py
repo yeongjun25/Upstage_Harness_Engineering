@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -25,6 +26,7 @@ EXPECTED_DOCUMENTS = frozenset(
     }
 )
 REQUIRED_FILES = (
+    "PACKAGE-MANIFEST.json",
     "SKILL.md",
     "README.md",
     "requirements.txt",
@@ -50,6 +52,8 @@ REQUIRED_FILES = (
     "scripts/verify_package.py",
     f"replay/cases/{CASE_ID}/manifest.yaml",
 )
+MANIFEST_SCHEMA_VERSION = "1.0"
+ARCHIVE_ALIASES = {"skill.md": "SKILL.md"}
 FORBIDDEN_DIRECTORIES = frozenset(
     {"state", "outputs", "__pycache__", ".pytest_cache", ".git", ".venv"}
 )
@@ -65,6 +69,164 @@ BEARER_VALUE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b")
 
 class PackageVerificationError(ValueError):
     """Raised when a Skill tree is unsafe or incomplete."""
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_manifest_path(relative: str) -> PurePosixPath:
+    path = PurePosixPath(relative)
+    if (
+        path.is_absolute()
+        or not path.parts
+        or ".." in path.parts
+        or path.as_posix() != relative
+    ):
+        raise PackageVerificationError(
+            f"manifest contains unsafe path: {relative}"
+        )
+    return path
+
+
+def _hash_mapping(value: object, *, label: str) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise PackageVerificationError(f"{label} must be a hash mapping")
+    hashes: dict[str, str] = {}
+    for relative, checksum in value.items():
+        if (
+            not isinstance(relative, str)
+            or not isinstance(checksum, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", checksum)
+        ):
+            raise PackageVerificationError(
+                f"{label} must map paths to SHA-256 hashes"
+            )
+        _safe_manifest_path(relative)
+        hashes[relative] = checksum
+    return hashes
+
+
+def verify_manifest(
+    root: Path,
+    *,
+    expected_case_id: str | None = None,
+    expected_documents: frozenset[str] | None = None,
+    require_archive_alias: bool = False,
+) -> dict[str, Any]:
+    """Verify the self-contained package inventory and archive alias contract."""
+    manifest_path = root / "PACKAGE-MANIFEST.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise PackageVerificationError(
+            "PACKAGE-MANIFEST.json is missing or unsafe"
+        )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise PackageVerificationError(
+            "PACKAGE-MANIFEST.json is invalid"
+        ) from error
+    required_fields = {
+        "schema_version",
+        "case_id",
+        "expected_documents",
+        "source_revision",
+        "source_files",
+        "package_files",
+        "archive_aliases",
+    }
+    if not isinstance(manifest, dict) or set(manifest) != required_fields:
+        raise PackageVerificationError("package manifest fields mismatch")
+    if manifest["schema_version"] != MANIFEST_SCHEMA_VERSION:
+        raise PackageVerificationError("package manifest schema mismatch")
+    if not isinstance(manifest["source_revision"], str) or not re.fullmatch(
+        r"[0-9a-f]{40}", manifest["source_revision"]
+    ):
+        raise PackageVerificationError("package source revision is invalid")
+    if expected_case_id is not None and manifest["case_id"] != expected_case_id:
+        raise PackageVerificationError("package case ID mismatch")
+    documents = manifest["expected_documents"]
+    if (
+        not isinstance(documents, list)
+        or any(
+            not isinstance(document, str)
+            or PurePosixPath(document).name != document
+            or not document.endswith(".zip")
+            for document in documents
+        )
+        or len(documents) != len(set(documents))
+    ):
+        raise PackageVerificationError("package document inventory is invalid")
+    if expected_documents is not None and (
+        frozenset(documents) != expected_documents
+        or len(documents) != len(expected_documents)
+    ):
+        raise PackageVerificationError("package document inventory mismatch")
+    if manifest["archive_aliases"] != ARCHIVE_ALIASES:
+        raise PackageVerificationError(
+            "package must declare skill.md -> SKILL.md archive alias"
+        )
+
+    source_hashes = _hash_mapping(
+        manifest["source_files"], label="source_files"
+    )
+    package_hashes = _hash_mapping(
+        manifest["package_files"], label="package_files"
+    )
+    if not set(source_hashes).issubset(package_hashes) or any(
+        package_hashes[relative] != checksum
+        for relative, checksum in source_hashes.items()
+    ):
+        raise PackageVerificationError(
+            "source_files must match packaged source hashes"
+        )
+
+    inventory: dict[str, Path] = {}
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise PackageVerificationError(f"symlink is forbidden: {path}")
+        if path.is_file():
+            relative = path.relative_to(root).as_posix()
+            inventory[relative] = path
+        elif not path.is_dir():
+            raise PackageVerificationError(
+                f"unsafe package path: {path.relative_to(root)}"
+            )
+    inventory.pop("PACKAGE-MANIFEST.json", None)
+
+    canonical = root / ARCHIVE_ALIASES["skill.md"]
+    alias = root / "skill.md"
+    if canonical.is_symlink() or not canonical.is_file():
+        raise PackageVerificationError("SKILL.md alias target is missing")
+    try:
+        collapsed_alias = alias.is_file() and alias.samefile(canonical)
+    except OSError:
+        collapsed_alias = False
+    if (
+        require_archive_alias
+        and "skill.md" not in inventory
+        and not collapsed_alias
+    ):
+        raise PackageVerificationError("skill.md archive alias is missing")
+    if alias.is_file() and alias.read_bytes() != canonical.read_bytes():
+        raise PackageVerificationError("skill.md archive alias differs")
+    if "skill.md" in inventory:
+        if collapsed_alias and "SKILL.md" not in inventory:
+            inventory["SKILL.md"] = inventory.pop("skill.md")
+        else:
+            inventory.pop("skill.md")
+    if set(inventory) != set(package_hashes):
+        raise PackageVerificationError("unlisted or missing package files")
+    for relative, expected_hash in package_hashes.items():
+        if _sha256_file(inventory[relative]) != expected_hash:
+            raise PackageVerificationError(
+                f"package file hash mismatch: {relative}"
+            )
+    return manifest
 
 
 def _require_regular_files(root: Path) -> None:
@@ -202,6 +364,12 @@ def verify(root: Path = SKILL_ROOT) -> dict[str, Any]:
     if not resolved.is_dir() or resolved.is_symlink():
         raise PackageVerificationError("Skill root must be one real directory")
     _require_regular_files(resolved)
+    manifest = verify_manifest(
+        resolved,
+        expected_case_id=CASE_ID,
+        expected_documents=EXPECTED_DOCUMENTS,
+        require_archive_alias=True,
+    )
     _parse_skill_frontmatter(resolved)
     _require_offline_config(resolved)
     _check_tree_safety(resolved)
@@ -214,6 +382,8 @@ def verify(root: Path = SKILL_ROOT) -> dict[str, Any]:
         "fixture_checksums": "pass",
         "raw_document_count": raw_document_count,
         "license_review_status": "required",
+        "source_revision": manifest["source_revision"],
+        "manifest_hashes": "pass",
     }
 
 
