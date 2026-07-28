@@ -4,8 +4,10 @@
 대체한다 (2026-07-28 팀 합의 기준 기능 검증).
 """
 
+import csv
 import json
 import zipfile
+from datetime import date
 
 import pytest
 import yaml
@@ -20,6 +22,32 @@ def _api_key(monkeypatch):
 
 def _json_bytes(obj) -> bytes:
     return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+# --- 날짜 검증 (2026-07-28 팀원2 요청) ---
+
+
+def test_validate_date_range_converts_yyyymmdd_to_iso():
+    start_iso, end_iso = hx._validate_date_range("20200101", "20260728")
+
+    assert start_iso == "2020-01-01"
+    assert end_iso == "2026-07-28"
+
+
+def test_validate_date_range_rejects_nonexistent_date():
+    with pytest.raises(hx.HandoffExportError):
+        hx._validate_date_range("20260230", "20260728")  # 2월 30일은 존재하지 않음
+
+
+def test_validate_date_range_rejects_start_after_end():
+    with pytest.raises(hx.HandoffExportError):
+        hx._validate_date_range("20260728", "20200101")
+
+
+@pytest.mark.parametrize("bad_value", ["", " ", "2026010", "202601011", "abcdefgh"])
+def test_validate_date_range_rejects_blank_or_wrong_length(bad_value):
+    with pytest.raises(hx.HandoffExportError):
+        hx._validate_date_range(bad_value, "20260728")
 
 
 def test_export_disclosure_pages_preserves_raw_pages_without_merging(monkeypatch, tmp_path):
@@ -65,7 +93,7 @@ def test_export_financials_saves_only_cfs_when_cfs_has_data(monkeypatch, tmp_pat
         financial_rcept_no="20220331003484",
         business_year="2022",
         report_code="11011",
-        as_of_date=__import__("datetime").date(2022, 6, 3),
+        as_of_date=date(2022, 6, 3),
         fs_div="CFS",
     )
     monkeypatch.setattr(fp, "select_latest_financial_report", lambda *a: candidate)
@@ -79,11 +107,12 @@ def test_export_financials_saves_only_cfs_when_cfs_has_data(monkeypatch, tmp_pat
 
     monkeypatch.setattr(dart_client, "fetch_financials_raw", fake_financials_raw)
 
-    entries = hx.export_financials_for_disclosure(
-        "00469799", __import__("datetime").date(2022, 6, 3), tmp_path
+    entries, statuses = hx.export_financials_for_disclosure(
+        "00469799", date(2022, 6, 3), tmp_path
     )
 
     assert calls == ["CFS"]
+    assert statuses == {"CFS": "000"}
     assert len(entries) == 1
     entry = entries[0]
     assert entry["path"] == "financials/20220331003484-CFS.json"
@@ -101,7 +130,7 @@ def test_export_financials_saves_both_cfs_and_ofs_when_cfs_empty(monkeypatch, tm
         financial_rcept_no="20220331003484",
         business_year="2022",
         report_code="11011",
-        as_of_date=__import__("datetime").date(2022, 6, 3),
+        as_of_date=date(2022, 6, 3),
         fs_div="OFS",
         warnings=["CFS_NOT_FOUND"],
     )
@@ -115,11 +144,12 @@ def test_export_financials_saves_both_cfs_and_ofs_when_cfs_empty(monkeypatch, tm
 
     monkeypatch.setattr(dart_client, "fetch_financials_raw", fake_financials_raw)
 
-    entries = hx.export_financials_for_disclosure(
-        "00469799", __import__("datetime").date(2022, 6, 3), tmp_path
+    entries, statuses = hx.export_financials_for_disclosure(
+        "00469799", date(2022, 6, 3), tmp_path
     )
 
     assert calls == ["CFS", "OFS"]
+    assert statuses == {"CFS": "013", "OFS": "000"}
     assert {e["fs_div"] for e in entries} == {"CFS", "OFS"}
     assert (tmp_path / "financials" / "20220331003484-CFS.json").exists()
     assert (tmp_path / "financials" / "20220331003484-OFS.json").exists()
@@ -172,31 +202,38 @@ def test_verify_no_api_key_leak_passes_when_absent(tmp_path):
 
 
 def test_build_manifest_schema():
-    manifest = hx.build_manifest("bundle-1", "20200101", "20260728", [{"path": "a"}])
+    manifest = hx.build_manifest("bundle-1", "2020-01-01", "2026-07-28", [{"path": "a"}])
 
     assert manifest["schema_version"] == "1.0"
     assert manifest["bundle_id"] == "bundle-1"
     assert manifest["source"] == "OpenDART"
     assert manifest["timezone"] == "Asia/Seoul"
-    assert manifest["query"] == {"start_date": "20200101", "end_date": "20260728"}
+    assert manifest["query"] == {"start_date": "2020-01-01", "end_date": "2026-07-28"}
     assert manifest["files"] == [{"path": "a"}]
 
 
-def test_export_handoff_bundle_end_to_end_no_cb_activity(monkeypatch, tmp_path):
-    """CB 관련 공시가 하나도 없는 '정상통제' 기업 시나리오 — 공시 페이지와 cb 응답만
-    저장되고, 재무·문서는 없어야 한다."""
+def _patch_no_cb_activity(monkeypatch):
     empty_page = _json_bytes({"status": "013", "total_page": 0, "list": []})
     monkeypatch.setattr(dart_client, "fetch_disclosure_pages_raw", lambda *a: [empty_page])
     monkeypatch.setattr(
         dart_client, "fetch_cb_records_raw", lambda *a: _json_bytes({"status": "013", "list": []})
     )
 
-    zip_path = hx.export_handoff_bundle(["00126380"], "20200101", "20260728", str(tmp_path))
 
-    assert zip_path.exists()
-    assert zip_path.name.startswith("signaldart-handoff-")
+def test_export_handoff_bundle_end_to_end_no_cb_activity(monkeypatch, tmp_path):
+    """CB 관련 공시가 하나도 없는 '정상통제' 기업 시나리오 — 공시 페이지와 cb 응답만
+    저장되고, 재무·문서는 없어야 한다."""
+    _patch_no_cb_activity(monkeypatch)
 
-    with zipfile.ZipFile(zip_path) as zf:
+    result = hx.export_handoff_bundle(
+        [("00126380", "삼성전자")], "20200101", "20260728", str(tmp_path)
+    )
+
+    assert result.zip_path.exists()
+    assert result.zip_path.name.startswith("signaldart-handoff-")
+    assert result.manifest["query"] == {"start_date": "2020-01-01", "end_date": "2026-07-28"}
+
+    with zipfile.ZipFile(result.zip_path) as zf:
         names = zf.namelist()
         manifest_name = next(n for n in names if n.endswith("handoff-manifest.yaml"))
         manifest = yaml.safe_load(zf.read(manifest_name))
@@ -206,6 +243,13 @@ def test_export_handoff_bundle_end_to_end_no_cb_activity(monkeypatch, tmp_path):
     assert roles == {"disclosure_page", "cb_response"}
     assert all("crtfc_key" not in json.dumps(f) for f in manifest["files"])
 
+    # collection-summary는 ZIP 밖 별도 파일이어야 하고, CB 활동이 없으므로 데이터 행은 0개
+    assert result.collection_summary_path.exists()
+    assert result.collection_summary_path.parent == tmp_path
+    with result.collection_summary_path.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert rows == []
+
 
 def test_export_handoff_bundle_with_cb_activity_includes_financials_and_documents(
     monkeypatch, tmp_path
@@ -214,7 +258,7 @@ def test_export_handoff_bundle_with_cb_activity_includes_financials_and_document
         "rcept_no": "20220603000364",
         "rcept_dt": "20220603",
         "corp_code": "00469799",
-        "report_nm": "주요사항보고서(전환사채권발행결정)",
+        "report_nm": "[기재정정]주요사항보고서(전환사채권발행결정)",
     }
     page = _json_bytes({"status": "000", "total_page": 1, "list": [disclosure_item]})
     monkeypatch.setattr(dart_client, "fetch_disclosure_pages_raw", lambda *a: [page])
@@ -229,7 +273,7 @@ def test_export_handoff_bundle_with_cb_activity_includes_financials_and_document
         financial_rcept_no="20220331003484",
         business_year="2022",
         report_code="11011",
-        as_of_date=__import__("datetime").date(2022, 6, 3),
+        as_of_date=date(2022, 6, 3),
         fs_div="CFS",
     )
     monkeypatch.setattr(fp, "select_latest_financial_report", lambda *a: candidate)
@@ -250,9 +294,11 @@ def test_export_handoff_bundle_with_cb_activity_includes_financials_and_document
 
     monkeypatch.setattr(dart_client, "download_document", fake_download_document)
 
-    zip_path = hx.export_handoff_bundle(["00469799"], "20200101", "20260728", str(tmp_path))
+    result = hx.export_handoff_bundle(
+        [("00469799", "이엔플러스")], "20200101", "20260728", str(tmp_path)
+    )
 
-    with zipfile.ZipFile(zip_path) as zf:
+    with zipfile.ZipFile(result.zip_path) as zf:
         manifest_name = next(n for n in zf.namelist() if n.endswith("handoff-manifest.yaml"))
         manifest = yaml.safe_load(zf.read(manifest_name))
 
@@ -261,3 +307,59 @@ def test_export_handoff_bundle_with_cb_activity_includes_financials_and_document
     assert "cb_response" in roles
     assert "financial_rows" in roles
     assert "document" in roles
+
+    with result.collection_summary_path.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["corp_code"] == "00469799"
+    assert row["corp_name"] == "이엔플러스"
+    assert row["rcept_no"] == "20220603000364"
+    assert row["is_correction"] == "True"
+    assert row["cb_response_row_present"] == "True"
+    assert row["document_zip_present"] == "True"
+    assert row["document_status_014"] == "False"
+    assert row["financial_cfs_present"] == "True"
+    assert row["financial_cfs_status"] == "000"
+    assert row["financial_ofs_present"] == "False"
+
+
+def test_export_handoff_bundle_records_014_and_missing_cb_row_in_summary(monkeypatch, tmp_path):
+    """cvbdIsDecsn 응답에 이 rcept_no가 없고(최신 정정으로 덮어써짐), 문서도 014인
+    시나리오 — event_id를 만들지 않고, 있는 그대로 false로 기록해야 한다."""
+    disclosure_item = {
+        "rcept_no": "20220530000758",
+        "rcept_dt": "20220530",
+        "corp_code": "00469799",
+        "report_nm": "주요사항보고서(전환사채권발행결정)",
+    }
+    page = _json_bytes({"status": "000", "total_page": 1, "list": [disclosure_item]})
+    monkeypatch.setattr(dart_client, "fetch_disclosure_pages_raw", lambda *a: [page])
+    # cvbdIsDecsn 응답에는 이 rcept_no가 없음 (다른, 더 최신 rcept_no만 있음)
+    monkeypatch.setattr(
+        dart_client,
+        "fetch_cb_records_raw",
+        lambda *a: _json_bytes({"status": "000", "list": [{"rcept_no": "20220603000364"}]}),
+    )
+    monkeypatch.setattr(
+        fp,
+        "select_latest_financial_report",
+        lambda *a: (_ for _ in ()).throw(fp.FinancialDataUnavailableError("no candidate")),
+    )
+    monkeypatch.setattr(dart_client, "download_document", lambda rcept_no, destination: None)
+
+    result = hx.export_handoff_bundle(
+        [("00469799", "이엔플러스")], "20200101", "20260728", str(tmp_path)
+    )
+
+    with result.collection_summary_path.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["cb_response_row_present"] == "False"
+    assert row["document_zip_present"] == "False"
+    assert row["document_status_014"] == "True"
+    assert row["financial_cfs_present"] == "False"
+    assert "NO_FINANCIAL_CANDIDATE" in row["warnings"]
