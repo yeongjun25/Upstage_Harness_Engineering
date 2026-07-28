@@ -441,6 +441,7 @@ git commit -m "feat: build source-synchronized Timely Skill tree"
 
 **Files:**
 - Modify: `src/signaldart/skill_packaging.py`
+- Modify: `scripts/build_skill_package.py`
 - Modify: `submission/skill-template/scripts/verify_package.py`
 - Modify: `tests/test_skill_packaging.py`
 
@@ -448,6 +449,7 @@ git commit -m "feat: build source-synchronized Timely Skill tree"
 - Produces: `build_skill_zip(request: BuildRequest) -> dict[str, object]`
 - Produces: `verify_staged_tree(request: BuildRequest, skill_root: Path) -> dict[str, object]`
 - Produces: `PACKAGE-MANIFEST.json`
+- Produces: CLI publication through `scripts/build_skill_package.py`
 - Consumes: staged tree from Task 3
 
 - [ ] **Step 1: Add deterministic and tamper tests**
@@ -539,7 +541,7 @@ Expected: all tests pass.
 - [ ] **Step 6: Commit deterministic verification**
 
 ```powershell
-git add src/signaldart/skill_packaging.py submission/skill-template/scripts/verify_package.py tests/test_skill_packaging.py
+git add src/signaldart/skill_packaging.py scripts/build_skill_package.py submission/skill-template/scripts/verify_package.py tests/test_skill_packaging.py
 git commit -m "feat: verify deterministic Skill packages"
 ```
 
@@ -577,7 +579,7 @@ Run:
 
 ```powershell
 $verifyRoot = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("signaldart-skill-" + [guid]::NewGuid()))
-Expand-Archive -LiteralPath $skillZip -DestinationPath $verifyRoot
+python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" $skillZip $verifyRoot
 $skillRoot = Join-Path $verifyRoot "skills\data-analysis"
 python (Join-Path $skillRoot "scripts\verify_package.py") --root $skillRoot
 ```
