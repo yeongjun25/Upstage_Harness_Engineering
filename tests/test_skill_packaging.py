@@ -47,7 +47,13 @@ def test_assert_safe_relative_path_rejects_escape_and_cache(unsafe: Path) -> Non
 
 @pytest.mark.parametrize(
     "unsafe",
-    [Path(".env"), Path("assets/.env.production"), Path("credentials.json"), Path("private_key.pem")],
+    [
+        Path(".env"),
+        Path("assets/.env.production"),
+        Path("credentials.json"),
+        Path("private_key.pem"),
+        Path("assets/id_rsa"),
+    ],
 )
 def test_assert_safe_relative_path_rejects_sensitive_files(unsafe: Path) -> None:
     with pytest.raises(PackageBuildError):

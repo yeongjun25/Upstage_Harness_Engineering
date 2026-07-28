@@ -15,6 +15,7 @@ FORBIDDEN_PARTS = frozenset(
     }
 )
 FORBIDDEN_KEY_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
+FORBIDDEN_KEY_NAMES = frozenset({"id_rsa"})
 
 
 class PackageBuildError(ValueError):
@@ -41,6 +42,7 @@ def assert_safe_relative_path(path: Path) -> None:
         or name.startswith(".env")
         or "credential" in name
         or ("private" in name and "key" in name)
+        or name in FORBIDDEN_KEY_NAMES
         or path.suffix.casefold() in FORBIDDEN_KEY_SUFFIXES
     ):
         raise PackageBuildError(f"forbidden package path: {path}")
