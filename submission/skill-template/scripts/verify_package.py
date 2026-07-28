@@ -320,13 +320,39 @@ def _scan_for_secrets(root: Path) -> None:
             )
 
 
-def _verify_fixture(root: Path) -> int:
-    documents = root / "replay" / "cases" / CASE_ID / "documents"
-    document_names = frozenset(path.name for path in documents.glob("*.zip"))
-    if document_names != EXPECTED_DOCUMENTS:
+def verify_document_inventory(
+    root: Path,
+    case_id: str,
+    expected_documents: frozenset[str],
+) -> int:
+    """Require exactly the approved direct document files."""
+    documents = root / "replay" / "cases" / case_id / "documents"
+    if documents.is_symlink() or not documents.is_dir():
         raise PackageVerificationError(
-            "Replay must contain exactly the five approved raw documents"
+            "Replay must contain exactly the approved raw documents"
         )
+    entries = list(documents.iterdir())
+    if any(entry.is_symlink() or not entry.is_file() for entry in entries):
+        raise PackageVerificationError(
+            "Replay must contain exactly the approved raw documents"
+        )
+    document_names = frozenset(entry.name for entry in entries)
+    if (
+        document_names != expected_documents
+        or len(entries) != len(expected_documents)
+    ):
+        raise PackageVerificationError(
+            "Replay must contain exactly the approved raw documents"
+        )
+    return len(document_names)
+
+
+def _verify_fixture(root: Path) -> int:
+    raw_document_count = verify_document_inventory(
+        root,
+        CASE_ID,
+        EXPECTED_DOCUMENTS,
+    )
 
     source_root = root / "src"
     if str(source_root) not in sys.path:
@@ -346,7 +372,7 @@ def _verify_fixture(root: Path) -> int:
         name.removesuffix(".zip") for name in EXPECTED_DOCUMENTS
     ):
         raise PackageVerificationError("T2 must expose the five approved submissions")
-    return len(document_names)
+    return raw_document_count
 
 
 def _require_license_gate(root: Path) -> None:

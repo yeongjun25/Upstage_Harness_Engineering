@@ -66,6 +66,7 @@ class BuildRequest:
     output_zip: Path
     case_id: str
     expected_documents: tuple[str, ...]
+    overwrite: bool = False
 
 
 def validate_template(template_root: Path) -> None:
@@ -410,11 +411,18 @@ def _verify_expected_documents(
         / request.case_id
         / "documents"
     )
-    actual = sorted(
-        path.name
-        for path in documents_root.glob("*.zip")
-        if path.is_file() and not path.is_symlink()
-    )
+    if not documents_root.exists():
+        if request.expected_documents:
+            raise PackageBuildError(
+                "approved Replay document inventory mismatch"
+            )
+        return
+    if documents_root.is_symlink() or not documents_root.is_dir():
+        raise PackageBuildError("approved Replay document inventory mismatch")
+    entries = list(documents_root.iterdir())
+    if any(entry.is_symlink() or not entry.is_file() for entry in entries):
+        raise PackageBuildError("approved Replay document inventory mismatch")
+    actual = sorted(entry.name for entry in entries)
     if actual != sorted(request.expected_documents):
         raise PackageBuildError("approved Replay document inventory mismatch")
 
@@ -522,6 +530,23 @@ def _write_verified_archive(skill_root: Path, archive_path: Path) -> None:
                 )
 
 
+def _publish_archive(
+    temporary_archive: Path,
+    output_zip: Path,
+    *,
+    overwrite: bool,
+) -> None:
+    if overwrite:
+        os.replace(temporary_archive, output_zip)
+        return
+    try:
+        os.link(temporary_archive, output_zip)
+    except FileExistsError as error:
+        raise PackageBuildError(
+            f"output already exists (overwrite not authorized): {output_zip}"
+        ) from error
+
+
 def build_skill_zip(request: BuildRequest) -> dict[str, object]:
     """Build, verify, and atomically publish one deterministic Skill ZIP."""
     output_parent = request.output_zip.parent
@@ -548,8 +573,11 @@ def build_skill_zip(request: BuildRequest) -> dict[str, object]:
         try:
             _write_verified_archive(skill_root, temporary_archive)
             zip_sha256 = sha256_file(temporary_archive)
-            os.replace(temporary_archive, request.output_zip)
-            temporary_archive = None
+            _publish_archive(
+                temporary_archive,
+                request.output_zip,
+                overwrite=request.overwrite,
+            )
         finally:
             if temporary_archive is not None:
                 temporary_archive.unlink(missing_ok=True)

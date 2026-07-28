@@ -56,6 +56,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_zip=args.output,
         case_id=args.case_id,
         expected_documents=EXPECTED_DOCUMENTS,
+        overwrite=args.overwrite,
     )
     try:
         summary = build_skill_zip(request)

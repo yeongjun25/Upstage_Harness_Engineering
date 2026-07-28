@@ -1,6 +1,8 @@
 import json
+import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -23,7 +25,12 @@ from signaldart import skill_packaging
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _synthetic_request(tmp_path: Path, output_name: str) -> BuildRequest:
+def _synthetic_request(
+    tmp_path: Path,
+    output_name: str,
+    *,
+    overwrite: bool = False,
+) -> BuildRequest:
     return BuildRequest(
         repo_root=ROOT,
         template_root=ROOT / "submission" / "skill-template",
@@ -31,6 +38,7 @@ def _synthetic_request(tmp_path: Path, output_name: str) -> BuildRequest:
         output_zip=tmp_path / output_name,
         case_id="replay_loader_case",
         expected_documents=(),
+        overwrite=overwrite,
     )
 
 
@@ -185,6 +193,52 @@ def test_build_skill_zip_is_deterministic(tmp_path: Path) -> None:
     assert second["zip_size"] == request_two.output_zip.stat().st_size
 
 
+def test_build_skill_zip_preserves_existing_output_without_overwrite(
+    tmp_path: Path,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    request.output_zip.write_bytes(b"existing archive")
+
+    with pytest.raises(PackageBuildError, match="output already exists"):
+        build_skill_zip(request)
+
+    assert request.output_zip.read_bytes() == b"existing archive"
+
+
+def test_build_skill_zip_overwrites_only_when_authorized(tmp_path: Path) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip", overwrite=True)
+    request.output_zip.write_bytes(b"existing archive")
+
+    summary = build_skill_zip(request)
+
+    assert request.output_zip.read_bytes() != b"existing archive"
+    assert summary["zip_size"] == request.output_zip.stat().st_size
+
+
+def test_build_skill_zip_loses_publication_race_without_clobbering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = _synthetic_request(tmp_path, "skill.zip")
+    original_link = os.link
+
+    def racing_link(
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        destination: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        Path(destination).write_bytes(b"racing publisher")
+        original_link(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(skill_packaging.os, "link", racing_link)
+
+    with pytest.raises(PackageBuildError, match="output already exists"):
+        build_skill_zip(request)
+
+    assert request.output_zip.read_bytes() == b"racing publisher"
+
+
 def test_build_skill_zip_writes_manifested_case_distinct_alias(
     tmp_path: Path,
 ) -> None:
@@ -222,6 +276,86 @@ def test_verify_staged_tree_rejects_changed_runtime(
 
     with pytest.raises(PackageBuildError, match="hash mismatch"):
         verify_staged_tree(request, skill_root)
+
+
+@pytest.mark.parametrize(
+    "extra_document",
+    (
+        Path("unapproved.pdf"),
+        Path("foo.ZIP"),
+        Path("nested") / "unapproved.zip",
+    ),
+)
+def test_verify_staged_tree_rejects_any_extra_document_entry(
+    tmp_path: Path,
+    extra_document: Path,
+) -> None:
+    case_root = tmp_path / "case"
+    shutil.copytree(
+        ROOT / "tests" / "fixtures" / "replay_loader_case",
+        case_root,
+    )
+    extra = case_root / "documents" / extra_document
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    extra.write_bytes(b"unapproved")
+    request = BuildRequest(
+        repo_root=ROOT,
+        template_root=ROOT / "submission" / "skill-template",
+        case_root=case_root,
+        output_zip=tmp_path / "skill.zip",
+        case_id="replay_loader_case",
+        expected_documents=(),
+    )
+    skill_root = tmp_path / "staged"
+    stage_skill_tree(request, skill_root)
+
+    with pytest.raises(
+        PackageBuildError,
+        match="approved Replay document inventory mismatch",
+    ):
+        verify_staged_tree(request, skill_root)
+
+
+@pytest.mark.parametrize(
+    "extra_document",
+    (
+        Path("unapproved.pdf"),
+        Path("foo.ZIP"),
+        Path("nested") / "unapproved.zip",
+    ),
+)
+def test_packaged_verifier_rejects_any_extra_document_entry(
+    tmp_path: Path,
+    extra_document: Path,
+) -> None:
+    verifier = runpy.run_path(
+        str(
+            ROOT
+            / "submission"
+            / "skill-template"
+            / "scripts"
+            / "verify_package.py"
+        )
+    )
+    case_id = verifier["CASE_ID"]
+    expected_documents = verifier["EXPECTED_DOCUMENTS"]
+    documents = tmp_path / "replay" / "cases" / case_id / "documents"
+    documents.mkdir(parents=True)
+    for document in expected_documents:
+        (documents / document).write_bytes(b"approved")
+    extra = documents / extra_document
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    extra.write_bytes(b"unapproved")
+
+    with pytest.raises(
+        verifier["PackageVerificationError"],
+        match="exactly the approved raw documents",
+    ):
+        verifier["verify_document_inventory"](
+            tmp_path,
+            case_id,
+            expected_documents,
+        )
 
 
 def test_packaged_verifier_rejects_manifested_file_tamper(
@@ -532,6 +666,7 @@ def test_build_skill_package_cli_publishes_zip_summary(
 
     assert exit_code == 0
     assert observed["request"].output_zip == output
+    assert observed["request"].overwrite is True
     assert json.loads(capsys.readouterr().out) == {
         "package_file_count": 52,
         "source_file_count": 31,
