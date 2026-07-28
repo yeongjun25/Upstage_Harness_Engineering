@@ -43,3 +43,32 @@ def test_sha256_file_matches_known_bytes(tmp_path: Path) -> None:
 def test_assert_safe_relative_path_rejects_escape_and_cache(unsafe: Path) -> None:
     with pytest.raises(PackageBuildError):
         assert_safe_relative_path(unsafe)
+
+
+@pytest.mark.parametrize(
+    "unsafe",
+    [Path(".env"), Path("assets/.env.production"), Path("credentials.json"), Path("private_key.pem")],
+)
+def test_assert_safe_relative_path_rejects_sensitive_files(unsafe: Path) -> None:
+    with pytest.raises(PackageBuildError):
+        assert_safe_relative_path(unsafe)
+
+
+def test_collect_source_files_rejects_symlink_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root = tmp_path / "repo"
+    assets = repo_root / "assets"
+    assets.mkdir(parents=True)
+    linked = assets / "linked.txt"
+    linked.write_text("not package content")
+
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda path: path == linked or original_is_symlink(path),
+    )
+
+    with pytest.raises(PackageBuildError, match="symlink"):
+        collect_source_files(repo_root)

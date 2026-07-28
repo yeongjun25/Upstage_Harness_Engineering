@@ -14,6 +14,7 @@ FORBIDDEN_PARTS = frozenset(
         "state",
     }
 )
+FORBIDDEN_KEY_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
 
 
 class PackageBuildError(ValueError):
@@ -33,7 +34,15 @@ def assert_safe_relative_path(path: Path) -> None:
     """Raise when a path is unsuitable for a standalone Skill package."""
     if path.is_absolute() or path.anchor or ".." in path.parts:
         raise PackageBuildError(f"unsafe relative path: {path}")
-    if FORBIDDEN_PARTS.intersection(path.parts) or path.suffix == ".pyc":
+    name = path.name.casefold()
+    if (
+        FORBIDDEN_PARTS.intersection(path.parts)
+        or path.suffix.casefold() == ".pyc"
+        or name.startswith(".env")
+        or "credential" in name
+        or ("private" in name and "key" in name)
+        or path.suffix.casefold() in FORBIDDEN_KEY_SUFFIXES
+    ):
         raise PackageBuildError(f"forbidden package path: {path}")
 
 
@@ -45,6 +54,9 @@ def collect_source_files(repo_root: Path) -> tuple[Path, ...]:
         *sorted((repo_root / "assets").glob("*")),
         *sorted((repo_root / "references").glob("*")),
     ]
+    for path in candidates:
+        if path.is_symlink():
+            raise PackageBuildError(f"symlink package path: {path}")
     files = tuple(path for path in candidates if path.is_file())
     if not files:
         raise PackageBuildError("source inventory is empty")
