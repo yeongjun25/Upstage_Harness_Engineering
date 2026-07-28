@@ -68,20 +68,32 @@ _EVIDENCE_TOKEN = re.compile(
 _RESIDUAL_DIGIT_TOKEN = re.compile(r"\S*\d\S*")
 _BASE_FORBIDDEN_PATTERNS = (
     re.compile(
-        r"(?:투자|매수|매도|거래|"
+        r"(?:투자|매수|매도|거래|매입|"
         r"주식(?:을|를)?(?:사(?:야|야만|야할|는|기)|"
-        r"팔(?:아야|아야만|아야할|는|기)))"
+        r"팔(?:아야|아야만|아야할|는|기)|취득|구매)|"
+        r"(?:보유비중|포지션)(?:을|를)?(?:늘리|줄이|확대|축소))"
     ),
-    re.compile(r"(?:채무불이행|부도|파산|디폴트)"),
+    re.compile(
+        r"(?:채무불이행|상환불능|지급불능|변제불능|부도|파산|디폴트|"
+        r"회생절차|지급정지|채무(?:를)?갚지못)"
+    ),
     re.compile(r"(?:신용등급)"),
     re.compile(
-        r"(?:법적(?:인)?위반|법률위반|법위반|법률판단|불법|위법)"
+        r"(?:법적(?:인)?위반|법률위반|법위반|법률판단|법규위반|"
+        r"법령위반|규정위반|법(?:을)?어겼|규정(?:을)?어겼|불법|위법)"
     ),
-    re.compile(r"(?:원인|때문|인해|자금난|자금부족)"),
     re.compile(
-        r"(?:invest(?:ment|ing)?|buy|sell|trad(?:e|ing)|default|"
-        r"bankrupt(?:cy)?|creditrating|legal(?:violation|judgment)|"
-        r"illegal|unlawful|because|causedby|dueto)"
+        r"(?:원인|때문|인해|자금난|자금부족|기인|비롯|촉발|초래|"
+        r"(?:정정|변경)(?:의)?사유(?:는|가))"
+    ),
+    re.compile(
+        r"(?:invest(?:ment|ing)?|buy|sell|trad(?:e|ing)|purchas(?:e|ing)|"
+        r"acquir(?:e|ing)|default|bankrupt(?:cy)?|insolv(?:ency|ent)|"
+        r"paymentfailure|failuretopay|unabletopay|creditrating|"
+        r"legal(?:violation|judgment|breach)|"
+        r"regulatory(?:violation|breach)|lawviolation|violateslaw|"
+        r"illegal|unlawful|because|causedby|dueto|stems?from|results?from|"
+        r"attributableto|arisingfrom)"
     ),
 )
 _FIXED_NEXT_CHECKS = (
@@ -91,7 +103,6 @@ _FIXED_NEXT_CHECKS = (
 _FIXED_DISCLAIMER = (
     "공개 공시와 사전 정의 규칙에 따른 검토 후보이며 투자·부도·법률 판단이 아닙니다."
 )
-_STATIC_ALLOWED_CLAIMS = frozenset({"공개 공시에서 관찰된 사실 설명"})
 
 
 class SolarGenerationError(ValueError):
@@ -232,6 +243,20 @@ def _normalise_forbidden_text(value: str) -> str:
     return "".join(character for character in normalized if character.isalnum())
 
 
+def _contains_prohibited_language(value: str, request: SolarRequest) -> bool:
+    if value == _FIXED_DISCLAIMER:
+        return False
+    candidate = _normalise_forbidden_text(value)
+    request_forbidden = {
+        normalized_phrase
+        for phrase in request.forbidden_claims
+        if (normalized_phrase := _normalise_forbidden_text(phrase))
+    }
+    return any(
+        pattern.search(candidate) for pattern in _BASE_FORBIDDEN_PATTERNS
+    ) or any(phrase in candidate for phrase in request_forbidden)
+
+
 def _response_prose(response: SolarResponse) -> tuple[str, ...]:
     return (
         response.headline,
@@ -340,9 +365,7 @@ def _grounded_fact_claims(request: SolarRequest) -> set[str]:
     return set(_grounded_fact_evidence(request))
 
 
-def _grounded_fact_evidence(
-    request: SolarRequest,
-) -> dict[str, set[str]]:
+def _signal_fact_evidence(request: SolarRequest) -> dict[str, set[str]]:
     claims: dict[str, set[str]] = {}
 
     def register(claim: str, evidence_ids: Sequence[str]) -> None:
@@ -355,18 +378,26 @@ def _grounded_fact_evidence(
                 f"{signal.statement}{_id_suffix(signal.evidence_ids)}",
                 signal.evidence_ids,
             )
-    for change in request.changes:
-        if change.evidence_ids:
-            register(_canonical_change_claim(change), change.evidence_ids)
     return claims
 
 
-def _allowed_claims_are_grounded(request: SolarRequest) -> bool:
-    grounded_facts = _grounded_fact_claims(request)
-    return all(
-        claim in _STATIC_ALLOWED_CLAIMS or claim in grounded_facts
-        for claim in request.allowed_claims
-    )
+def _change_fact_evidence(request: SolarRequest) -> dict[str, set[str]]:
+    claims: dict[str, set[str]] = {}
+    for change in request.changes:
+        if change.evidence_ids:
+            claims.setdefault(_canonical_change_claim(change), set()).update(
+                change.evidence_ids
+            )
+    return claims
+
+
+def _grounded_fact_evidence(
+    request: SolarRequest,
+) -> dict[str, set[str]]:
+    claims = _signal_fact_evidence(request)
+    for claim, evidence_ids in _change_fact_evidence(request).items():
+        claims.setdefault(claim, set()).update(evidence_ids)
+    return claims
 
 
 def validate_solar_response(
@@ -392,10 +423,8 @@ def validate_solar_response(
     ):
         return SolarValidationResult(False, reasons=("evidence",))
 
-    fact_evidence = _grounded_fact_evidence(request)
-    grounded_facts = set(fact_evidence)
-    if not _allowed_claims_are_grounded(request):
-        return SolarValidationResult(False, reasons=("grounding",))
+    signal_fact_evidence = _signal_fact_evidence(request)
+    change_fact_evidence = _change_fact_evidence(request)
 
     (
         allowed_dates,
@@ -411,36 +440,27 @@ def validate_solar_response(
         ):
             return SolarValidationResult(False, reasons=("grounding",))
 
-    request_forbidden = {
-        normalized_phrase
-        for phrase in request.forbidden_claims
-        if (normalized_phrase := _normalise_forbidden_text(phrase))
-    }
     for text in _response_prose(normalized):
-        if text == _FIXED_DISCLAIMER:
-            continue
-        candidate = _normalise_forbidden_text(text)
-        if any(
-            pattern.search(candidate)
-            for pattern in _BASE_FORBIDDEN_PATTERNS
-        ) or any(phrase in candidate for phrase in request_forbidden):
+        if _contains_prohibited_language(text, request):
             return SolarValidationResult(False, reasons=("forbidden_claim",))
 
     if (
         normalized.headline != _fixed_headline(request)
         or tuple(normalized.next_checks) != _FIXED_NEXT_CHECKS
         or normalized.limitations != [_FIXED_DISCLAIMER]
-        or any(
-            claim not in grounded_facts
-            for claim in (*normalized.what_changed, *normalized.why_review)
-        )
+        or any(claim not in change_fact_evidence for claim in normalized.what_changed)
+        or any(claim not in signal_fact_evidence for claim in normalized.why_review)
     ):
         return SolarValidationResult(False, reasons=("grounding",))
 
     required_fact_evidence = {
         evidence_id
-        for claim in (*normalized.what_changed, *normalized.why_review)
-        for evidence_id in fact_evidence[claim]
+        for claim in normalized.what_changed
+        for evidence_id in change_fact_evidence[claim]
+    } | {
+        evidence_id
+        for claim in normalized.why_review
+        for evidence_id in signal_fact_evidence[claim]
     }
     if not required_fact_evidence.issubset(response_ids):
         return SolarValidationResult(False, reasons=("evidence",))
@@ -481,7 +501,12 @@ def _canonical_change_claim(change: FieldChange) -> str:
 
 def _fallback_response(request: SolarRequest) -> SolarResponse:
     ordered_signals = sorted(
-        (signal for signal in request.signals if signal.evidence_ids),
+        (
+            signal
+            for signal in request.signals
+            if signal.evidence_ids
+            and not _contains_prohibited_language(signal.statement, request)
+        ),
         key=lambda item: (
             item.code,
             item.statement,
@@ -489,7 +514,15 @@ def _fallback_response(request: SolarRequest) -> SolarResponse:
         ),
     )
     ordered_changes = sorted(
-        (change for change in request.changes if change.evidence_ids),
+        (
+            change
+            for change in request.changes
+            if change.evidence_ids
+            and not _contains_prohibited_language(
+                _canonical_change_claim(change),
+                request,
+            )
+        ),
         key=lambda item: (
             item.field,
             canonical_json_bytes(item.model_dump(mode="json")),
@@ -613,14 +646,17 @@ def generate_with_cache(
     """Apply exact AI mode policy and return a grounded or template narrative."""
     if not isinstance(mode, AiMode):
         raise SolarGenerationError("Solar mode must be an AiMode")
-    if mode is AiMode.FAKE and getattr(generator, "network_capable", None) is not False:
+    network_capable = getattr(generator, "network_capable", None)
+    if (
+        mode is AiMode.FAKE
+        and network_capable is not False
+        or mode is AiMode.PREFER_LIVE
+        and network_capable is not True
+    ):
         return _fallback(request, (WarningCode.SOLAR_VALIDATION_FAILED,))
     adapter_version = getattr(generator, "adapter_version", None)
     if not isinstance(adapter_version, str) or not adapter_version:
         return _fallback(request, (WarningCode.SOLAR_VALIDATION_FAILED,))
-    if not _allowed_claims_are_grounded(request):
-        return _fallback(request, (WarningCode.SOLAR_VALIDATION_FAILED,))
-
     key = solar_cache_key(request, prompt_version, adapter_version)
     schema = _solar_schema()
 

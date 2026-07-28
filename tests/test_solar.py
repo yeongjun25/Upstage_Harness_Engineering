@@ -37,6 +37,9 @@ from signaldart.solar import (
 
 ASSET_ROOT = Path(__file__).parents[1] / "assets"
 CASE_ID = "solar-narrative"
+PAYMENT_DATE_CHANGE_CLAIM = (
+    "payment_date: 2026-08-01 → 2026-09-15 [EV-003|EV-004]"
+)
 
 
 def generate_with_cache(
@@ -94,7 +97,7 @@ def request_factory() -> SolarRequest:
 def response_factory(**updates: Any) -> SolarResponse:
     payload: dict[str, Any] = {
         "headline": "A기업 CB 공시 추가 확인 권장",
-        "what_changed": ["납입일이 45일 변경됐습니다."],
+        "what_changed": [PAYMENT_DATE_CHANGE_CLAIM],
         "why_review": ["조달액은 총자산의 15.0%입니다."],
         "next_checks": [
             "공시 원문과 구조화 필드의 일치 여부 확인",
@@ -125,6 +128,10 @@ class FakeGenerator:
         return self.response
 
 
+class LiveGenerator(FakeGenerator):
+    network_capable = True
+
+
 class NetworkSpy:
     adapter_version = "harness-solar-open-2-v1"
     network_capable = True
@@ -140,11 +147,11 @@ class NetworkSpy:
 def test_solar_response_requires_strict_list_contract() -> None:
     response = response_factory()
 
-    assert response.what_changed == ["납입일이 45일 변경됐습니다."]
+    assert response.what_changed == [PAYMENT_DATE_CHANGE_CLAIM]
     assert response.why_review == ["조달액은 총자산의 15.0%입니다."]
 
     payload = response.model_dump(mode="json")
-    payload["what_changed"] = "납입일이 45일 변경됐습니다."
+    payload["what_changed"] = PAYMENT_DATE_CHANGE_CLAIM
     with pytest.raises(ValidationError):
         SolarResponse.model_validate_json(json.dumps(payload, ensure_ascii=False))
 
@@ -361,7 +368,7 @@ def test_solar_validation_rejects_unseen_numeric_and_date_syntax(
     ("field", "value"),
     [
         ("headline", "A기업 CB 공시 추가 확인 권장 EV-UNKNOWN"),
-        ("what_changed", ["납입일이 45일 변경됐습니다. EV-UNKNOWN"]),
+        ("what_changed", [f"{PAYMENT_DATE_CHANGE_CLAIM} EV-UNKNOWN"]),
         ("why_review", ["조달액은 총자산의 15.0%입니다. EV-UNKNOWN"]),
         (
             "next_checks",
@@ -426,11 +433,22 @@ def test_allowed_claims_may_repeat_an_evidence_linked_exact_fact() -> None:
     assert validation.response == response_factory()
 
 
-def test_unsafe_allowed_claims_fail_before_generator_or_cache_write(
+@pytest.mark.parametrize(
+    "allowed_claims",
+    [
+        ["관찰된 사실 설명", "추가 확인 항목 제안"],
+        [
+            "공개 공시와 검증된 계산에서 관찰된 사실만 설명합니다.",
+            "검토 기준일은 2026-07-01입니다.",
+        ],
+    ],
+)
+def test_permission_claims_do_not_block_grounded_generation(
     tmp_path: Path,
+    allowed_claims: list[str],
 ) -> None:
     request = request_factory().model_copy(
-        update={"allowed_claims": ["근거 없는 비율은 99.9%입니다."]}
+        update={"allowed_claims": allowed_claims}
     )
     generator = FakeGenerator(response_factory())
 
@@ -441,9 +459,28 @@ def test_unsafe_allowed_claims_fail_before_generator_or_cache_write(
         mode=AiMode.FAKE,
     )
 
+    assert result.source == "fake"
+    assert result.fallback_used is False
+    assert generator.call_count == 1
+
+
+def test_allowed_claims_cannot_become_ungrounded_provider_facts(
+    tmp_path: Path,
+) -> None:
+    unsupported_fact = "근거 없는 비율은 99.9%입니다."
+    request = request_factory().model_copy(update={"allowed_claims": [unsupported_fact]})
+    generator = FakeGenerator(response_factory(why_review=[unsupported_fact]))
+
+    result = generate_with_cache(
+        request,
+        generator,
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
     assert result.source == "deterministic_template"
     assert result.warning_codes == [WarningCode.SOLAR_VALIDATION_FAILED]
-    assert generator.call_count == 0
+    assert generator.call_count == 1
     assert list(tmp_path.rglob("*.json")) == []
 
 
@@ -471,6 +508,30 @@ def test_fact_bearing_prose_must_exactly_match_evidence_linked_inputs() -> None:
     assert paraphrase.valid is False
     assert paraphrase.response is None
     assert paraphrase.reasons == ("grounding",)
+
+
+def test_what_changed_rejects_an_evidence_linked_signal_fact() -> None:
+    request = request_factory()
+
+    validation = validate_solar_response(
+        response_factory(what_changed=[request.signals[0].statement]),
+        request,
+    )
+
+    assert validation.valid is False
+    assert validation.response is None
+    assert validation.reasons == ("grounding",)
+
+
+def test_why_review_rejects_an_evidence_linked_change_fact() -> None:
+    validation = validate_solar_response(
+        response_factory(why_review=[PAYMENT_DATE_CHANGE_CLAIM]),
+        request_factory(),
+    )
+
+    assert validation.valid is False
+    assert validation.response is None
+    assert validation.reasons == ("grounding",)
 
 
 def test_grounding_facts_require_source_evidence_ids() -> None:
@@ -609,14 +670,22 @@ def test_fixed_prose_fields_accept_only_exact_deterministic_templates(
         "주식을 사야 합니다.",
         "주식을 팔아야 합니다.",
         "주식 거래를 해야 합니다.",
+        "주식을 취득해야 합니다.",
+        "지 급 불 능이 예상됩니다.",
+        "규정-위반이 확인됩니다.",
+        "정정은 유동성 부족에서 비롯됐습니다.",
         "buy now",
         "sell recommendation",
+        "ＰＵＲＣＨＡＳＥ ＳＨＡＲＥＳ ＮＯＷ",
         "default risk is elevated",
+        "in.solvency is likely",
         "bank-ruptcy expected",
         "credit rating will fall",
         "legal violation confirmed",
+        "REGULATORY-BREACH confirmed",
         "caused by liquidity",
         "due to a funding shortage",
+        "the correction STEMS FROM funding pressure",
     ],
 )
 def test_solar_validation_rejects_normalized_forbidden_language(
@@ -666,6 +735,32 @@ def test_fixed_fallback_disclaimer_is_the_only_forbidden_language_exception() ->
     )
     assert rejected.valid is False
     assert rejected.reasons == ("forbidden_claim",)
+
+
+def test_solar_validation_rejects_forbidden_evidence_linked_change() -> None:
+    unsafe_change = FieldChange(
+        dimension=ChangeDimension.COUNTERPARTY,
+        field="counterparty_metadata.name",
+        before="확인 전",
+        after="REGULATORY-BREACH confirmed",
+        direction="changed",
+        material=True,
+        evidence_ids=["EV-010"],
+    )
+    request = request_factory().model_copy(update={"changes": [unsafe_change]})
+    response = response_factory(
+        what_changed=[
+            "counterparty_metadata.name: 확인 전 → REGULATORY-BREACH confirmed "
+            "[EV-010]"
+        ],
+        evidence_ids=["EV-001", "EV-002", "EV-010"],
+    )
+
+    validation = validate_solar_response(response, request)
+
+    assert validation.valid is False
+    assert validation.response is None
+    assert validation.reasons == ("forbidden_claim",)
 
 
 def test_solar_validation_rejects_malformed_or_status_changing_provider_objects() -> (
@@ -735,6 +830,25 @@ def test_fake_mode_rejects_network_capable_or_unspecified_adapters(
     assert unknown.source == "deterministic_template"
 
 
+def test_prefer_live_rejects_non_network_adapter_without_calling_it(
+    tmp_path: Path,
+) -> None:
+    generator = FakeGenerator(response_factory())
+
+    result = generate_with_cache(
+        request_factory(),
+        generator,
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.PREFER_LIVE,
+    )
+
+    assert result.source == "deterministic_template"
+    assert result.fallback_used is True
+    assert result.warning_codes == [WarningCode.SOLAR_VALIDATION_FAILED]
+    assert generator.call_count == 0
+    assert list(tmp_path.rglob("*.json")) == []
+
+
 def test_offline_mode_never_calls_generator_and_uses_valid_cache(
     tmp_path: Path,
 ) -> None:
@@ -779,7 +893,7 @@ def test_invalid_live_response_is_not_cached_and_falls_back(
     tmp_path: Path,
 ) -> None:
     request = request_factory()
-    generator = FakeGenerator(response_factory(why_review=["근거에 없는 99.9%"]))
+    generator = LiveGenerator(response_factory(why_review=["근거에 없는 99.9%"]))
     cache = ValidatedJsonCache(tmp_path)
 
     result = generate_with_cache(request, generator, cache, mode=AiMode.PREFER_LIVE)
@@ -800,7 +914,7 @@ def test_prefer_live_failure_uses_same_key_valid_cache(
         cache,
         mode=AiMode.FAKE,
     )
-    failed = FakeGenerator(SolarGenerationError("provider unavailable"))
+    failed = LiveGenerator(SolarGenerationError("provider unavailable"))
 
     result = generate_with_cache(request, failed, cache, mode=AiMode.PREFER_LIVE)
 
@@ -853,7 +967,7 @@ def test_valid_live_result_survives_rejected_corrupt_cache_write(
 ) -> None:
     request = request_factory()
     cache = ValidatedJsonCache(tmp_path)
-    generator = FakeGenerator(response_factory())
+    generator = LiveGenerator(response_factory())
     key = solar_cache_key(request, "1.0", generator.adapter_version)
     path = cache.cache_path("solar-narrative", "solar", key)
     path.parent.mkdir(parents=True)
@@ -930,6 +1044,68 @@ def test_deterministic_fallback_omits_facts_without_source_evidence(
     assert "납입일이 45일 변경됐습니다." not in result.rendered_text
     assert "2026-08-01" not in result.rendered_text
     assert "2026-09-15" not in result.rendered_text
+
+
+@pytest.mark.parametrize(
+    "unsafe_statement",
+    [
+        "주식을 취득해야 합니다.",
+        "in.solvency is likely",
+        "REGULATORY-BREACH confirmed",
+        "the correction STEMS FROM funding pressure",
+    ],
+)
+def test_deterministic_fallback_omits_forbidden_signal_statements(
+    tmp_path: Path,
+    unsafe_statement: str,
+) -> None:
+    request = request_factory()
+    unsafe_signal = request.signals[0].model_copy(
+        update={"statement": unsafe_statement}
+    )
+    request = request.model_copy(
+        update={"signals": [unsafe_signal, *request.signals[1:]]}
+    )
+
+    result = generate_with_cache(
+        request,
+        FakeGenerator(SolarGenerationError("no provider")),
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
+    assert result.source == "deterministic_template"
+    assert unsafe_statement not in result.response.why_review
+    assert unsafe_statement not in result.rendered_text
+    assert "EV-001" not in result.response.evidence_ids
+    assert "EV-002" not in result.response.evidence_ids
+
+
+def test_deterministic_fallback_omits_forbidden_change_values(
+    tmp_path: Path,
+) -> None:
+    unsafe_change = FieldChange(
+        dimension=ChangeDimension.COUNTERPARTY,
+        field="counterparty_metadata.name",
+        before="확인 전",
+        after="REGULATORY-BREACH confirmed",
+        direction="changed",
+        material=True,
+        evidence_ids=["EV-010"],
+    )
+    request = request_factory().model_copy(update={"changes": [unsafe_change]})
+
+    result = generate_with_cache(
+        request,
+        FakeGenerator(SolarGenerationError("no provider")),
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
+    assert result.source == "deterministic_template"
+    assert result.response.what_changed == []
+    assert "REGULATORY-BREACH" not in result.rendered_text
+    assert "EV-010" not in result.response.evidence_ids
 
 
 def test_strict_provider_parser_accepts_only_plain_json_message_content() -> None:
