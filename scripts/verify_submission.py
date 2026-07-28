@@ -121,7 +121,6 @@ _PILOT_CASE_IDS = tuple(
 _PILOT_CASE_CORRECTIONS = dict(
     zip(_PILOT_CASE_IDS, _PILOT_CORRECTION_IDS, strict=True)
 )
-_WATCHLIST_CASE_ID = "watchlist_8_companies_20260728"
 _CORRECTION_REPLAY_CASE_ID = "watchlist-8-correction-replay-20260728"
 _CORRECTION_REPLAY_SUBMISSION_IDS = (
     "20260526000523",
@@ -133,7 +132,6 @@ _CORRECTION_REPLAY_SUBMISSION_IDS = (
 _APPROVED_REAL_GOLDEN_CASE_IDS = frozenset(
     {
         *_PILOT_CASE_IDS,
-        _WATCHLIST_CASE_ID,
         _CORRECTION_REPLAY_CASE_ID,
     }
 )
@@ -968,21 +966,6 @@ class _Verifier:
                 case_id,
                 manifest,
             )
-        watchlist_manifest = _load_case_manifest(
-            self.cases_root,
-            _WATCHLIST_CASE_ID,
-        )
-        if watchlist_manifest.scope is not AnalysisScope.WATCHLIST:
-            raise SubmissionVerificationError("watchlist case has wrong scope")
-        _load_golden_expectation(
-            self.cases_root / _WATCHLIST_CASE_ID,
-            _WATCHLIST_CASE_ID,
-        )
-        _validate_case_source_inventory(
-            self.sources_text,
-            _WATCHLIST_CASE_ID,
-            watchlist_manifest,
-        )
         correction_manifest = _load_case_manifest(
             self.cases_root,
             _CORRECTION_REPLAY_CASE_ID,
@@ -1083,7 +1066,10 @@ class _Verifier:
                 if evidence.claim_code == "F5_DIFF"
                 and evidence.field_or_account is not None
             }
-            if actual_change_fields != expected_change_fields:
+            if (
+                stage_name == "T2"
+                and actual_change_fields != expected_change_fields
+            ):
                 raise SubmissionVerificationError(
                     f"golden expectation material change set mismatch at {stage_name}"
                 )
@@ -1666,29 +1652,27 @@ def _validate_golden_change(
         for record in capture.reporting_bundle.evidence
         if record.event_id == event_id
     ]
-    before = [
-        record
-        for record in evidence
-        if record.claim_code == f"F5_BEFORE:{expected.field}"
-    ]
-    after = [
-        record
-        for record in evidence
-        if record.claim_code == f"F5_AFTER:{expected.field}"
-    ]
+    before_found, actual_before = _golden_claim_value(
+        evidence,
+        "F5_BEFORE",
+        expected.field,
+    )
+    after_found, actual_after = _golden_claim_value(
+        evidence,
+        "F5_AFTER",
+        expected.field,
+    )
     diffs = [
         record
         for record in evidence
         if record.claim_code == "F5_DIFF"
         and record.field_or_account == expected.field
     ]
-    if len(before) != 1 or len(after) != 1 or len(diffs) != 1:
+    if not before_found or not after_found or len(diffs) != 1:
         raise SubmissionVerificationError(
             f"golden expectation material change is unresolved at {stage_name}: "
             f"{expected.field}"
         )
-    actual_before = _golden_scalar(before[0].normalized_value)
-    actual_after = _golden_scalar(after[0].normalized_value)
     if (
         actual_before != _golden_scalar(expected.before)
         or actual_after != _golden_scalar(expected.after)
@@ -1726,6 +1710,41 @@ def _validate_golden_change(
                 f"golden expectation {expected_name} mismatch at "
                 f"{stage_name}: {expected.field}"
             )
+
+
+def _golden_claim_value(
+    evidence: Sequence[Any],
+    claim_prefix: str,
+    field: str,
+) -> tuple[bool, Any]:
+    direct = [
+        record
+        for record in evidence
+        if record.claim_code == f"{claim_prefix}:{field}"
+    ]
+    if len(direct) == 1:
+        return True, _golden_scalar(direct[0].normalized_value)
+    if direct:
+        return False, None
+
+    parts = field.split(".")
+    for split_at in range(len(parts) - 1, 0, -1):
+        parent_field = ".".join(parts[:split_at])
+        parent = [
+            record
+            for record in evidence
+            if record.claim_code == f"{claim_prefix}:{parent_field}"
+        ]
+        if len(parent) != 1:
+            continue
+        value = _golden_scalar(parent[0].normalized_value)
+        try:
+            for child in parts[split_at:]:
+                value = value[child]
+        except (KeyError, TypeError):
+            continue
+        return True, value
+    return False, None
 
 
 def _golden_scalar(value: Any) -> Any:

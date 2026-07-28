@@ -12,7 +12,7 @@ import html
 import json
 import math
 import re
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from pathlib import Path
@@ -46,6 +46,17 @@ from .schemas import (
 
 class DocumentExtractionError(ValueError):
     """A provider or contract failure that must fail open into structured data."""
+
+
+def original_reference_matches_receipt(
+    first_submission_date: date,
+    receipt_date: date,
+) -> bool:
+    """Accept DART publication on the filing date or the following day only."""
+    return first_submission_date in {
+        receipt_date,
+        receipt_date - timedelta(days=1),
+    }
 
 
 class DocumentExtractor(Protocol):
@@ -170,8 +181,11 @@ def _parse_number(value: Any) -> Any:
             raise DocumentExtractionError("document numeric value must be finite")
         parsed = Decimal(str(value))
     elif isinstance(value, str):
+        cleaned = value.strip().replace(",", "")
+        if cleaned.endswith("%"):
+            cleaned = cleaned[:-1].strip()
         try:
-            parsed = Decimal(value)
+            parsed = Decimal(cleaned)
         except InvalidOperation as error:
             raise DocumentExtractionError("document numeric value is invalid") from error
     else:
@@ -267,13 +281,30 @@ _FIELD_ALIASES = {
     "전환청구기간종료일": "conversion_end_date",
     "발행금액": "amount_krw",
     "사채의 권면(전자등록)총액": "amount_krw",
+    "사채의 권면(전자등록)총액 (원)": "amount_krw",
+    "사채의권면(전자등록)총액(원)": "amount_krw",
     "사채의권면총액": "amount_krw",
+    "사채의권면총액(원)": "amount_krw",
     "전환가액": "conversion_price_krw",
+    "전환가액(원/주)": "conversion_price_krw",
     "표면이자율": "coupon_rate_pct",
+    "표면이자율(%)": "coupon_rate_pct",
     "만기이자율": "maturity_rate_pct",
+    "만기이자율(%)": "maturity_rate_pct",
+    "시설자금(원)": "use_of_proceeds.facility_krw",
+    "영업양수자금(원)": "use_of_proceeds.business_acquisition_krw",
+    "운영자금(원)": "use_of_proceeds.operating_krw",
+    "채무상환자금(원)": "use_of_proceeds.debt_repayment_krw",
+    "타법인증권취득자금(원)": (
+        "use_of_proceeds.other_securities_acquisition_krw"
+    ),
+    "기타자금(원)": "use_of_proceeds.other_krw",
     "풋옵션": "put_option",
     "콜옵션": "call_option",
+    "옵션에관한사항": "put_option",
     "상환방법": "repayment_method",
+    "원금상환방법": "repayment_method",
+    "담보제공에관한사항": "collateral.collateral_type",
 }
 _ORIGINAL_REFERENCE_ALIASES = frozenset(
     {
@@ -282,10 +313,33 @@ _ORIGINAL_REFERENCE_ALIASES = frozenset(
         "정정대상 공시서류의 최초제출일",
     }
 )
+_TEXT_SNAPSHOT_FIELDS = frozenset(
+    {
+        "bond_kind",
+        "counterparty_entity",
+        "repayment_method",
+        "put_option",
+        "call_option",
+        "collateral.collateral_type",
+        "collateral.provider",
+        "collateral.beneficiary",
+        "collateral.release_condition",
+        "collateral.change_reason",
+    }
+)
 _KOREAN_DATE = re.compile(
     r"(?P<year>[0-9]{4})\s*년\s*"
     r"(?P<month>[0-9]{1,2})\s*월\s*"
     r"(?P<day>[0-9]{1,2})\s*일"
+)
+_SOURCE_WINDOW_BREAK = re.compile(
+    r"(?:-\s*){2,}source\s+window(?:\s*-\s*){2,}",
+    re.IGNORECASE,
+)
+_TEXT_SEQUENCE_HEADING_BREAK = re.compile(
+    r"(?:전\s*환\s*에\s*따\s*라\s*발\s*행\s*할\s*주\s*식|"
+    r"특\s*정\s*인\s*에\s*대\s*한\s*대\s*상\s*자\s*별\s*"
+    r"사\s*채\s*발\s*행\s*내\s*역)"
 )
 
 
@@ -333,7 +387,18 @@ class _HtmlTableParser(HTMLParser):
 
 class _HtmlParagraphParser(HTMLParser):
     _BLOCK_TAGS = frozenset(
-        {"p", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th"}
+        {
+            "p",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "td",
+            "th",
+            "footer",
+        }
     )
 
     def __init__(self) -> None:
@@ -554,15 +619,28 @@ def _table_fragment_candidates(
         if snapshot is not None:
             candidates.append(snapshot)
         blocks = [
-            cell
+            block
             for row in rows
             for cell in row
-            if cell.strip()
+            for block in _provider_cell_blocks(cell)
         ]
         vertical = _blocks_snapshot_candidate(blocks, page, section)
         if vertical is not None:
             candidates.append(vertical)
     return candidates, bool(tables)
+
+
+def _provider_cell_blocks(cell: str) -> list[str]:
+    blocks: list[str] = []
+    for pipe_segment in cell.split("|"):
+        window_parts = _SOURCE_WINDOW_BREAK.split(pipe_segment)
+        for index, part in enumerate(window_parts):
+            normalized = " ".join(part.split())
+            if normalized:
+                blocks.append(normalized)
+            if index + 1 < len(window_parts):
+                blocks.append("--- source window ---")
+    return blocks
 
 
 def _paragraph_snapshot_candidate(
@@ -593,8 +671,16 @@ def _blocks_snapshot_candidate(
         field, is_original = _paragraph_label(block)
         if field is None and not is_original:
             continue
-        value = _paragraph_value(block, field)
-        if value is None:
+        value_source = block
+        if field in _TEXT_SNAPSHOT_FIELDS:
+            value = _paragraph_text_sequence(
+                blocks,
+                index,
+                field,
+            )
+        else:
+            value = _paragraph_value(block, field)
+        if value is None and field not in _TEXT_SNAPSHOT_FIELDS:
             for candidate in blocks[index + 1 : index + 4]:
                 if _is_source_window(candidate):
                     continue
@@ -603,10 +689,19 @@ def _blocks_snapshot_candidate(
                     break
                 value = _paragraph_value(candidate, field)
                 if value is not None:
+                    value_source = candidate
                     break
         if value is None:
             continue
-        evidence = f"{block} | {value}"
+        evidence_value = value
+        if field is not None:
+            raw_scalar = _paragraph_scalar_text(value_source)
+            if (
+                raw_scalar is not None
+                and _is_explicit_zero_allocation(raw_scalar, field)
+            ):
+                evidence_value = raw_scalar
+        evidence = f"{block} | {evidence_value}"
         if is_original:
             original_reference = {
                 "schema_version": "1.0",
@@ -628,6 +723,35 @@ def _blocks_snapshot_candidate(
                 "source_section": section,
             },
         )
+    for metadata_field in _counterparty_metadata_fields(
+        blocks,
+        page,
+        section,
+    ):
+        fields.setdefault(metadata_field["field"], metadata_field)
+    collateral_field = next(
+        (
+            item
+            for path, item in fields.items()
+            if path.startswith("collateral.") and path != "collateral.exists"
+        ),
+        None,
+    )
+    if collateral_field is not None and "collateral.exists" not in fields:
+        collateral_exists = {
+            "schema_version": "1.0",
+            "field": "collateral.exists",
+            "value": True,
+            "evidence_text": collateral_field["evidence_text"],
+            "source_page": collateral_field["source_page"],
+            "source_section": collateral_field["source_section"],
+        }
+        ordered_fields: dict[str, dict[str, Any]] = {}
+        for path, item in fields.items():
+            if path.startswith("collateral.") and "collateral.exists" not in ordered_fields:
+                ordered_fields["collateral.exists"] = collateral_exists
+            ordered_fields[path] = item
+        fields = ordered_fields
     if not fields and original_reference is None:
         return None
     return {
@@ -636,10 +760,54 @@ def _blocks_snapshot_candidate(
     }
 
 
+def _paragraph_text_sequence(
+    blocks: list[str],
+    index: int,
+    field: str,
+) -> str | None:
+    values: list[str] = []
+    initial = _paragraph_value(blocks[index], field)
+    if initial is not None:
+        values.append(initial)
+    for candidate in blocks[index + 1 : index + 25]:
+        if _is_source_window(candidate):
+            break
+        next_field, next_is_original = _paragraph_label(candidate)
+        if next_field is not None or next_is_original:
+            break
+        stop_after_candidate = False
+        heading_match = _TEXT_SEQUENCE_HEADING_BREAK.search(candidate)
+        if heading_match is not None:
+            candidate = candidate[: heading_match.start()].rstrip(
+                " \t|/·【["
+            )
+            stop_after_candidate = True
+        stripped = candidate.strip(" \t|/·")
+        if (
+            not stripped
+            or "signaldart source excerpt" in stripped.lower()
+            or re.fullmatch(r"page\s+[0-9]+", stripped, re.IGNORECASE)
+        ):
+            if stop_after_candidate:
+                break
+            continue
+        value = _paragraph_value(candidate, field)
+        if value is not None:
+            values.append(value)
+        if stop_after_candidate:
+            break
+    return " ".join(values) or None
+
+
 def _paragraph_label(text: str) -> tuple[str | None, bool]:
     label = re.sub(r"\s+I\s+", " | ", text)
     label = re.sub(r"^[\s|/·\-I]+", "", label)
-    label = re.sub(r"^[0-9]+[.)]?\s*", "", label)
+    label = re.sub(r"^상기\s*", "", label)
+    label = re.sub(
+        r"^[0-9]+\s*(?:-\s*[0-9]+)?[.)]?\s*",
+        "",
+        label,
+    )
     compact = re.sub(r"\s+", "", label)
     compact = re.split(r"[|:：]", compact, maxsplit=1)[0]
     original_aliases = {
@@ -653,7 +821,11 @@ def _paragraph_label(text: str) -> tuple[str | None, bool]:
         key=lambda item: len(item[0]),
         reverse=True,
     ):
-        if re.sub(r"\s+", "", alias) == compact:
+        compact_alias = re.sub(r"\s+", "", alias)
+        if compact_alias == compact or (
+            field == "collateral.collateral_type"
+            and compact.startswith(compact_alias)
+        ):
             return field, False
     return None, False
 
@@ -668,17 +840,185 @@ def _paragraph_value(text: str, field: str | None) -> str | None:
                 f"{int(match.group('day')):02d}"
             )
         iso_match = re.search(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", text)
-        return iso_match.group(0) if iso_match is not None else None
+        if iso_match is not None:
+            return iso_match.group(0)
+        dotted_match = re.search(
+            r"\b(?P<year>[0-9]{4})\s*\.\s*"
+            r"(?P<month>[0-9]{1,2})\s*\.\s*"
+            r"(?P<day>[0-9]{1,2})\b",
+            text,
+        )
+        if dotted_match is not None:
+            return (
+                f"{int(dotted_match.group('year')):04d}-"
+                f"{int(dotted_match.group('month')):02d}-"
+                f"{int(dotted_match.group('day')):02d}"
+            )
+        return None
     if field == "bond_round":
         inline_match = re.search(r"[|:：]\s*([0-9]+)\s*$", text)
         if inline_match is not None:
             return inline_match.group(1)
+    if field in NUMERIC_CHANGE_FIELDS:
+        raw_value = _paragraph_scalar_text(text)
+        if raw_value is None:
+            return None
+        if _is_explicit_zero_allocation(raw_value, field):
+            return "0"
+        normalized = raw_value.replace(",", "").rstrip("%").strip()
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", normalized):
+            return normalized
+        return None
+    if field in {
+        "bond_kind",
+        "counterparty_entity",
+        "repayment_method",
+        "put_option",
+        "call_option",
+        "collateral.collateral_type",
+        "collateral.provider",
+        "collateral.beneficiary",
+        "collateral.release_condition",
+        "collateral.change_reason",
+    }:
+        raw_value = _paragraph_scalar_text(text)
+        if (
+            field == "collateral.collateral_type"
+            and raw_value is not None
+            and "담보제공에관한사항참조"
+            in re.sub(r"\s+", "", raw_value)
+        ):
+            return None
+        if raw_value not in {None, "-"}:
+            return raw_value
+        return None
     if _paragraph_label(text) != (None, False):
         return None
     stripped = text.strip(" \t|/·")
     if field == "bond_round" and re.fullmatch(r"[0-9]+", stripped):
         return stripped
     return None
+
+
+def _is_explicit_zero_allocation(raw_value: str, field: str) -> bool:
+    """Interpret only a DART purpose-allocation dash as no allocated amount.
+
+    This is not a generic missing-value fallback. The source dash remains in
+    ``evidence_text``; dashes in every other field remain unparsed.
+    """
+    return raw_value == "-" and field.startswith("use_of_proceeds.")
+
+
+def _paragraph_scalar_text(text: str) -> str | None:
+    stripped = text.strip(" \t|/·")
+    if not stripped:
+        return None
+    if _paragraph_label(text) != (None, False):
+        without_leading_rule = re.sub(
+            r"^[\s|/·\-I]+",
+            "",
+            text,
+        )
+        parts = re.split(
+            r"[|:：]",
+            without_leading_rule,
+            maxsplit=1,
+        )
+        if len(parts) < 2:
+            collateral_match = re.match(
+                r"^(?:상기\s*)?"
+                r"(?:[0-9]+\s*[.)]?\s*)?"
+                r"담보제공에\s*관한\s*사항\s*(?P<value>.+)$",
+                without_leading_rule,
+                re.DOTALL,
+            )
+            if collateral_match is None:
+                return None
+            stripped = collateral_match.group("value").strip(
+                " \t|/·"
+            )
+        else:
+            stripped = parts[1].strip(" \t|/·")
+    heading_match = _TEXT_SEQUENCE_HEADING_BREAK.search(stripped)
+    if heading_match is not None:
+        stripped = stripped[: heading_match.start()].rstrip(
+            " \t|/·【["
+        )
+    return stripped or None
+
+
+def _counterparty_metadata_fields(
+    blocks: list[str],
+    page: int | None,
+    section: str | None,
+) -> list[dict[str, Any]]:
+    normalized = [
+        re.sub(r"\s+", "", block.strip(" \t|/·"))
+        for block in blocks
+    ]
+    for index, block in enumerate(normalized):
+        if "최대주주(최대출자자)" not in block:
+            continue
+        stake_headers = [
+            position
+            for position in range(index + 1, min(index + 12, len(blocks)))
+            if normalized[position] == "지분(%)"
+        ]
+        if len(stake_headers) < 3:
+            continue
+        values: list[str] = []
+        for raw in blocks[stake_headers[2] + 1 :]:
+            if _is_source_window(raw):
+                break
+            value = raw.strip(" \t|/·")
+            if (
+                not value
+                or "signaldart source excerpt" in value.lower()
+                or re.fullmatch(r"[0-9]{14}", value)
+                or re.fullmatch(r"page\s+[0-9]+", value, re.IGNORECASE)
+            ):
+                continue
+            values.append(value)
+            if len(values) == 8:
+                break
+        if len(values) != 8:
+            continue
+        metadata_pairs = (
+            ("representative_name", values[2]),
+            ("representative_stake_pct", values[3]),
+            ("executive_name", values[4]),
+            ("executive_stake_pct", values[5]),
+            ("max_shareholder_name", values[6]),
+            ("max_shareholder_stake_pct", values[7]),
+        )
+        metadata = {
+            key: value
+            for key, value in metadata_pairs
+            if value != "-"
+        }
+        evidence = (
+            "최대주주(최대출자자) | "
+            f"{values[6]} | {values[7]}"
+        )
+        return [
+            {
+                "schema_version": "1.0",
+                "field": "counterparty_entity",
+                "value": values[0],
+                "evidence_text": evidence,
+                "source_page": page,
+                "source_section": section,
+            },
+            {
+                "schema_version": "1.0",
+                "field": "counterparty_metadata",
+                "value": metadata,
+                "evidence_text": evidence,
+                "source_page": page,
+                "source_section": section,
+            },
+        ]
+    return []
 
 
 def _is_source_window(text: str) -> bool:
@@ -743,6 +1083,14 @@ def _canonical_provider_candidate(
                 stripped,
                 _FIELD_ALIASES.get(re.sub(r"\s+", "", stripped), stripped),
             )
+        value = item.get("value")
+        if (
+            item.get("field") in _TEXT_SNAPSHOT_FIELDS
+            and isinstance(value, str)
+        ):
+            trimmed = _paragraph_scalar_text(value)
+            if trimmed is not None:
+                item["value"] = trimmed
         normalized_snapshots.append(item)
     original_reference = candidate.get("original_reference")
     if original_reference is not None:

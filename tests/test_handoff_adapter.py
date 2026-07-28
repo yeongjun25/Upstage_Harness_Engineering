@@ -241,6 +241,42 @@ def _write_handoff(
     return manifest, files
 
 
+def test_pilot_scope_accepts_one_company_outside_active_watchlist(
+    tmp_path: Path,
+) -> None:
+    corp_code = "00560122"
+    submission_id = "20231201000005"
+    payload = {
+        "status": "000",
+        "list": [
+            {
+                "rcept_no": submission_id,
+                "corp_code": corp_code,
+                "corp_name": "한울소재과학",
+                "rcept_dt": "20231201",
+                "report_nm": "주요사항보고서(전환사채권발행결정)",
+            }
+        ],
+    }
+    data = _json_bytes(payload)
+    entry = _source_entry(
+        "disclosures/20231201000005.json",
+        data,
+        corp_code,
+    )
+    entry["submission_ids"] = [submission_id]
+    source_root = tmp_path / "handoff"
+    _write_handoff(source_root, entries=[(entry, data)])
+    bundle = load_handoff_bundle(source_root)
+    watchlist = load_watchlist(ROOT / "config" / "watchlist.csv")
+
+    handoff_adapter._validate_watchlist_scope(
+        bundle,
+        watchlist,
+        AnalysisScope.PILOT,
+    )
+
+
 def _complete_source_entries() -> list[tuple[dict[str, object], bytes]]:
     entries: list[tuple[dict[str, object], bytes]] = []
     original = "20260701000001"
@@ -782,7 +818,12 @@ def test_replay_staging_prefix_stays_short_for_windows_cache_paths(
         / "document_ai"
         / f"{key}.json"
     )
-    desired_output_root_length = 244 - len(os.fspath(relative_cache_path)) - 1
+    desired_final_cache_path_length = 248
+    desired_output_root_length = (
+        desired_final_cache_path_length
+        - len(os.fspath(relative_cache_path))
+        - 1
+    )
     padding_length = (
         desired_output_root_length
         - len(os.fspath(tmp_path))
@@ -792,13 +833,16 @@ def test_replay_staging_prefix_stays_short_for_windows_cache_paths(
         pytest.skip("pytest temporary root is too long for this boundary test")
     output_root = tmp_path / ("x" * padding_length)
     final_cache_path = output_root / relative_cache_path
-    assert 240 <= len(os.fspath(final_cache_path)) < 250
+    assert len(os.fspath(final_cache_path)) == desired_final_cache_path_length
     original_mkdtemp = handoff_adapter.tempfile.mkdtemp
     prefixes: list[str] = []
+    staging_parents: list[Path] = []
 
     def record_mkdtemp(*args, **kwargs):
         prefixes.append(kwargs["prefix"])
-        return original_mkdtemp(*args, **kwargs)
+        staging_parent = Path(original_mkdtemp(*args, **kwargs))
+        staging_parents.append(staging_parent)
+        return os.fspath(staging_parent)
 
     monkeypatch.setattr(
         handoff_adapter.tempfile,
@@ -814,6 +858,15 @@ def test_replay_staging_prefix_stays_short_for_windows_cache_paths(
     )
 
     assert prefixes == [".s-"]
+    assert len(
+        os.fspath(
+            staging_parents[0]
+            / stage_plan.case_id
+            / "ai_cache"
+            / "document_ai"
+            / f"{key}.json"
+        )
+    ) < 260
     assert final_cache_path.is_file()
     assert load_replay_case(
         output_root,

@@ -348,7 +348,7 @@ def build_replay_case(
     preseeded_document_cache_root: Path | None = None,
 ) -> Path:
     """Build, round-trip validate, and atomically promote one Replay case."""
-    _validate_watchlist_scope(bundle, watchlist)
+    _validate_watchlist_scope(bundle, watchlist, stage_plan.scope)
     disclosure_rows = _consolidated_rows(bundle, "disclosure_page")
     disclosure_rows = [
         row
@@ -390,7 +390,7 @@ def build_replay_case(
     staging_parent = Path(
         tempfile.mkdtemp(
             prefix=".s-",
-            dir=output_root_resolved,
+            dir=output_root_resolved.parent,
         )
     )
     staging_case = staging_parent / stage_plan.case_id
@@ -486,6 +486,7 @@ def _parse_yaml_model(
 def _validate_watchlist_scope(
     bundle: HandoffBundle,
     watchlist: Sequence[WatchlistEntry],
+    scope: AnalysisScope,
 ) -> None:
     active = tuple(entry for entry in watchlist if entry.active)
     codes = [entry.corp_code for entry in active]
@@ -498,6 +499,19 @@ def _validate_watchlist_scope(
         for item in bundle.files
         if item.spec.role == "disclosure_page"
     }
+    if scope is AnalysisScope.PILOT:
+        if len(disclosure_codes) != 1:
+            raise HandoffValidationError(
+                "pilot handoff must contain exactly one disclosure company"
+            )
+        if any(
+            item.spec.corp_code not in disclosure_codes
+            for item in bundle.files
+        ):
+            raise HandoffValidationError(
+                "pilot handoff contains a corporation outside its case"
+            )
+        return
     if disclosure_codes != set(codes):
         raise HandoffValidationError(
             "handoff disclosure companies must exactly match the active watchlist"

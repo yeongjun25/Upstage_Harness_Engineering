@@ -577,6 +577,32 @@ def test_grounded_fact_claims_require_response_evidence_attribution() -> None:
     assert validation.reasons == ("evidence",)
 
 
+def test_exact_change_claim_without_inline_suffix_is_canonicalized() -> None:
+    claim_without_suffix = PAYMENT_DATE_CHANGE_CLAIM.rsplit(" [", maxsplit=1)[0]
+
+    validation = validate_solar_response(
+        response_factory(what_changed=[claim_without_suffix]),
+        request_factory(),
+    )
+
+    assert validation.valid is True
+    assert validation.response == response_factory()
+
+
+def test_change_field_selection_is_rebuilt_from_grounded_request() -> None:
+    validation = validate_solar_response(
+        response_factory(
+            what_changed=[
+                "payment_date: provider text is discarded",
+            ]
+        ),
+        request_factory(),
+    )
+
+    assert validation.valid is True
+    assert validation.response == response_factory()
+
+
 def test_nested_evidence_linked_change_claim_is_valid() -> None:
     nested_change = FieldChange(
         dimension=ChangeDimension.MATURITY_AND_OPTIONS,
@@ -1279,6 +1305,42 @@ def test_investment_securities_proper_noun_is_not_treated_as_advice(
     assert "EV-010" in fallback.response.evidence_ids
 
 
+def test_korean_investment_entity_name_is_not_treated_as_advice(
+    tmp_path: Path,
+) -> None:
+    change = FieldChange(
+        dimension=ChangeDimension.COUNTERPARTY,
+        field="counterparty_metadata.max_shareholder_name",
+        before="조은희",
+        after="엑셀시아캔디엑스사모투자합자회사",
+        direction="changed",
+        material=True,
+        evidence_ids=["EV-010"],
+    )
+    request = request_factory().model_copy(update={"changes": [change]})
+    claim = (
+        "counterparty_metadata.max_shareholder_name: 조은희 → "
+        "엑셀시아캔디엑스사모투자합자회사 [EV-010]"
+    )
+    provider = response_factory(
+        what_changed=[claim],
+        why_review=[],
+        evidence_ids=["EV-010"],
+    )
+
+    validation = validate_solar_response(provider, request)
+    fallback = generate_with_cache(
+        request,
+        FakeGenerator(SolarGenerationError("no provider")),
+        ValidatedJsonCache(tmp_path),
+        mode=AiMode.FAKE,
+    )
+
+    assert validation.valid is True
+    assert claim in fallback.response.what_changed
+    assert "EV-010" in fallback.response.evidence_ids
+
+
 def test_strict_provider_parser_accepts_only_plain_json_message_content() -> None:
     response = response_factory()
     payload = {
@@ -1329,6 +1391,55 @@ def test_provider_parser_accepts_dated_solar_pro3_attestation() -> None:
     }
 
     assert parse_upstage_solar_response(payload) == response
+
+
+def test_provider_parser_defaults_omitted_fixed_schema_version() -> None:
+    response = response_factory()
+    content = response.model_dump(mode="json")
+    content.pop("schema_version")
+
+    parsed = parse_upstage_solar_response(
+        {
+            "model": "solar-pro3-260323",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(content, ensure_ascii=False),
+                    }
+                }
+            ],
+        }
+    )
+
+    assert parsed == response
+
+
+def test_provider_parser_deduplicates_top_level_evidence_ids() -> None:
+    response = response_factory()
+    content = response.model_dump(mode="json")
+    content["evidence_ids"] = [
+        "EV-001",
+        "EV-002",
+        "EV-003",
+        "EV-003",
+        "EV-004",
+        "EV-004",
+    ]
+
+    parsed = parse_upstage_solar_response(
+        {
+            "model": "solar-pro3-260323",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(content, ensure_ascii=False),
+                    }
+                }
+            ],
+        }
+    )
+
+    assert parsed == response
 
 
 def test_provider_parser_rejects_duplicate_response_keys() -> None:
@@ -1441,6 +1552,16 @@ class CapturingSession:
         return self.response
 
 
+class SequenceSession:
+    def __init__(self, responses: list[FakeHttpResponse]):
+        self.responses = responses
+        self.calls: list[dict[str, Any]] = []
+
+    def post(self, endpoint: str, **kwargs: Any) -> FakeHttpResponse:
+        self.calls.append({"endpoint": endpoint, **kwargs})
+        return self.responses.pop(0)
+
+
 def test_upstage_generator_uses_solar_pro3_endpoint_and_token() -> None:
     response = response_factory()
     session = CapturingSession(
@@ -1486,6 +1607,121 @@ def test_upstage_generator_uses_solar_pro3_endpoint_and_token() -> None:
     assert "변경 사유와 후속 공시 확인" in system_prompt
     assert "투자·부도·법률 판단이 아닙니다." in system_prompt
     assert "secret-token" not in json.dumps(call["json"], ensure_ascii=False)
+
+
+def test_upstage_generator_retries_a_grounding_invalid_response() -> None:
+    invalid = response_factory(
+        what_changed=["unknown_field: unsupported ETF"],
+    )
+    valid = response_factory()
+    session = SequenceSession(
+        [
+            FakeHttpResponse(
+                {
+                    "model": "solar-pro3",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": invalid.model_dump_json(),
+                            }
+                        }
+                    ],
+                }
+            ),
+            FakeHttpResponse(
+                {
+                    "model": "solar-pro3",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": valid.model_dump_json(),
+                            }
+                        }
+                    ],
+                }
+            ),
+        ]
+    )
+    generator = UpstageSolarGenerator(
+        endpoint="https://harness.invalid/v1/chat/completions",
+        api_key="secret-token",
+        model="solar-pro3",
+        session=session,
+    )
+
+    assert generator.generate(request_factory()) == valid
+    assert len(session.calls) == 2
+
+
+def test_upstage_generator_normalizes_mapping_claim_selection() -> None:
+    request = request_factory()
+    selected_signal = request.signals[0]
+    claim_with_ids = (
+        f"{selected_signal.statement} "
+        f"[{'|'.join(sorted(selected_signal.evidence_ids))}]"
+    )
+    content = response_factory().model_dump(mode="json")
+    content["why_review"] = {
+        selected_signal.statement: sorted(selected_signal.evidence_ids),
+        claim_with_ids: sorted(selected_signal.evidence_ids),
+    }
+    session = CapturingSession(
+        FakeHttpResponse(
+            {
+                "model": "solar-pro3",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                content,
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+            }
+        )
+    )
+    generator = UpstageSolarGenerator(
+        endpoint="https://harness.invalid/v1/chat/completions",
+        api_key="secret-token",
+        model="solar-pro3",
+        session=session,
+        max_attempts=1,
+    )
+
+    assert generator.generate(request) == response_factory()
+
+
+def test_upstage_generator_restores_selected_claim_evidence_union() -> None:
+    content = response_factory().model_dump(mode="json")
+    content["evidence_ids"] = ["EV-003", "EV-004"]
+    session = CapturingSession(
+        FakeHttpResponse(
+            {
+                "model": "solar-pro3",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                content,
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+            }
+        )
+    )
+    generator = UpstageSolarGenerator(
+        endpoint="https://harness.invalid/v1/chat/completions",
+        api_key="secret-token",
+        model="solar-pro3",
+        session=session,
+        max_attempts=1,
+    )
+
+    assert generator.generate(request_factory()) == response_factory()
 
 
 @pytest.mark.parametrize(

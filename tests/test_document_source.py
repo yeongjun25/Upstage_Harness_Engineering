@@ -60,6 +60,18 @@ def test_prepares_one_same_receipt_xml_as_pdf() -> None:
     assert prepared.source_archive_sha256 == hashlib.sha256(archive).hexdigest()
 
 
+def test_prepares_legacy_cp949_xml_with_incorrect_utf8_declaration() -> None:
+    archive = _document_zip(
+        f"{SUBMISSION_ID}.xml",
+        _valid_xml().encode("cp949"),
+    )
+
+    prepared = prepare_opendart_document(archive, SUBMISSION_ID)
+
+    assert prepared.content.startswith(b"%PDF")
+    assert prepared.source_member == f"{SUBMISSION_ID}.xml"
+
+
 def test_rejects_non_zip_encrypted_and_symlink_members() -> None:
     with pytest.raises(DocumentSourceError, match="ZIP"):
         prepare_opendart_document(b"not a zip", SUBMISSION_ID)
@@ -185,3 +197,124 @@ def test_only_merged_context_windows_are_rendered(
     assert "SECRET-BEFORE" not in captured["text"]
     assert "SECRET-AFTER" not in captured["text"]
     assert captured["text"].count("gap-") < 3
+
+
+def test_inlines_legacy_dotted_board_decision_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signaldart.document_source as subject
+
+    captured: dict[str, str] = {}
+    monkeypatch.setattr(
+        subject,
+        "_render_pdf",
+        lambda text, _submission_id: (
+            captured.setdefault("text", text) or b"%PDF captured"
+        ),
+    )
+    xml = """<DOCUMENT><TABLE><TR>
+    <TD>15. 이사회결의일(결정일)</TD><TU>2021.04.14</TU>
+    </TR></TABLE></DOCUMENT>"""
+
+    prepare_opendart_document(
+        _document_zip(f"{SUBMISSION_ID}.xml", xml),
+        SUBMISSION_ID,
+    )
+
+    assert (
+        "| 15. 이사회결의일(결정일) | 2021.04.14"
+        in captured["text"]
+    )
+
+
+def test_preserves_extended_f5_fields_and_counterparty_metadata_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signaldart.document_source as subject
+
+    captured: dict[str, str] = {}
+    monkeypatch.setattr(
+        subject,
+        "_render_pdf",
+        lambda text, _submission_id: (
+            captured.setdefault("text", text) or b"%PDF captured"
+        ),
+    )
+    xml = """<DOCUMENT>
+    <TABLE>
+      <TR><TD>2. 사채의 권면(전자등록)총액 (원)</TD><TD>7,600,000,000</TD></TR>
+      <TR><TD>시설자금 (원)</TD><TD>8,000,000,000</TD></TR>
+      <TR><TD>운영자금 (원)</TD><TD>-</TD></TR>
+      <TR><TD>9-1. 옵션에 관한 사항</TD>
+          <TD>[조기상환(Put Option)] 2024년 08월 09일부터 행사</TD></TR>
+      <TR><TD>16. 담보제공에 관한 사항</TD>
+          <TD>미래에셋증권 계좌 예금담보 25억원</TD></TR>
+    </TABLE>
+    <P>【사채발행 대상 법인 또는 단체가 권리 행사로 주주가 되는 경우】</P>
+    <P>(1) 법인 또는 단체에 관한 기본정보</P>
+    <P>명 칭</P><P>출자자수(명)</P>
+    <P>대표이사(대표조합원)</P><P>업무집행자(업무집행조합원)</P>
+    <P>최대주주(최대출자자)</P>
+    <P>성명</P><P>지분(%)</P><P>성명</P><P>지분(%)</P>
+    <P>성명</P><P>지분(%)</P>
+    <P>캔디엑스홀딩스 유한회사</P><P>1</P>
+    <P>유기홍</P><P>-</P><P>-</P><P>-</P><P>조은희</P><P>100</P>
+    </DOCUMENT>"""
+
+    prepare_opendart_document(
+        _document_zip(f"{SUBMISSION_ID}.xml", xml),
+        SUBMISSION_ID,
+    )
+
+    assert (
+        "2. 사채의 권면(전자등록)총액 (원) | 7,600,000,000"
+        in captured["text"]
+    )
+    assert "시설자금 (원) | 8,000,000,000" in captured["text"]
+    assert "운영자금 (원) | -" in captured["text"]
+    assert (
+        "9-1. 옵션에 관한 사항 | "
+        "[조기상환(Put Option)] 2024년 08월 09일부터 행사"
+        in captured["text"]
+    )
+    assert (
+        "16. 담보제공에 관한 사항 | "
+        "미래에셋증권 계좌 예금담보 25억원"
+        in captured["text"]
+    )
+    assert "캔디엑스홀딩스 유한회사" in captured["text"]
+    assert "조은희" in captured["text"]
+    assert "100" in captured["text"]
+
+
+def test_snapshot_windows_ignore_correction_preface_before_main_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signaldart.document_source as subject
+
+    captured: dict[str, str] = {}
+    monkeypatch.setattr(
+        subject,
+        "_render_pdf",
+        lambda text, _submission_id: (
+            captured.setdefault("text", text) or b"%PDF captured"
+        ),
+    )
+    xml = """<DOCUMENT>
+    <P>정 정 신 고 (보고)</P>
+    <P>정정대상 공시서류의 최초제출일 : 2023년 11월 30일</P>
+    <P>운영자금 (원)</P><P>20,000,000,000</P>
+    <P>전환사채권 발행결정</P>
+    <P>시설자금 (원)</P><P>8,000,000,000</P>
+    <P>운영자금 (원)</P><P>-</P>
+    </DOCUMENT>"""
+
+    prepare_opendart_document(
+        _document_zip(f"{SUBMISSION_ID}.xml", xml),
+        SUBMISSION_ID,
+    )
+
+    assert "최초제출일" in captured["text"]
+    assert "시설자금 (원) | 8,000,000,000" in captured["text"]
+    assert "운영자금 (원) | -" in captured["text"]
+    assert "20,000,000,000" not in captured["text"]

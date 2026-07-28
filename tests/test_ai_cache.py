@@ -94,6 +94,51 @@ def test_cache_publish_temp_name_stays_below_windows_path_limit(
     assert destination.is_file()
 
 
+def test_cache_shortens_case_segment_when_destination_reaches_max_path(
+    tmp_path: Path,
+) -> None:
+    case_id = "pilot_amount_dual_threshold_20221206000200"
+    key = "f" * 64
+    legacy_relative = (
+        Path("replay/cases")
+        / case_id
+        / "ai_cache/document_ai"
+        / f"{key}.json"
+    )
+    desired_legacy_length = 262
+    padding_length = (
+        desired_legacy_length
+        - len(os.fspath(tmp_path))
+        - len(os.fspath(legacy_relative))
+        - 2
+    )
+    if padding_length < 1:
+        pytest.skip("pytest temporary root is too long for this boundary test")
+    cache = ValidatedJsonCache(tmp_path / ("x" * padding_length))
+
+    destination = cache.cache_path(case_id, "document_ai", key)
+    payload = DocumentExtraction(submission_id="20260710000002")
+
+    assert len(os.fspath(destination)) < 260
+    assert case_id not in destination.parts
+    assert cache.write(
+        case_id,
+        "document_ai",
+        key,
+        "1.0",
+        "adapter-1",
+        payload,
+    )
+    assert cache.read(
+        case_id,
+        "document_ai",
+        key,
+        "1.0",
+        "adapter-1",
+        DocumentExtraction,
+    ).payload == payload
+
+
 def test_corrupt_or_wrong_submission_cache_is_miss_not_overwritten(tmp_path: Path) -> None:
     cache = ValidatedJsonCache(tmp_path)
     key = "b" * 64

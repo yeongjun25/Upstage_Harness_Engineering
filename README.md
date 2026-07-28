@@ -5,10 +5,12 @@ Replay하고, 공시 당시 이용 가능했던 재무정보와 결합해 F1~F5 
 두 상태 축, evidence와 6개 결과물을 생성합니다. 계산과 판정은 Python이,
 선택적인 Document AI와 Solar는 구조화 보강과 근거 기반 설명만 담당합니다.
 
-> 현재 저장소에는 Task 15가 요구하는 실제 8개 기업 watchlist와 사람이 검증한
-> golden Replay case가 아직 없습니다. `tests/fixtures/`의 Example 데이터는
-> 자동 synthetic 테스트 전용이며 실제 제출 증거가 아닙니다. 아래 실데이터
-> 명령은 Task 15 완료 후 `<verified-case-id>`를 실제 ID로 바꿔 실행해야 합니다.
+> 현재 작업본에는 실제 8개 기업 watchlist와 사람이 검증한 8개 pilot
+> Replay case 및 watchlist correction Replay case가 준비되어 있습니다.
+> 원문·golden fixture는 재배포하지 않는 local ignored 데이터이므로 새
+> checkout에서는 출처 문서에 따라 별도로 준비해야 합니다.
+> `tests/fixtures/`의 Example 데이터는 자동 synthetic 테스트 전용이며
+> 실제 제출 증거가 아닙니다.
 
 ## 고정 범위
 
@@ -239,8 +241,9 @@ python -m pytest -q -m "not integration"
 python scripts/verify_submission.py --case-id <verified-case-id>
 ```
 
-Task 15가 완료되기 전에는 실제 기업/실공시 gate가 `FAIL ...: PENDING`으로
-종료되는 것이 정상입니다.
+현재 작업본의 승인된 8개 pilot case는 각각 14개 제출 검사를 통과합니다.
+승인 내역과 실제 case ID는
+`docs/pilot-8-human-review-20260729.md`에서 확인합니다.
 
 ## 외부 연동 테스트
 

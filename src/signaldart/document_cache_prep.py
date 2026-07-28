@@ -10,7 +10,11 @@ from .disclosure_pipeline import (
     NormalizationError,
     build_disclosure_summary,
 )
-from .document_ai import DocumentExtractor, extract_with_cache
+from .document_ai import (
+    DocumentExtractor,
+    extract_with_cache,
+    original_reference_matches_receipt,
+)
 from .handoff_adapter import (
     HandoffBundle,
     HandoffStagePlan,
@@ -128,7 +132,10 @@ def prepare_document_cache(
             reference = extraction.original_reference
             if (
                 reference is None
-                or reference.first_submission_date != original.receipt_date
+                or not original_reference_matches_receipt(
+                    reference.first_submission_date,
+                    original.receipt_date,
+                )
             ):
                 raise DocumentCachePreparationError(
                     f"document original reference contradicts link: {submission_id}"

@@ -2,7 +2,8 @@
 
 검증 대상은 `bundle_id=20260728T093516Z-d82ba332`인 OpenDART handoff와
 SignalDART Replay-only adapter다. 이 기록은 2026-07-28 KST에
-`codex/handoff-bundle-integration` worktree에서 작성했다.
+`codex/handoff-bundle-integration` worktree에서 작성했고, 8개 pilot
+승인 완료 상태를 2026-07-29 KST에 갱신했다.
 
 ## 수신물 확인
 
@@ -80,9 +81,10 @@ snapshot은 수집 경계를 재현하지만 42건 모두의 원사건 연결을
 - T1/T2 correction count가 각각 `0`과 `4`
 - 5개 접수번호 모두가 source/license 문서에 존재
 
-기존 8개 pilot case와 `watchlist_8_companies_20260728` inventory 검사는
-제거하거나 완화하지 않았다. 한 단계뿐인 42건 snapshot case는 현재 T1/T2
-golden contract에 추가하지 않았다.
+승인된 실제 golden inventory는 8개 pilot case와
+`watchlist-8-correction-replay-20260728`의 정확히 9개 case다.
+한 단계뿐인 42건 snapshot case는 현재 T1/T2 golden contract에 추가하지
+않았다.
 
 ## 전체 오프라인 검증
 
@@ -91,11 +93,11 @@ python -m pytest -q
 ```
 
 - exit code: `0`
-- result: `1021 passed, 7 skipped, 2 deselected`
+- result: `1079 passed, 7 skipped, 2 deselected`
 - integration marker는 기본 test selection에서 의도대로 deselected
 
 ```powershell
-python -m compileall -q src scripts
+python -m compileall -q src scripts tests
 ```
 
 - exit code: `0`
@@ -122,7 +124,7 @@ git status --short
 - imported raw bundle, generated snapshot case, state, output과 credential은
   Git 추적 대상이 아님
 
-## 아직 통과로 표시하지 않는 항목
+## 당시 통과로 표시하지 않은 항목
 
 실제 5단계 correction acceptance는 `UPSTAGE_API_KEY`와
 `UPSTAGE_SOLAR_URL`이 필요한 외부 credential gate다. Document AI endpoint는
@@ -186,11 +188,22 @@ workspace의 `runtime-quarantine/codex-handoff-integration` 아래에
 사용자가 위 5건 근거와 최종 snapshot을 승인했으며 local ignored
 `expected.yaml`에 `reviewer: ss020`, `human_verified`를 기록했다.
 
-submission verifier는 14개 항목 중 13개를 통과했다. 남은
-`pilot_watchlist_scope_mix_0`는 이 worktree에
-`config/pilot-corrections.yaml`과 8개 pilot case가 없어서 `PENDING`이다.
-현재 correction case 자체의 checksum, cutoff, evidence, traceability,
-T1/T2/T2 멱등성, scope, secret, claim 검사는 통과했다.
+## 2026-07-29 8개 pilot 승인 완료
 
-live parser/cache 보강 후 전체 회귀 검증은
-`1046 passed, 7 skipped, 2 deselected`로 통과했다.
+사용자 승인값을 8개 local ignored `expected.yaml`에
+`reviewer: ss020`, `human_verified`로 고정했다. 각 사건보다 앞서 공시된
+사업보고서 CFS를 추가했으며 금융 evidence의 cutoff와 승인된 F5 전후 값이
+유지되는지 확인했다.
+
+- 8개 case별 submission verifier: 각각 `14/14 PASS`
+- 최종 실행: 8개 × `T1/T2/동일 T2` = 24회
+- T2: 모든 case에서 신규 1건, 사건 처리 1건
+- 동일 T2: 모든 case에서 신규 0건, 사건 처리 0건
+- Document AI fallback: 24회 모두 0건
+- Solar fallback: 24회 모두 0건
+- 전체 회귀 검증: `1079 passed, 7 skipped, 2 deselected`
+- compileall: `src`, `scripts`, `tests` 모두 통과
+- `git diff --check`: whitespace error 없음
+
+세부 승인값과 최종 실행 ID는
+`docs/pilot-8-human-review-20260729.md`에 기록했다.

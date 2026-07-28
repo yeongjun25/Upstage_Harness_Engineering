@@ -41,6 +41,10 @@ def test_normalize_cb_report_variants(
     [
         ("주요사항보고서(전환사채권발행결정)", CorrectionKind.NONE),
         (
+            "[첨부추가]주요사항보고서(전환사채권발행결정)",
+            CorrectionKind.NONE,
+        ),
+        (
             "[기재정정]주요사항보고서(전환사채권발행결정)",
             CorrectionKind.CONTENT,
         ),

@@ -131,9 +131,15 @@ class FakeExtractor:
     adapter_version = "upstage-document-parse-v2"
     network_capable = False
 
-    def __init__(self, *, wrong_reference: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        wrong_reference: bool = False,
+        reference_date: date | None = None,
+    ) -> None:
         self.calls: list[str] = []
         self.wrong_reference = wrong_reference
+        self.reference_date = reference_date
 
     def extract(self, request):
         self.calls.append(request.submission_id)
@@ -143,7 +149,7 @@ class FakeExtractor:
                 first_submission_date=(
                     date(2026, 5, 27)
                     if self.wrong_reference
-                    else date(2026, 5, 26)
+                    else self.reference_date or date(2026, 5, 26)
                 ),
                 evidence_text="최초제출일 2026-05-26",
                 source_page=None,
@@ -257,6 +263,19 @@ def test_rejects_wrong_original_reference_and_missing_stable_key(
             MissingStableKey(),
         )
     assert not tuple(missing_cache_root.rglob("*.json"))
+
+
+def test_accepts_first_submission_date_one_day_before_public_receipt(
+    tmp_path: Path,
+) -> None:
+    prepared = prepare_document_cache(
+        _bundle(tmp_path / "handoff"),
+        _plan(),
+        tmp_path / "cache",
+        FakeExtractor(reference_date=date(2026, 5, 25)),
+    )
+
+    assert prepared == IDS
 
 
 def test_rejects_live_extraction_when_cache_publication_fails(

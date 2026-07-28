@@ -19,7 +19,10 @@ from pydantic import ValidationError
 
 from signaldart.ai_cache import ValidatedJsonCache
 from signaldart.config import load_settings_bytes, load_watchlist_bytes
-from signaldart.document_ai import extract_with_cache as extract_document_with_cache
+from signaldart.document_ai import (
+    extract_with_cache as extract_document_with_cache,
+    original_reference_matches_receipt,
+)
 from signaldart.event_registry import (
     match_linked_correction,
     match_or_create_event,
@@ -1199,19 +1202,25 @@ def _cache_seed_destinations(
     bundle: ReplayBundle,
     cache_root: Path,
 ) -> tuple[tuple[Any, Path], ...]:
-    case_cache_root = _absolute_unresolved(
-        cache_root / "replay" / "cases" / bundle.case_id
-    )
     ai_cache_root = _runtime_ai_cache_root(bundle, cache_root)
+    cache = ValidatedJsonCache(cache_root)
     destinations: list[tuple[Any, Path]] = []
     for artifact in bundle.runtime_artifacts:
         if artifact.role != "preseeded_ai_cache":
             continue
-        destination = _absolute_unresolved(
-            case_cache_root.joinpath(
-                *PurePosixPath(artifact.relative_path).parts
+        relative = PurePosixPath(artifact.relative_path)
+        try:
+            destination = _absolute_unresolved(
+                cache.cache_path(
+                    bundle.case_id,
+                    str(artifact.namespace),
+                    relative.stem,
+                )
             )
-        )
+        except ValueError as exc:
+            raise RunnerValidationError(
+                "preseeded cache path is invalid"
+            ) from exc
         if not _is_relative_to(destination, ai_cache_root):
             raise RunnerValidationError(
                 "preseeded cache path escaped its case"
@@ -1225,7 +1234,7 @@ def _runtime_ai_cache_root(
     cache_root: Path,
 ) -> Path:
     return _absolute_unresolved(
-        cache_root / "replay" / "cases" / bundle.case_id / "ai_cache"
+        cache_root / "replay" / "cases"
     )
 
 
@@ -1668,7 +1677,10 @@ def _require_corroborated_original_reference(
     if (
         original is None
         or reference is None
-        or reference.first_submission_date != original.receipt_date
+        or not original_reference_matches_receipt(
+            reference.first_submission_date,
+            original.receipt_date,
+        )
     ):
         raise _DocumentBackedInputError(
             "document original reference does not corroborate the manifest link"

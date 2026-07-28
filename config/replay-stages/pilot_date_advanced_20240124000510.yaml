@@ -1,0 +1,25 @@
+case_id: pilot_date_advanced_20240124000510
+scope: pilot_8_corrections
+watchlist_path: config/watchlist.csv
+history_seed_submission_ids: []
+document_backed_submission_ids:
+  - "20231201000005"
+  - "20231201000066"
+  - "20240124000510"
+correction_links:
+  - original_submission_id: "20231201000005"
+    correction_submission_ids:
+      - "20231201000066"
+      - "20240124000510"
+stages:
+  - name: T1
+    as_of_datetime: "2023-12-01T23:59:59+09:00"
+    visible_submission_ids:
+      - "20231201000005"
+      - "20231201000066"
+  - name: T2
+    as_of_datetime: "2024-01-24T23:59:59+09:00"
+    visible_submission_ids:
+      - "20231201000005"
+      - "20231201000066"
+      - "20240124000510"

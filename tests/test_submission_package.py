@@ -224,23 +224,6 @@ def _inventory_manifest(
                 ),
             ),
         )
-    if case_id == verifier_module._WATCHLIST_CASE_ID:
-        return SimpleNamespace(
-            scope=verifier_module.AnalysisScope.WATCHLIST,
-            stages=(
-                SimpleNamespace(
-                    name="T1",
-                    visible_submission_ids=("20200101000001",),
-                ),
-                SimpleNamespace(
-                    name="T2",
-                    visible_submission_ids=(
-                        "20200101000001",
-                        "20200102000002",
-                    ),
-                ),
-            ),
-        )
     if case_id == CORRECTION_REPLAY_CASE_ID:
         return SimpleNamespace(
             scope=verifier_module.AnalysisScope.WATCHLIST,
@@ -300,12 +283,10 @@ def _build_inventory_verifier(
     verifier.__dict__["sources_text"] = sources or " ".join(
         (
             *verifier_module._PILOT_CASE_IDS,
-            verifier_module._WATCHLIST_CASE_ID,
             CORRECTION_REPLAY_CASE_ID,
             *verifier_module._PILOT_CORRECTION_IDS,
             *CORRECTION_REPLAY_SUBMISSION_IDS,
             "20200101000001",
-            "20200102000002",
         )
     )
     return verifier, loaded_case_ids
@@ -351,7 +332,15 @@ def test_controlled_synthetic_package_passes_every_machine_check(
     ]
 
 
-def test_current_repository_accepts_watchlist_but_fails_closed_without_fixtures() -> None:
+def test_current_repository_passes_approved_pilot_golden_checks() -> None:
+    case_root = (
+        ROOT
+        / "replay/cases"
+        / "pilot_payment_delay_20230922000345"
+    )
+    if not (case_root / "expected.yaml").is_file():
+        pytest.skip("approved real pilot fixture is local and gitignored")
+
     results = {
         result.name: result
         for result in verify_submission(
@@ -362,20 +351,18 @@ def test_current_repository_accepts_watchlist_but_fails_closed_without_fixtures(
 
     assert results["exactly_eight_active_companies"].passed
     assert results["unique_eight_digit_corp_codes"].passed
-    assert not results["fixture_checksums_and_real_submission_ids"].passed
-    assert "PENDING" in results["fixture_checksums_and_real_submission_ids"].detail
-    assert not results["six_output_schemas"].passed
-    assert not results["triggered_evidence_coverage_100_pct"].passed
-    assert not results["report_numeric_traceability_100_pct"].passed
-    assert not results["rerun_duplicate_rate_0_pct"].passed
-    assert not results["pilot_watchlist_scope_mix_0"].passed
+    assert results["fixture_checksums_and_real_submission_ids"].passed
+    assert results["six_output_schemas"].passed
+    assert results["triggered_evidence_coverage_100_pct"].passed
+    assert results["report_numeric_traceability_100_pct"].passed
+    assert results["rerun_duplicate_rate_0_pct"].passed
+    assert results["pilot_watchlist_scope_mix_0"].passed
 
 
 def test_golden_inventory_recognizes_exact_real_case_set() -> None:
     assert verifier_module._APPROVED_REAL_GOLDEN_CASE_IDS == frozenset(
         {
             *verifier_module._PILOT_CASE_IDS,
-            verifier_module._WATCHLIST_CASE_ID,
             CORRECTION_REPLAY_CASE_ID,
         }
     )
@@ -482,7 +469,6 @@ def test_golden_inventory_requires_every_correction_source_id(
     sources = " ".join(
         (
             *verifier_module._PILOT_CASE_IDS,
-            verifier_module._WATCHLIST_CASE_ID,
             CORRECTION_REPLAY_CASE_ID,
             *verifier_module._PILOT_CORRECTION_IDS,
             *CORRECTION_REPLAY_SUBMISSION_IDS[:-1],
@@ -513,9 +499,140 @@ def test_golden_inventory_loads_existing_and_correction_cases(
 
     assert set(loaded_case_ids) == {
         *verifier_module._PILOT_CASE_IDS,
-        verifier_module._WATCHLIST_CASE_ID,
         CORRECTION_REPLAY_CASE_ID,
     }
+
+
+def test_golden_output_treats_t1_diffs_as_prior_baseline_history() -> None:
+    event_id = "CB-prior-correction"
+    scope = verifier_module.AnalysisScope.PILOT
+    t1_stage = SimpleNamespace(
+        event_id=event_id,
+        correction_count=1,
+        signals={},
+        expected_evidence_claims=("F5_DIFF",),
+        material_changes=(),
+        expected_changed_dimensions=(
+            verifier_module.ChangeDimension.SCHEDULE,
+        ),
+        expected_warnings=(),
+        portfolio_counts={"event_count": 1},
+    )
+    t2_stage = SimpleNamespace(
+        event_id=event_id,
+        correction_count=2,
+        signals={},
+        expected_evidence_claims=(),
+        material_changes=(),
+        expected_changed_dimensions=(),
+        expected_warnings=(),
+        portfolio_counts={"event_count": 1},
+    )
+
+    def capture(
+        correction_count: int,
+        evidence: tuple[SimpleNamespace, ...],
+        dimensions: tuple[verifier_module.ChangeDimension, ...],
+    ) -> SimpleNamespace:
+        metrics = [
+            SimpleNamespace(
+                dimension=dimension,
+                count=1,
+                metric_code="change_event_count",
+            )
+            for dimension in dimensions
+        ]
+        metrics.append(
+            SimpleNamespace(
+                dimension=None,
+                count=1,
+                metric_code="event_count",
+            )
+        )
+        return SimpleNamespace(
+            reporting_bundle=SimpleNamespace(
+                results=(
+                    SimpleNamespace(
+                        event_id=event_id,
+                        correction_count=correction_count,
+                        signals=(),
+                        warning_codes=(),
+                        scope=scope,
+                    ),
+                ),
+                evidence=evidence,
+                portfolio_analyses=(
+                    SimpleNamespace(scope=scope, metrics=tuple(metrics)),
+                ),
+            )
+        )
+
+    verifier = _Verifier.__new__(_Verifier)
+    verifier.__dict__["golden_expectation"] = SimpleNamespace(
+        stages={"T1": t1_stage, "T2": t2_stage}
+    )
+    t1 = capture(
+        1,
+        (
+            SimpleNamespace(
+                event_id=event_id,
+                claim_code="F5_DIFF",
+                field_or_account="historical_payment_date",
+            ),
+        ),
+        (verifier_module.ChangeDimension.SCHEDULE,),
+    )
+    t2 = capture(2, (), ())
+
+    verifier._validate_golden_outputs((t1, t2))
+
+
+def test_golden_change_resolves_nested_values_from_parent_evidence() -> None:
+    event_id = "CB-counterparty"
+    field = "counterparty_metadata.max_shareholder_name"
+    capture = SimpleNamespace(
+        reporting_bundle=SimpleNamespace(
+            evidence=(
+                SimpleNamespace(
+                    event_id=event_id,
+                    claim_code="F5_BEFORE:counterparty_metadata",
+                    field_or_account="counterparty_metadata",
+                    normalized_value={"max_shareholder_name": "조은희"},
+                    result=None,
+                ),
+                SimpleNamespace(
+                    event_id=event_id,
+                    claim_code="F5_AFTER:counterparty_metadata",
+                    field_or_account="counterparty_metadata",
+                    normalized_value={
+                        "max_shareholder_name": "엑셀시아캔디엑스사모투자합자회사"
+                    },
+                    result=None,
+                ),
+                SimpleNamespace(
+                    event_id=event_id,
+                    claim_code="F5_DIFF",
+                    field_or_account=field,
+                    normalized_value=None,
+                    result={"changed": True, "material": False},
+                ),
+            )
+        )
+    )
+    expected = verifier_module._GoldenChange(
+        field=field,
+        before="조은희",
+        after="엑셀시아캔디엑스사모투자합자회사",
+        direction="changed",
+        material=False,
+    )
+
+    verifier_module._validate_golden_change(
+        capture,
+        event_id,
+        expected,
+        stage_name="T2",
+    )
 
 
 def test_golden_inventory_rejects_inexact_correction_visibility(

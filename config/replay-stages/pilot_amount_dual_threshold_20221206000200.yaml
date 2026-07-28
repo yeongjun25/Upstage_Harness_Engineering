@@ -1,0 +1,25 @@
+case_id: pilot_amount_dual_threshold_20221206000200
+scope: pilot_8_corrections
+watchlist_path: config/watchlist.csv
+history_seed_submission_ids: []
+document_backed_submission_ids:
+  - "20221006000583"
+  - "20221205000329"
+  - "20221206000200"
+correction_links:
+  - original_submission_id: "20221006000583"
+    correction_submission_ids:
+      - "20221205000329"
+      - "20221206000200"
+stages:
+  - name: T1
+    as_of_datetime: "2022-12-05T23:59:59+09:00"
+    visible_submission_ids:
+      - "20221006000583"
+      - "20221205000329"
+  - name: T2
+    as_of_datetime: "2022-12-06T23:59:59+09:00"
+    visible_submission_ids:
+      - "20221006000583"
+      - "20221205000329"
+      - "20221206000200"

@@ -51,6 +51,7 @@ CORRECTION_PREFIXES: dict[str, CorrectionKind] = {
     "정정": CorrectionKind.CORRECTION,
     "철회": CorrectionKind.WITHDRAWAL,
 }
+NON_CORRECTION_PREFIXES = frozenset({"첨부추가"})
 
 _REPORT_PREFIX = re.compile(r"^\[([^\]]+)\]")
 _DATE_WITH_SEPARATORS = re.compile(r"^(\d{4})\D+(\d{1,2})\D+(\d{1,2})\D*$")
@@ -83,8 +84,15 @@ def normalize_report_name(raw_name: str) -> NormalizedReportName | None:
     correction_kind = CorrectionKind.NONE
     prefix = _REPORT_PREFIX.match(name)
     if prefix is not None:
-        correction_kind = CORRECTION_PREFIXES.get(prefix.group(1), CorrectionKind.NONE)
-        if correction_kind is CorrectionKind.NONE:
+        prefix_name = prefix.group(1)
+        correction_kind = CORRECTION_PREFIXES.get(
+            prefix_name,
+            CorrectionKind.NONE,
+        )
+        if (
+            correction_kind is CorrectionKind.NONE
+            and prefix_name not in NON_CORRECTION_PREFIXES
+        ):
             return None
         name = name[prefix.end() :].strip()
     compact_name = re.sub(r"\s+", "", name)

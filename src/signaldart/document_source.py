@@ -31,6 +31,22 @@ SUPPORTED_ANCHORS = (
     "납입일",
     "사채만기일",
     "전환청구기간",
+    "사채의 권면(전자등록)총액",
+    "사채의 권면총액",
+    "시설자금",
+    "영업양수자금",
+    "운영자금",
+    "채무상환자금",
+    "타법인 증권 취득자금",
+    "기타자금",
+    "표면이자율",
+    "만기이자율",
+    "전환가액",
+    "원금상환방법",
+    "옵션에 관한 사항",
+    "담보제공에 관한 사항",
+    "발행 대상자명",
+    "최대주주(최대출자자)",
 )
 _SUBMISSION_ID = re.compile(r"^[0-9]{14}$")
 _DRIVE_PATH = re.compile(r"^[A-Za-z]:")
@@ -38,6 +54,7 @@ _DATE_VALUE = re.compile(
     r"^(?:\|?\s*)?(?:"
     r"[0-9]{4}\s*년\s*[0-9]{1,2}\s*월\s*[0-9]{1,2}\s*일"
     r"|[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"|[0-9]{4}\s*\.\s*[0-9]{1,2}\s*\.\s*[0-9]{1,2}"
     r")\s*$"
 )
 _DATE_VALUE_ANCHORS = (
@@ -45,6 +62,27 @@ _DATE_VALUE_ANCHORS = (
     "이사회결의일",
     "납입일",
     "사채만기일",
+)
+_MONEY_VALUE_ANCHORS = (
+    "사채의 권면(전자등록)총액",
+    "사채의 권면총액",
+    "시설자금",
+    "영업양수자금",
+    "운영자금",
+    "채무상환자금",
+    "타법인 증권 취득자금",
+    "기타자금",
+    "표면이자율",
+    "만기이자율",
+    "전환가액",
+)
+_TEXT_VALUE_ANCHORS = (
+    "원금상환방법",
+    "옵션에 관한 사항",
+    "담보제공에 관한 사항",
+)
+_WIDE_CONTEXT_ANCHORS = (
+    "최대주주(최대출자자)",
 )
 _BLOCK_TAGS = frozenset(
     {
@@ -184,8 +222,13 @@ def prepare_opendart_document(
         raise DocumentSourceError("document XML size is inconsistent")
     try:
         xml_text = raw_xml.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as error:
-        raise DocumentSourceError("document XML must be strict UTF-8") from error
+    except UnicodeDecodeError as utf8_error:
+        try:
+            xml_text = raw_xml.decode("cp949", errors="strict")
+        except UnicodeDecodeError:
+            raise DocumentSourceError(
+                "document XML must be strict UTF-8 or CP949"
+            ) from utf8_error
     lowered = xml_text.lower()
     if "<!doctype" in lowered or "<!entity" in lowered:
         raise DocumentSourceError("document XML declarations are not supported")
@@ -224,17 +267,33 @@ def _safe_member_name(name: str) -> str:
 
 
 def _selected_context(lines: list[str]) -> str:
+    body_markers = [
+        index
+        for index, line in enumerate(lines)
+        if re.sub(r"\s+", "", line.strip(" |"))
+        == "전환사채권발행결정"
+    ]
+    body_start = body_markers[-1] if body_markers else 0
     anchor_indices = [
         index
         for index, line in enumerate(lines)
-        if any(anchor in line for anchor in SUPPORTED_ANCHORS)
+        if (
+            index >= body_start
+            and any(anchor in line for anchor in SUPPORTED_ANCHORS)
+        )
+        or "최초제출일" in line
     ]
     if not anchor_indices:
         raise DocumentSourceError("document XML contains no supported CB anchor")
     selected: set[int] = set()
     for index in anchor_indices:
-        start = max(index - CONTEXT_LINE_RADIUS, 0)
-        end = min(index + CONTEXT_LINE_RADIUS + 1, len(lines))
+        radius = (
+            16
+            if any(anchor in lines[index] for anchor in _WIDE_CONTEXT_ANCHORS)
+            else CONTEXT_LINE_RADIUS
+        )
+        start = max(index - radius, 0)
+        end = min(index + radius + 1, len(lines))
         selected.update(range(start, end))
 
     selected_indices = sorted(selected)
@@ -273,6 +332,23 @@ def _inline_source_value(label: str, value: str) -> str | None:
     if (
         any(anchor in label for anchor in _DATE_VALUE_ANCHORS)
         and _DATE_VALUE.fullmatch(stripped_value)
+    ):
+        return f"{label} | {stripped_value.strip(' |')}"
+    if (
+        any(anchor in label for anchor in _MONEY_VALUE_ANCHORS)
+        and re.fullmatch(
+            r"\|?\s*(?:-|[0-9][0-9,]*(?:\.[0-9]+)?%?)\s*",
+            stripped_value,
+        )
+    ):
+        return f"{label} | {stripped_value.strip(' |')}"
+    if (
+        any(anchor in label for anchor in _TEXT_VALUE_ANCHORS)
+        and stripped_value.strip(" |")
+        and not any(
+            anchor in stripped_value
+            for anchor in SUPPORTED_ANCHORS
+        )
     ):
         return f"{label} | {stripped_value.strip(' |')}"
     return None

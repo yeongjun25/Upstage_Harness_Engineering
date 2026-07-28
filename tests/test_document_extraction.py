@@ -403,6 +403,170 @@ def test_v2_parser_accepts_split_paragraph_labels_and_korean_dates() -> None:
     assert parsed.original_reference.first_submission_date == date(2026, 5, 26)
 
 
+def test_v2_parser_extracts_extended_f5_snapshot_fields() -> None:
+    payload = {
+        "content": {
+            "html": """
+<p>| 2. 사채의 권면(전자등록)총액 (원) | 7,600,000,000</p>
+<p>| 시설자금 (원) | 8,000,000,000</p>
+<p>| 운영자금 (원) | -</p>
+<p>| 9- 1. 옵션에 관한 사항 |
+[조기상환(Put Option)] 2024년 08월 09일부터 행사</p>
+<p>| 16. 담보제공에 관한 사항 |
+미래에셋증권 계좌 예금담보 25억원</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("amount_krw", Decimal("7600000000")),
+        ("use_of_proceeds.facility_krw", Decimal("8000000000")),
+        ("use_of_proceeds.operating_krw", Decimal("0")),
+        (
+            "put_option",
+            "[조기상환(Put Option)] 2024년 08월 09일부터 행사",
+        ),
+        (
+            "collateral.exists",
+            True,
+        ),
+        (
+            "collateral.collateral_type",
+            "미래에셋증권 계좌 예금담보 25억원",
+        ),
+    ]
+
+
+def test_v2_parser_extracts_counterparty_entity_and_metadata_from_vertical_table(
+) -> None:
+    payload = {
+        "content": {
+            "html": """
+<p>【사채발행 대상 법인 또는 단체가 권리 행사로 주주가 되는 경우】</p>
+<p>(1) 법인 또는 단체에 관한 기본정보</p>
+<p>명 칭</p><p>출자자수(명)</p>
+<p>대표이사(대표조합원)</p><p>업무집행자(업무집행조합원)</p>
+<p>최대주주(최대출자자)</p>
+<p>성명</p><p>지분(%)</p><p>성명</p><p>지분(%)</p>
+<p>성명</p><p>지분(%)</p>
+<p>SignalDART source excerpt | 20260710000002</p>
+<p>캔디엑스홀딩스 유한회사</p><p>1</p>
+<p>유기홍</p><p>-</p><p>-</p><p>-</p>
+<footer>조은희<br>100</footer><footer>page 2</footer>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    values = {
+        item.field: item.value
+        for item in parsed.snapshot_fields
+    }
+    assert values["counterparty_entity"] == "캔디엑스홀딩스 유한회사"
+    assert values["counterparty_metadata"] == {
+        "representative_name": "유기홍",
+        "max_shareholder_name": "조은희",
+        "max_shareholder_stake_pct": "100",
+    }
+
+
+def test_v2_parser_prefers_detailed_collateral_terms_over_reference_text(
+) -> None:
+    payload = {
+        "content": {
+            "html": """
+<p>| 16. 담보제공에 관한 사항 | 하기 담보제공에 관한 사항 참조</p>
+<p>상기 16. 담보제공에 관한 사항
+“발행회사”가 부담하는 일체의 채무를 담보하기 위하여<br>
+미래에셋증권 계좌에 예금담보 60억원을 예금담보한다.</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("collateral.exists", True),
+        (
+            "collateral.collateral_type",
+            "“발행회사”가 부담하는 일체의 채무를 담보하기 위하여 "
+            "미래에셋증권 계좌에 예금담보 60억원을 예금담보한다.",
+        )
+    ]
+
+
+def test_v2_parser_stops_long_text_at_following_table_headings() -> None:
+    payload = {
+        "content": {
+            "html": """
+<p>| 상환방법 | 만기일에 원금을 일시 상환한다.</p>
+<p>전환에 따라 발행할 주식</p>
+<p>| 16. 담보제공에 관한 사항 | 하기 담보제공에 관한 사항 참조</p>
+<p>상기 16. 담보제공에 관한 사항<br>
+미래에셋증권 계좌에 예금담보 60억원을 예금담보한다. |
+【 특 정인에 대한 대상자별 사채발행내역】</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("repayment_method", "만기일에 원금을 일시 상환한다."),
+        ("collateral.exists", True),
+        (
+            "collateral.collateral_type",
+            "미래에셋증권 계좌에 예금담보 60억원을 예금담보한다.",
+        ),
+    ]
+
+
+def test_v2_parser_trims_following_heading_from_direct_snapshot_value() -> None:
+    parsed = parse_upstage_document_response(
+        {
+            "submission_id": "20260710000002",
+            "snapshot_fields": [
+                {
+                    "field": "collateral.collateral_type",
+                    "value": (
+                        "미래에셋증권 계좌에 예금담보 60억원을 예금담보한다. | "
+                        "【 특 정인에 대한 대상자별 사채발행내역】"
+                    ),
+                    "evidence_text": "담보 상세",
+                }
+            ],
+        },
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        (
+            "collateral.collateral_type",
+            "미래에셋증권 계좌에 예금담보 60억원을 예금담보한다.",
+        )
+    ]
+
+
 def test_v2_parser_treats_index_paragraph_breaks_as_logical_rows() -> None:
     payload = {
         "content": {
@@ -468,6 +632,51 @@ def test_v2_parser_reads_original_reference_from_heading_rows() -> None:
     ]
 
 
+def test_v2_parser_normalizes_legacy_dotted_snapshot_date() -> None:
+    payload = {
+        "content": {
+            "html": """
+<p>회차<br>29<br>이사회결의일(결정일)<br>2021.04.14</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert [(item.field, item.value) for item in parsed.snapshot_fields] == [
+        ("bond_round", "29"),
+        ("board_decision_date", date(2021, 4, 14)),
+    ]
+
+
+def test_v2_parser_normalizes_spaced_dotted_original_reference() -> None:
+    payload = {
+        "content": {
+            "html": """
+<p>정정대상 공시서류의 최초제출일 : 2022. 10. 06</p>
+<p>회차<br>25<br>이사회결의일(결정일)<br>2022.10.06</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    assert parsed.original_reference is not None
+    assert parsed.original_reference.first_submission_date == date(
+        2022,
+        10,
+        6,
+    )
+
+
 def test_v2_parser_reads_label_and_value_from_vertical_table_cells() -> None:
     payload = {
         "content": {
@@ -492,6 +701,46 @@ def test_v2_parser_reads_label_and_value_from_vertical_table_cells() -> None:
         ("bond_round", "20"),
         ("board_decision_date", date(2026, 5, 26)),
     ]
+
+
+def test_v2_parser_preserves_explicit_zero_allocation_provenance() -> None:
+    payload = {
+        "content": {
+            "html": """
+<table><tr><td>
+전환사채권 발행결정 | 1. 사채의 종류 | 회차 | 29
+- - - source window - - -
+무기명식 이권부 무보증 사모전환사채 |
+2. 사채의 권면(전자등록)총액 (원) | 5,000,000,000
+- - - source window - - - |
+시설자금 (원) | - | 운영자금 (원) | 5,000,000,000 |
+5. 사채만기일 | 2024.05.14 - - - source window - - -
+</td></tr></table>
+<p>| 15. 이사회결의일(결정일) | 2021.04.14</p>
+"""
+        }
+    }
+
+    parsed = parse_upstage_document_response(
+        payload,
+        request_factory(),
+        parser_version="upstage-document-parse-v2",
+    )
+
+    fields = {
+        item.field: item
+        for item in parsed.snapshot_fields
+    }
+    assert fields["bond_round"].value == "29"
+    assert fields["amount_krw"].value == Decimal("5000000000")
+    facility = fields["use_of_proceeds.facility_krw"]
+    assert facility.value == Decimal("0")
+    assert "시설자금 (원) | -" in facility.evidence_text
+    assert fields["use_of_proceeds.operating_krw"].value == Decimal(
+        "5000000000"
+    )
+    assert fields["maturity_date"].value == date(2024, 5, 14)
+    assert fields["board_decision_date"].value == date(2021, 4, 14)
 
 
 def test_v2_parser_merges_changed_table_with_paragraph_snapshot() -> None:

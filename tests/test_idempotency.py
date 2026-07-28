@@ -211,10 +211,12 @@ class _ChainDocumentExtractor:
         *,
         unavailable: bool = False,
         fail_submission_id: str | None = None,
+        reference_date: date | None = None,
     ) -> None:
         self.calls: list[str] = []
         self.unavailable = unavailable
         self.fail_submission_id = fail_submission_id
+        self.reference_date = reference_date
 
     def extract(self, request):
         self.calls.append(request.submission_id)
@@ -225,7 +227,9 @@ class _ChainDocumentExtractor:
         reference = None
         if request.submission_id != _CHAIN_IDS[0]:
             reference = DocumentOriginalReference(
-                first_submission_date=date(2026, 5, 26),
+                first_submission_date=(
+                    self.reference_date or date(2026, 5, 26)
+                ),
                 evidence_text="최초제출일 2026-05-26",
                 source_page=None,
                 source_section="정정신고 2번",
@@ -285,6 +289,33 @@ def test_document_backed_chain_enriches_before_matching_and_is_idempotent(
     assert registry.events[0].event_id == "CB-00126380-20260526-20"
     assert registry.events[0].correction_count == 4
     assert extractor.calls == list(_CHAIN_IDS)
+
+
+def test_document_backed_chain_accepts_one_day_publication_lag(
+    tmp_path: Path,
+) -> None:
+    extractor = _ChainDocumentExtractor(
+        reference_date=date(2026, 5, 25)
+    )
+    harness = make_harness(
+        tmp_path,
+        replay_loader=_document_backed_chain_loader,
+        document_extractor=extractor,
+        document_mode="fake",
+    )
+
+    run_replay(
+        request(harness, "T1", reset_state=True),
+        harness.dependencies,
+    )
+    t2 = run_replay(
+        request(harness, "T2"),
+        harness.dependencies,
+    )
+
+    assert t2.failures == []
+    _, registry = harness.state_store.load("replay_loader_case")
+    assert registry.events[0].correction_count == 4
 
 
 def test_document_backed_original_unavailable_is_partial_without_event(
