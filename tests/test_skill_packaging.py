@@ -1,0 +1,45 @@
+from pathlib import Path
+
+import pytest
+
+from signaldart.skill_packaging import (
+    PackageBuildError,
+    assert_safe_relative_path,
+    collect_source_files,
+    sha256_file,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_collect_source_files_includes_latest_runtime_contracts() -> None:
+    relative = {
+        path.relative_to(ROOT).as_posix()
+        for path in collect_source_files(ROOT)
+    }
+    assert "src/signaldart/document_ai.py" in relative
+    assert "src/signaldart/solar.py" in relative
+    assert "src/signaldart/runner.py" in relative
+    assert "src/signaldart/disclosure_pipeline.py" in relative
+    assert "scripts/run_agent.py" in relative
+    assert all("__pycache__" not in item for item in relative)
+    assert all(not item.endswith(".pyc") for item in relative)
+
+
+def test_sha256_file_matches_known_bytes(tmp_path: Path) -> None:
+    artifact = tmp_path / "artifact.txt"
+    artifact.write_bytes(b"SignalDART\n")
+    assert sha256_file(artifact) == (
+        "ac0f92989824416b5bc563af10e1a00d"
+        "c81c2aa83bf2e3624b5dfbec8aec9a2b"
+    )
+
+
+@pytest.mark.parametrize(
+    "unsafe",
+    [Path("../escape"), Path("/absolute"), Path("cache/__pycache__/x.pyc")],
+)
+def test_assert_safe_relative_path_rejects_escape_and_cache(unsafe: Path) -> None:
+    with pytest.raises(PackageBuildError):
+        assert_safe_relative_path(unsafe)
