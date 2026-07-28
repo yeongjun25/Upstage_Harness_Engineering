@@ -8,9 +8,44 @@ from signaldart.skill_packaging import (
     collect_source_files,
     sha256_file,
 )
+from signaldart import skill_packaging
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_validate_template_requires_timely_contract() -> None:
+    template = ROOT / "submission" / "skill-template"
+    skill_packaging.validate_template(template)
+    inventory = {
+        path.relative_to(template).as_posix()
+        for path in template.rglob("*")
+        if path.is_file()
+    }
+    assert inventory == {
+        "SKILL.md",
+        "README.md",
+        "config/defaults.yaml",
+        "reference/metrics-definition.md",
+        "scripts/clean_data.py",
+        "scripts/analyze.py",
+        "scripts/plot.py",
+        "scripts/verify_package.py",
+        "templates/analysis-report.md",
+        "templates/summary-template.md",
+        "examples/signaldart-replay-analysis.md",
+        "sample-data/demo-prompts.md",
+    }
+    assert "signaldart-cb-replay" in (
+        template / "SKILL.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_validate_template_rejects_exact_lowercase_skill_md(tmp_path: Path) -> None:
+    (tmp_path / "skill.md").write_text("invalid", encoding="utf-8")
+
+    with pytest.raises(PackageBuildError, match="skill.md"):
+        skill_packaging.validate_template(tmp_path)
 
 
 def test_collect_source_files_includes_latest_runtime_contracts() -> None:

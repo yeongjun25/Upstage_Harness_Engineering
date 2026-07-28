@@ -16,10 +16,41 @@ FORBIDDEN_PARTS = frozenset(
 )
 FORBIDDEN_KEY_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
 FORBIDDEN_KEY_NAMES = frozenset({"id_rsa"})
+TEMPLATE_REQUIRED_FILES = frozenset(
+    {
+        "SKILL.md",
+        "README.md",
+        "config/defaults.yaml",
+        "reference/metrics-definition.md",
+        "scripts/clean_data.py",
+        "scripts/analyze.py",
+        "scripts/plot.py",
+        "scripts/verify_package.py",
+        "templates/analysis-report.md",
+        "templates/summary-template.md",
+        "examples/signaldart-replay-analysis.md",
+        "sample-data/demo-prompts.md",
+    }
+)
 
 
 class PackageBuildError(ValueError):
     """Raised when a standalone Skill cannot be built safely."""
+
+
+def validate_template(template_root: Path) -> None:
+    """Require the exact source-controlled Timely template inventory."""
+    actual = {
+        path.relative_to(template_root).as_posix()
+        for path in template_root.rglob("*")
+        if path.is_file()
+    }
+    if "skill.md" in actual:
+        raise PackageBuildError("skill.md must be generated from SKILL.md")
+    if actual != TEMPLATE_REQUIRED_FILES:
+        raise PackageBuildError(
+            f"template inventory mismatch: {sorted(actual)}"
+        )
 
 
 def sha256_file(path: Path) -> str:

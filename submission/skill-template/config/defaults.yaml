@@ -1,0 +1,60 @@
+project:
+  name: SignalDART
+  timezone: Asia/Seoul
+  schema_version: "1.0"
+execution:
+  mode: replay
+  continue_on_company_error: true
+  save_state_only_after_output_validation: true
+monitoring:
+  watchlist_path: config/watchlist.csv
+  required_active_company_count: 8
+  target_filing_type: convertible_bond_issuance_decision
+  target_report_keyword: 전환사채권발행결정
+  recent_event_lookback_days: 365
+  correction_candidate_lookback_days: 1095
+financials:
+  prefer_consolidated: true
+  allow_separate_fallback: true
+  require_same_fs_div_for_comparison: true
+  prevent_future_information_leakage: true
+signals:
+  f1_repeated_cb_event_count: 2
+  f2_financing_to_assets_pct: 10.0
+  f4_debt_ratio_increase_pp: 20.0
+  f5_payment_date_abs_change_days: 30
+  f5_amount_change_pct: 5.0
+  f5_amount_change_krw: 500000000
+  f5_purpose_reallocation_pct: 10.0
+  f5_detect_maturity_change: true
+  f5_detect_conversion_period_change: true
+  f5_detect_option_change: true
+  f5_detect_collateral_change: true
+  f5_detect_counterparty_entity_change: true
+  f5_detect_withdrawal_or_cancellation: true
+open_dart:
+  retry_count: 3
+  timeout_seconds: 20
+  save_raw_responses: true
+document_ai:
+  mode: offline
+  extraction_schema_version: "1.0"
+  adapter_version: upstage-document-parse-v2
+  require_source_location: true
+  fail_open_with_warning: true
+solar:
+  mode: offline
+  model: solar-pro3
+  prompt_version: "1.0"
+  adapter_version: harness-solar-pro3-v1
+  grounded_only: true
+  fallback_to_deterministic_template: true
+analysis:
+  keep_pilot_and_watchlist_scopes_separate: true
+  zero_denominator_rate_as_null: true
+outputs:
+  root_dir: outputs
+replay:
+  cases_root: replay/cases
+  state_root: state/replay
+  allow_state_reset: true
