@@ -8,7 +8,6 @@ from signaldart.schemas import (
     CBSubmissionSnapshot,
     CollateralTerms,
     CorrectionKind,
-    DisclosureSummary,
     EventStatus,
     F5_CANONICAL_PATHS,
     SourceLocation,
