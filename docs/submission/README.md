@@ -42,11 +42,11 @@ license review is completed.
 
 ## Reproducibility
 
-- Skill source revision: `613612cc92262ff8bbb20080dac0fedb02416576`
+- Skill source revision: `098eddddb55a5da39404168bb2fe98724de56c15`
 - Skill ZIP SHA-256:
-  `c3b453994591d3e13d2cf1384795508b0d615a53d6471d11a9030b075b30366c`
+  `474c89fcc594997a5150824bf4bd80c8af1565c8b029cb5a7346c6170b4e4739`
 - Final submission ZIP SHA-256:
-  `a7b3de88c803c81acf8ecf50b88155221c5dc5483fd4b69f72a270598d3d9f53`
+  `6690f9c7a6b9218bc1b3cc691643e5bdb0e97f708ec8c626a06339a9c09c1085`
 
 The final archive contains exactly the six files required by the competition:
 the Skill ZIP, Timely screenshot, demo video, presentation PDF, poster PDF,
