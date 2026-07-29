@@ -69,6 +69,38 @@ def test_validate_template_requires_timely_contract() -> None:
     ).read_text(encoding="utf-8")
 
 
+def test_timely_demo_requires_one_shot_downloadable_archive() -> None:
+    template = ROOT / "submission" / "skill-template"
+    prompt = (template / "sample-data" / "demo-prompts.md").read_text(
+        encoding="utf-8"
+    )
+    skill = (template / "SKILL.md").read_text(encoding="utf-8")
+    readme = (template / "README.md").read_text(encoding="utf-8")
+    archive_name = "SignalDART_Timely_demo_result.zip"
+
+    assert prompt.count(
+        "python scripts/analyze.py --stage T1 --reset-state"
+    ) == 1
+    assert prompt.count("python scripts/analyze.py --stage T2") == 2
+    assert all(
+        filename in prompt
+        for filename in (
+            "daily_review.md",
+            "analysis_findings.md",
+            "portfolio_summary.csv",
+            "signals.csv",
+            "evidence.csv",
+            "run_log.json",
+        )
+    )
+    assert all(archive_name in document for document in (prompt, skill, readme))
+    assert "첨부파일" in prompt
+    assert "경로만" in prompt
+    assert "다시 실행하지" in prompt
+    assert "다운로드 가능한" in skill
+    assert "다운로드 가능한" in readme
+
+
 def test_validate_template_rejects_exact_lowercase_skill_md(tmp_path: Path) -> None:
     (tmp_path / "skill.md").write_text("invalid", encoding="utf-8")
 

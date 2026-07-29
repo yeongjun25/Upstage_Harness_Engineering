@@ -17,6 +17,7 @@ recalculate or override Python results.
 - Compare `T1` with `T2`.
 - Rerun `T2` and confirm that the stored state prevents duplicate processing.
 - Explain F1-F5, review priority, data quality, warnings, and evidence IDs.
+- Package a completed three-run demo as a downloadable ZIP when requested.
 
 Reject live monitoring, price/default prediction, investment advice, legal
 conclusions, and claims about companies outside the packaged case.
@@ -34,10 +35,11 @@ Run commands from this Skill directory. Never add API keys or switch
 
    Replace `T1` with `T2` only when requested. Stop if validation fails.
 
-2. For a full comparison, reset once at T1, then advance to T2:
+2. For a full comparison, reset once at T1, then validate and advance to T2:
 
    ```powershell
    python scripts/analyze.py --stage T1 --reset-state
+   python scripts/clean_data.py --stage T2
    python scripts/analyze.py --stage T2
    ```
 
@@ -56,15 +58,34 @@ Run commands from this Skill directory. Never add API keys or switch
    Report observed before/after facts separately from interpretation. Cite
    receipt numbers and evidence IDs for material claims.
 
-5. Keep `watchlist_8_companies` scoped to this packaged eight-company test.
+5. For a full demo request, preserve the three printed output paths and package
+   the already-created outputs as:
+
+   ```text
+   SignalDART_Timely_demo_result.zip
+   ├── T1/
+   ├── T2-first/
+   └── T2-rerun/
+   ```
+
+   Each folder must contain exactly the same six result files listed in step 4.
+   Do not rerun `analyze.py` while packaging. Use Timely's file-sharing or
+   attachment capability so the ZIP is a 다운로드 가능한 첨부파일 in the chat;
+   a local filesystem path alone does not complete the request. If attachment
+   is unavailable, state that limitation and the real ZIP path without claiming
+   that a downloadable file was provided.
+
+6. Keep `watchlist_8_companies` scoped to this packaged eight-company test.
    Never generalize the result to the whole market.
 
 ## Response contract
 
 State the stage, case ID, company, latest receipt number, triggered F1-F5 codes,
 review priority, data quality, and relevant evidence IDs. For T2 reruns, quote
-the run log's new-submission and processed-event counts. Say `데이터 없음` when
-the outputs do not support a value.
+the run log's new-submission, processed-event, and duplicate-skipped counts.
+When a full demo and ZIP are requested, completion requires the downloadable
+attachment described in step 5. Say `데이터 없음` when the outputs do not
+support a value.
 
 End every analysis with:
 
