@@ -77,11 +77,18 @@ def test_timely_demo_requires_one_shot_downloadable_archive() -> None:
     skill = (template / "SKILL.md").read_text(encoding="utf-8")
     readme = (template / "README.md").read_text(encoding="utf-8")
     archive_name = "SignalDART_Timely_demo_result.zip"
+    analysis_commands = [
+        line.strip()
+        for line in prompt.splitlines()
+        if line.strip().startswith("python scripts/analyze.py")
+    ]
 
-    assert prompt.count(
-        "python scripts/analyze.py --stage T1 --reset-state"
-    ) == 1
-    assert prompt.count("python scripts/analyze.py --stage T2") == 2
+    assert analysis_commands == [
+        "python scripts/analyze.py --stage T1 --reset-state",
+        "python scripts/analyze.py --stage T2",
+        "python scripts/analyze.py --stage T2",
+    ]
+    assert prompt.count("--reset-state") == 1
     assert all(
         filename in prompt
         for filename in (
@@ -97,8 +104,12 @@ def test_timely_demo_requires_one_shot_downloadable_archive() -> None:
     assert "첨부파일" in prompt
     assert "경로만" in prompt
     assert "다시 실행하지" in prompt
+    assert "T1, T2-first, T2-rerun" in prompt
+    assert "첨부 기능을 사용할 수 없다면" in prompt
+    assert "제공했다고 꾸며내지" in prompt
     assert "다운로드 가능한" in skill
     assert "다운로드 가능한" in readme
+    assert "총 18개 결과 파일" in readme
 
 
 def test_validate_template_rejects_exact_lowercase_skill_md(tmp_path: Path) -> None:
